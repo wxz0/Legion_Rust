@@ -169,7 +169,9 @@ impl<H: Hardware> LegionService<H> {
                 let trigger = match events.recv().await {
                     Ok(HardwareEvent::Suspend) => Some(Trigger::Suspend),
                     Ok(HardwareEvent::Resume) => {
-                        self.refresh(false).await;
+                        let mut controlled = self.hardware.lock().await;
+                        controlled.0.resume().await;
+                        self.publish(controlled.0.snapshot());
                         Some(Trigger::Resume)
                     }
                     Ok(HardwareEvent::ThermalModeChanged) => self

@@ -3,7 +3,7 @@ mod windows {
     use std::{path::PathBuf, sync::Arc};
 
     use legion_common::{Snapshot, Trigger};
-    use legion_device::WindowsHardware;
+    use legion_device::{Quirks, WindowsHardware};
     use legion_hal::{Hardware, MockHardware};
     use legion_ipc::{Endpoint, Handler, Server};
     use legion_plugin::{Manager, PluginError};
@@ -58,15 +58,20 @@ mod windows {
             )
             .init();
         let options = Options::parse()?;
+        let quirks = Quirks::load(options.quirks.as_deref())?;
+        if options.validate_quirks {
+            println!("Validated {} BIOS quirk rules.", quirks.count());
+            return Ok(());
+        }
         if options.probe {
-            let hardware = WindowsHardware::detect().await?;
+            let hardware = WindowsHardware::detect(quirks, false).await?;
             println!("{}", serde_json::to_string_pretty(&hardware.snapshot())?);
             return Ok(());
         }
         if options.mock {
             serve(options, MockHardware::default()).await
         } else {
-            serve(options, WindowsHardware::detect().await?).await
+            serve(options, WindowsHardware::detect(quirks, true).await?).await
         }
     }
 
@@ -160,12 +165,13 @@ mod windows {
         probe: bool,
         automation: Option<PathBuf>,
         plugins: Option<PathBuf>,
+        quirks: Option<PathBuf>,
+        validate_quirks: bool,
     }
 
     impl Options {
         fn parse() -> Result<Self, Box<dyn std::error::Error>> {
-            const USAGE: &str =
-                "usage: LegionAgent [--mock] [--automation FILE] [--plugins DIR] | --probe";
+            const USAGE: &str = "usage: LegionAgent [--mock] [--automation FILE] [--plugins DIR] [--quirks FILE] | --probe [--quirks FILE] | --validate-quirks FILE";
             let mut options = Self::default();
             let mut args = std::env::args_os().skip(1);
             while let Some(flag) = args.next() {
@@ -178,11 +184,26 @@ mod windows {
                     Some("--plugins") if options.plugins.is_none() => {
                         options.plugins = Some(args.next().ok_or(USAGE)?.into());
                     }
+                    Some("--quirks") if options.quirks.is_none() => {
+                        options.quirks = Some(args.next().ok_or(USAGE)?.into());
+                    }
+                    Some("--validate-quirks") if options.quirks.is_none() => {
+                        options.quirks = Some(args.next().ok_or(USAGE)?.into());
+                        options.validate_quirks = true;
+                    }
                     _ => return Err(USAGE.into()),
                 }
             }
             if options.probe
                 && (options.mock || options.automation.is_some() || options.plugins.is_some())
+            {
+                return Err(USAGE.into());
+            }
+            if options.validate_quirks
+                && (options.probe
+                    || options.mock
+                    || options.automation.is_some()
+                    || options.plugins.is_some())
             {
                 return Err(USAGE.into());
             }

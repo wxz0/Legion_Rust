@@ -1,0 +1,69 @@
+use legion_common::{DriverStatus, Snapshot};
+use serde_json::{Value, json};
+
+pub fn report(snapshot: &Snapshot) -> Value {
+    let machine = snapshot.machine.as_ref();
+    let mut findings = Vec::new();
+    if let Some(machine) = machine {
+        for (component, state) in [
+            ("lenovo_wmi", machine.drivers.lenovo_wmi),
+            ("energy_drv", machine.drivers.energy_drv),
+        ] {
+            if state != DriverStatus::Ready {
+                findings.push(json!({ "component": component, "state": state }));
+            }
+        }
+    }
+    match &snapshot.conflicts {
+        Some(names) if !names.is_empty() => findings.push(json!({
+            "component": "lenovo_controllers", "state": "active",
+        })),
+        None => findings.push(json!({
+            "component": "lenovo_controllers", "state": "could_not_check",
+        })),
+        _ => {}
+    }
+    json!({
+        "schema_version": 1,
+        "cli_version": env!("CARGO_PKG_VERSION"),
+        "mock": snapshot.mock,
+        "machine": machine,
+        "capabilities": {
+            "performance_modes": snapshot.performance_modes,
+            "battery_conservation": snapshot.battery_conservation.is_some(),
+            "display": snapshot.advanced.display,
+            "graphics_mode": snapshot.advanced.graphics,
+            "custom_power": snapshot.advanced.custom_power,
+            "keyboard": snapshot.advanced.keyboard,
+        },
+        "state": {
+            "performance_mode": snapshot.performance_mode,
+            "battery_conservation": snapshot.battery_conservation,
+            "conflicting_services": snapshot.conflicts,
+        },
+        "findings": findings,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn excludes_plugin_identifiers_and_contains_report_version() {
+        let state = Snapshot {
+            mock: true,
+            performance_mode: None,
+            performance_modes: Vec::new(),
+            battery_conservation: None,
+            machine: None,
+            conflicts: None,
+            telemetry: Default::default(),
+            advanced: Default::default(),
+            active_plugins: vec!["local-only-plugin".into()],
+        };
+        let result = report(&state);
+        assert_eq!(result["schema_version"], 1);
+        assert!(!result.to_string().contains("local-only-plugin"));
+    }
+}

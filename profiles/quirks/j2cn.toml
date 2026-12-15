@@ -1,0 +1,6 @@
+[[quirk]]
+id = "j2cn-quiet-to-performance"
+bios_prefix = "J2CN"
+quiet_to_performance_via_balanced = true
+reason = "The J2CN firmware family can reject a direct Quiet to Performance transition."
+source = "https://github.com/LenovoLegionToolkit-Team/LenovoLegionToolkit/blob/ab16eb1b7972eee998cd845a7ca0b2c5c5e67997/LenovoLegionToolkit.Lib/Utils/Compatibility.cs"

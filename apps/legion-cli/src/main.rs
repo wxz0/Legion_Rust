@@ -2,6 +2,9 @@
 use legion_common::{AdvancedAction, Color, GraphicsMode, PowerLimit};
 
 #[cfg(windows)]
+mod diagnose;
+
+#[cfg(windows)]
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
@@ -12,6 +15,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = legion_app::Client::new(mock)?;
     match args {
         [command] if command == "status" => print_state(&client.snapshot().await?)?,
+        [command] if command == "diagnose" => {
+            let snapshot = client.snapshot().await?;
+            println!("{}", serde_json::to_string_pretty(&diagnose::report(&snapshot))?);
+        }
         [command, mode] if command == "set-mode" => {
             print_state(&client.set_performance(mode.parse()?).await?)?;
         }
@@ -81,7 +88,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         },
-        _ => return Err("usage: LegionCLI [--mock] <status | watch | set-mode MODE | battery-conservation on|off | custom-mode | power-limit pl1|pl2|tgp WATTS | refresh-rate HZ | graphics-mode hybrid|discrete | keyboard-color RRGGBB | keyboard-brightness LEVEL | plugins-reload | plugin ID enable|disable>".into()),
+        _ => return Err("usage: LegionCLI [--mock] <status | diagnose | watch | set-mode MODE | battery-conservation on|off | custom-mode | power-limit pl1|pl2|tgp WATTS | refresh-rate HZ | graphics-mode hybrid|discrete | keyboard-color RRGGBB | keyboard-brightness LEVEL | plugins-reload | plugin ID enable|disable>".into()),
     }
     Ok(())
 }

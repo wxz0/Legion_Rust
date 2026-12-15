@@ -18,6 +18,7 @@ pub trait Hardware: Send + 'static {
     fn snapshot(&self) -> Snapshot;
 
     fn refresh(&mut self) -> impl Future<Output = ()> + Send;
+    fn resume(&mut self) -> impl Future<Output = ()> + Send;
 
     #[cfg(windows)]
     fn events(&mut self) -> Option<tokio::sync::broadcast::Receiver<legion_common::HardwareEvent>> {
@@ -110,6 +111,8 @@ impl Hardware for MockHardware {
     }
 
     async fn refresh(&mut self) {}
+
+    async fn resume(&mut self) {}
 
     async fn set_performance(&mut self, mode: PerformanceMode) -> Result<(), HalError> {
         self.mode = mode;

@@ -51,6 +51,12 @@ Agent 可通过 `--automation config/automation.example.toml` 加载规则。规
 
 通过 `--plugins DIR` 加载 Lua 插件目录。插件需要显式授权读取状态或请求写入。使用 `LegionCLI plugins-reload` 重读目录，或用 `LegionCLI plugin ID disable` 热停用一个插件。手动控制优先，所有硬件写入继续经过驱动、供电和范围检查。
 
+## 诊断与兼容性
+
+`cargo run -p legion-cli -- diagnose` 通过已运行的 Agent 输出脱敏 JSON，包含型号、结构化 BIOS 版本、驱动健康、可用能力、兼容规则和控制冲突。模拟设备使用 `cargo run -p legion-cli -- --mock diagnose`。Agent 未启动时，可用 `cargo run -p legion-agent -- --probe` 直接做只读探测。
+
+固件能力掩码缓存以机型和 BIOS 版本为键，版本变更会触发重探测。写入权限、功能状态和功耗边界仍来自当前设备。规则和脚本的用法见 [BIOS 兼容规则](docs/hardware/quirks.md) 和 [Lua 插件 SDK](docs/plugin-sdk/README.md)。
+
 ## 验证
 
 ```powershell

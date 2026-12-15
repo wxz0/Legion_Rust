@@ -35,6 +35,7 @@ pub struct ComputerIdentity {
 pub struct FirmwareProbe {
     pub health: DriverStatus,
     pub feature_mask: Option<u32>,
+    pub feature_mask_cached: bool,
     pub power_mode_mask: Option<u32>,
     pub smart_fan: bool,
     pub mode: Option<PerformanceMode>,
@@ -45,6 +46,7 @@ impl Default for FirmwareProbe {
         Self {
             health: DriverStatus::Unavailable,
             feature_mask: None,
+            feature_mask_cached: false,
             power_mode_mask: None,
             smart_fan: false,
             mode: None,
@@ -111,8 +113,8 @@ impl WmiHandle {
         .await
     }
 
-    pub async fn probe(&self) -> Result<FirmwareProbe, HalError> {
-        self.run(|context| {
+    pub async fn probe(&self, cached_feature_mask: Option<u32>) -> Result<FirmwareProbe, HalError> {
+        self.run(move |context| {
             let lenovo = context.lenovo.as_ref().map_err(Clone::clone)?;
             let game_zone = path::<GameZone>(lenovo, GAME_ZONE);
             let other = path::<OtherMethod>(lenovo, OTHER_METHOD);
@@ -143,14 +145,17 @@ impl WmiHandle {
                     #[serde(rename = "Status")]
                     status: u32,
                 }
-                probe.feature_mask = lenovo
-                    .exec_instance_method::<OtherMethod, Flags>(
-                        &path,
-                        "Get_Legion_Device_Support_Feature",
-                        (),
-                    )
-                    .ok()
-                    .map(|flags| flags.status);
+                probe.feature_mask_cached = cached_feature_mask.is_some();
+                probe.feature_mask = cached_feature_mask.or_else(|| {
+                    lenovo
+                        .exec_instance_method::<OtherMethod, Flags>(
+                            &path,
+                            "Get_Legion_Device_Support_Feature",
+                            (),
+                        )
+                        .ok()
+                        .map(|flags| flags.status)
+                });
                 probe.power_mode_mask = read_capability(lenovo, &path, SUPPORTED_POWER_MODES).ok();
             }
             Ok(probe)

@@ -205,6 +205,10 @@ pub struct MachineInformation {
     pub drivers: DriverHealth,
     pub firmware_feature_mask: Option<u32>,
     pub battery_backend: Option<FeatureBackend>,
+    #[serde(default)]
+    pub firmware_profile_cached: bool,
+    #[serde(default)]
+    pub applied_quirks: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -217,11 +221,10 @@ pub struct BiosVersion {
 impl BiosVersion {
     pub fn parse(raw: String) -> Self {
         let text = raw.trim();
-        let prefix_len = text.bytes().take_while(u8::is_ascii_uppercase).count();
-        let rest = &text[prefix_len..];
-        let digit_len = rest.bytes().take_while(u8::is_ascii_digit).count();
-        let (prefix, version) = match rest[..digit_len].parse() {
-            Ok(number) if prefix_len > 0 => (Some(text[..prefix_len].into()), Some(number)),
+        let without_suffix = text.trim_end_matches(|c: char| c.is_ascii_uppercase());
+        let family = without_suffix.trim_end_matches(|c: char| c.is_ascii_digit());
+        let (prefix, version) = match without_suffix[family.len()..].parse() {
+            Ok(number) if Self::valid_prefix(family) => (Some(family.into()), Some(number)),
             _ => (None, None),
         };
         Self {
@@ -229,6 +232,16 @@ impl BiosVersion {
             prefix,
             version,
         }
+    }
+
+    pub fn valid_prefix(prefix: &str) -> bool {
+        let bytes = prefix.as_bytes();
+        (2..=12).contains(&bytes.len())
+            && bytes.first().is_some_and(u8::is_ascii_uppercase)
+            && bytes.last().is_some_and(u8::is_ascii_uppercase)
+            && bytes
+                .iter()
+                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
     }
 }
 
@@ -290,6 +303,10 @@ mod tests {
         let bios = BiosVersion::parse("LPCN65WW".into());
         assert_eq!(bios.prefix.as_deref(), Some("LPCN"));
         assert_eq!(bios.version, Some(65));
+
+        let bios = BiosVersion::parse("J2CN48WW".into());
+        assert_eq!(bios.prefix.as_deref(), Some("J2CN"));
+        assert_eq!(bios.version, Some(48));
 
         let bios = BiosVersion::parse("1.32".into());
         assert_eq!(bios.raw, "1.32");

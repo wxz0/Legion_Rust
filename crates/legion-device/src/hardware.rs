@@ -1,6 +1,6 @@
 use legion_common::{
     AdvancedAction, AdvancedState, BiosVersion, DriverHealth, DriverStatus, HalError,
-    HardwareEvent, MachineInformation, PerformanceMode, Snapshot,
+    HardwareEvent, MachineInformation, PerformanceMode, PowerLimit, Snapshot,
 };
 use legion_hal::{
     BASIC_MODES, Hardware,
@@ -14,33 +14,69 @@ use legion_hal::{
     },
 };
 
-use crate::features::{CompositeFeature, EnergyConservation, HardwareFeature};
+use crate::{
+    cache::{self, Fingerprint},
+    features::{CompositeFeature, EnergyConservation, HardwareFeature},
+    quirks::{Feature, Policy, Quirks},
+};
 
 pub struct WindowsHardware {
     wmi: WmiHandle,
     battery: Option<CompositeFeature<bool>>,
     snapshot: Snapshot,
     notifications: Option<WindowNotifications>,
+    policy: Policy,
+    requested_custom_mode: bool,
+    verified_limits: Vec<(PowerLimit, u32)>,
 }
 
 impl WindowsHardware {
-    pub async fn detect() -> Result<Self, HalError> {
+    pub async fn detect(quirks: Quirks, use_cache: bool) -> Result<Self, HalError> {
         let wmi = WmiHandle::start().await?;
-        let (identity, firmware, energy_health) = tokio::join!(
+        let (identity, energy_health) = tokio::join!(
             wmi.identify(),
-            wmi.probe(),
             tokio::task::spawn_blocking(EnergyDriver::health),
         );
         let identity = identity
             .inspect_err(|error| tracing::warn!(%error, "machine identification unavailable"))
             .ok();
-        let firmware = firmware.unwrap_or_else(|error| FirmwareProbe {
-            health: DriverStatus::from(&error),
-            ..FirmwareProbe::default()
-        });
         let lenovo = identity
             .as_ref()
             .is_some_and(|id| id.manufacturer.eq_ignore_ascii_case("Lenovo"));
+        let machine_type = identity
+            .as_ref()
+            .and_then(|id| id.model.as_deref())
+            .and_then(machine_type);
+        let bios_version = identity
+            .as_ref()
+            .and_then(|id| id.bios_version.clone())
+            .map(BiosVersion::parse);
+        let cache = if use_cache && lenovo {
+            let fingerprint = machine_type
+                .as_deref()
+                .zip(bios_version.as_ref())
+                .filter(|(_, bios)| bios.version.is_some())
+                .map(|(kind, version)| Fingerprint::new(kind, &version.raw));
+            cache::default_path().zip(fingerprint)
+        } else {
+            None
+        };
+        let cached_mask = cache
+            .as_ref()
+            .and_then(|(path, fingerprint)| cache::load(path, fingerprint));
+        let firmware = wmi
+            .probe(cached_mask)
+            .await
+            .unwrap_or_else(|error| FirmwareProbe {
+                health: DriverStatus::from(&error),
+                ..FirmwareProbe::default()
+            });
+        if !firmware.feature_mask_cached
+            && let (Some((path, fingerprint)), Some(mask)) = (cache, firmware.feature_mask)
+            && let Err(error) = cache::save(&path, fingerprint, mask)
+        {
+            tracing::debug!(%error, "could not save firmware profile");
+        }
         let vendor_modes = if lenovo {
             supported_modes(&firmware)
         } else {
@@ -69,22 +105,27 @@ impl WindowsHardware {
                 advanced.keyboard_brightness = brightness;
             }
         }
-        let machine = MachineInformation {
+        let mut machine = MachineInformation {
             model: identity
                 .as_ref()
                 .and_then(|id| id.system_family.clone().or_else(|| id.model.clone())),
-            machine_type: identity
-                .as_ref()
-                .and_then(|id| id.model.as_deref())
-                .and_then(machine_type),
-            bios_version: identity.and_then(|id| id.bios_version.map(BiosVersion::parse)),
+            machine_type,
+            bios_version,
             drivers: DriverHealth {
                 lenovo_wmi: firmware.health,
                 energy_drv,
             },
             firmware_feature_mask: firmware.feature_mask,
             battery_backend: battery.as_ref().map(|(feature, _)| feature.backend()),
+            firmware_profile_cached: firmware.feature_mask_cached,
+            applied_quirks: Vec::new(),
         };
+        let policy = if lenovo {
+            quirks.policy(&machine)
+        } else {
+            Policy::default()
+        };
+        machine.applied_quirks.clone_from(&policy.applied);
         let snapshot = Snapshot {
             mock: false,
             performance_mode: firmware.mode.filter(|_| lenovo),
@@ -101,6 +142,9 @@ impl WindowsHardware {
             battery: battery.map(|(feature, _)| feature),
             snapshot,
             notifications: None,
+            policy,
+            requested_custom_mode: false,
+            verified_limits: Vec::new(),
         })
     }
 
@@ -116,10 +160,39 @@ impl WindowsHardware {
 
 impl Hardware for WindowsHardware {
     fn snapshot(&self) -> Snapshot {
-        self.snapshot.clone()
+        let mut state = self.snapshot.clone();
+        for feature in &self.policy.disabled {
+            match feature {
+                Feature::PerformanceMode => {
+                    state.performance_modes.clear();
+                    state.performance_mode = None;
+                }
+                Feature::BatteryConservation => state.battery_conservation = None,
+                Feature::CustomPower => state.advanced.custom_power = None,
+                Feature::CustomFanCurve => {
+                    if let Some(mode) = state.advanced.custom_power.as_mut() {
+                        mode.firmware_fans.clear();
+                    }
+                }
+                Feature::GraphicsMode => state.advanced.graphics = None,
+                Feature::DisplayRefresh => state.advanced.display = None,
+                Feature::KeyboardRgb => {
+                    state.advanced.keyboard = None;
+                    state.advanced.keyboard_brightness = None;
+                    state.advanced.keyboard_color = None;
+                }
+            }
+        }
+        state
     }
 
     async fn refresh(&mut self) {
+        let was_custom = self
+            .snapshot
+            .advanced
+            .custom_power
+            .as_ref()
+            .is_some_and(|mode| mode.active);
         self.snapshot.conflicts = self.wmi.conflicts().await.ok();
         if !self.snapshot.performance_modes.is_empty() || self.snapshot.performance_mode.is_some() {
             self.snapshot.performance_mode = self.wmi.performance().await.ok().flatten();
@@ -133,6 +206,32 @@ impl Hardware for WindowsHardware {
         {
             self.snapshot.advanced.custom_power = Some(power);
         }
+        if was_custom && self.snapshot.performance_mode.is_some() {
+            self.requested_custom_mode = false;
+            self.verified_limits.clear();
+        }
+    }
+
+    async fn resume(&mut self) {
+        if !self.policy.reapply_custom_mode_on_resume || !self.requested_custom_mode {
+            self.refresh().await;
+            return;
+        }
+        let limits = self.verified_limits.clone();
+        let result = async {
+            self.apply_advanced(AdvancedAction::ActivateCustomMode)
+                .await?;
+            for (limit, watts) in limits {
+                self.apply_advanced(AdvancedAction::PowerLimit { limit, watts })
+                    .await?;
+            }
+            Ok::<(), HalError>(())
+        }
+        .await;
+        if let Err(error) = result {
+            tracing::warn!(%error, "custom mode could not be restored on resume");
+        }
+        self.refresh().await;
     }
 
     fn events(&mut self) -> Option<tokio::sync::broadcast::Receiver<HardwareEvent>> {
@@ -146,14 +245,37 @@ impl Hardware for WindowsHardware {
     }
 
     async fn set_performance(&mut self, mode: PerformanceMode) -> Result<(), HalError> {
-        if !self.snapshot.performance_modes.contains(&mode) {
+        if self.policy.disabled.contains(&Feature::PerformanceMode)
+            || !self.snapshot.performance_modes.contains(&mode)
+        {
             return Err(HalError::Unsupported);
         }
         self.check_conflicts().await?;
         if mode == PerformanceMode::Performance && power_status()?.ACLineStatus != 1 {
             return Err(HalError::RequiresAc);
         }
-        let result = self.wmi.set_performance(mode).await;
+        let result = async {
+            if self.policy.quiet_to_performance_via_balanced
+                && mode == PerformanceMode::Performance
+                && self.wmi.performance().await? == Some(PerformanceMode::Quiet)
+            {
+                if !self
+                    .snapshot
+                    .performance_modes
+                    .contains(&PerformanceMode::Balanced)
+                {
+                    return Err(HalError::Unsupported);
+                }
+                self.wmi.set_performance(PerformanceMode::Balanced).await?;
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                self.check_conflicts().await?;
+                if power_status()?.ACLineStatus != 1 {
+                    return Err(HalError::RequiresAc);
+                }
+            }
+            self.wmi.set_performance(mode).await
+        }
+        .await;
         self.snapshot.performance_mode = match &result {
             Ok(()) => Some(mode),
             Err(_) => self.wmi.performance().await.ok().flatten(),
@@ -161,10 +283,17 @@ impl Hardware for WindowsHardware {
         if let Some(custom) = self.snapshot.advanced.custom_power.as_mut() {
             custom.active = custom.active && result.is_err();
         }
+        if result.is_ok() {
+            self.requested_custom_mode = false;
+            self.verified_limits.clear();
+        }
         result
     }
 
     async fn set_battery_conservation(&mut self, enabled: bool) -> Result<(), HalError> {
+        if self.policy.disabled.contains(&Feature::BatteryConservation) {
+            return Err(HalError::Unsupported);
+        }
         self.check_conflicts().await?;
         let battery = self.battery.as_ref().ok_or(HalError::Unsupported)?;
         match battery.set_state(enabled).await {
@@ -180,6 +309,19 @@ impl Hardware for WindowsHardware {
     }
 
     async fn apply_advanced(&mut self, action: AdvancedAction) -> Result<(), HalError> {
+        let feature = match &action {
+            AdvancedAction::RefreshRate { .. } => Feature::DisplayRefresh,
+            AdvancedAction::GraphicsMode { .. } => Feature::GraphicsMode,
+            AdvancedAction::ActivateCustomMode | AdvancedAction::PowerLimit { .. } => {
+                Feature::CustomPower
+            }
+            AdvancedAction::KeyboardColor { .. } | AdvancedAction::KeyboardBrightness { .. } => {
+                Feature::KeyboardRgb
+            }
+        };
+        if self.policy.disabled.contains(&feature) {
+            return Err(HalError::Unsupported);
+        }
         self.check_conflicts().await?;
         match action {
             AdvancedAction::RefreshRate { hz } => {
@@ -201,12 +343,21 @@ impl Hardware for WindowsHardware {
                 }
                 let result = match action {
                     AdvancedAction::PowerLimit { limit, watts } => {
-                        self.wmi.set_power_limit(limit, watts).await
+                        let result = self.wmi.set_power_limit(limit, watts).await;
+                        if result.is_ok() {
+                            self.verified_limits
+                                .retain(|&(existing, _)| existing != limit);
+                            self.verified_limits.push((limit, watts));
+                        }
+                        result
                     }
                     _ => self.wmi.set_custom_mode().await,
                 };
                 self.snapshot.advanced.custom_power = self.wmi.custom_power().await.ok();
                 self.snapshot.performance_mode = self.wmi.performance().await.ok().flatten();
+                if result.is_ok() {
+                    self.requested_custom_mode = true;
+                }
                 result
             }
             AdvancedAction::KeyboardColor { color } => {
