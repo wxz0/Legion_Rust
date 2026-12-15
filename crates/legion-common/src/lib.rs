@@ -38,6 +38,8 @@ pub struct Snapshot {
     pub telemetry: Telemetry,
     #[serde(default)]
     pub advanced: AdvancedState,
+    #[serde(default)]
+    pub active_plugins: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -155,6 +157,46 @@ pub enum HardwareEvent {
     DisplayChanged,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Trigger {
+    Startup,
+    Suspend,
+    Resume,
+    OnAc,
+    OnBattery,
+    ThermalModeChanged,
+    DisplayChanged,
+    Temperature,
+    GameStarted,
+    GameStopped,
+}
+
+impl Trigger {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Startup => "startup",
+            Self::Suspend => "suspend",
+            Self::Resume => "resume",
+            Self::OnAc => "on_ac",
+            Self::OnBattery => "on_battery",
+            Self::ThermalModeChanged => "thermal_mode_changed",
+            Self::DisplayChanged => "display_changed",
+            Self::Temperature => "temperature",
+            Self::GameStarted => "game_started",
+            Self::GameStopped => "game_stopped",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ControlAction {
+    Performance { mode: PerformanceMode },
+    Conservation { enabled: bool },
+    Device { command: AdvancedAction },
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct MachineInformation {
     pub model: Option<String>,
@@ -233,6 +275,8 @@ pub enum HalError {
     Conflict,
     #[error("the requested value is outside the active hardware range")]
     InvalidValue,
+    #[error("a higher-priority control source currently holds this resource")]
+    ControlLease,
     #[error("hardware operation failed: {0}")]
     Backend(String),
 }

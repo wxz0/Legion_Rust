@@ -16,15 +16,19 @@ legion-common = { path = "crates/legion-common" }
 legion-device = { path = "crates/legion-device" }
 legion-hal = { path = "crates/legion-hal" }
 legion-ipc = { path = "crates/legion-ipc" }
+legion-plugin = { path = "crates/legion-plugin" }
+legion-plugin-sdk = { path = "crates/legion-plugin-sdk" }
 legion-protocol = { path = "crates/legion-protocol" }
 legion-service = { path = "crates/legion-service" }
 legion-ui = { path = "crates/legion-ui" }
+mlua = { version = "0.11.6", features = ["lua54", "vendored", "send"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 slint = { version = "=1.15.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "compat-1-2"] }
 slint-build = "=1.15.1"
 thiserror = "2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "signal", "sync", "time"] }
+toml = { version = "0.9", default-features = false, features = ["std", "parse", "serde"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 windows-sys = "0.61"

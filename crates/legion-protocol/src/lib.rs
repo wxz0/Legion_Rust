@@ -25,6 +25,10 @@ pub enum Call {
     SetBatteryConservation { enabled: bool },
     #[serde(rename = "device.apply")]
     Apply(AdvancedAction),
+    #[serde(rename = "plugins.reload")]
+    ReloadPlugins,
+    #[serde(rename = "plugins.set_enabled")]
+    SetPluginEnabled { id: String, enabled: bool },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -78,6 +82,8 @@ pub enum ApiError {
     Conflict,
     #[error("the requested value is outside the active hardware range")]
     InvalidValue,
+    #[error("a higher-priority control source currently holds this resource")]
+    ControlLease,
     #[error("hardware operation failed; see agent logs")]
     Backend,
 }
@@ -90,6 +96,7 @@ impl From<&HalError> for ApiError {
             HalError::RequiresAc => Self::RequiresAc,
             HalError::Conflict => Self::Conflict,
             HalError::InvalidValue => Self::InvalidValue,
+            HalError::ControlLease => Self::ControlLease,
             HalError::Backend(_) => Self::Backend,
         }
     }

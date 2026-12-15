@@ -94,6 +94,7 @@ impl WindowsHardware {
             conflicts: wmi.conflicts().await.ok(),
             telemetry: Default::default(),
             advanced,
+            active_plugins: Vec::new(),
         };
         Ok(Self {
             wmi,

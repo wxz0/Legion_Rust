@@ -57,6 +57,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         [command, value] if command == "keyboard-brightness" => {
             print_state(&client.apply(AdvancedAction::KeyboardBrightness { level: value.parse()? }).await?)?;
         }
+        [command] if command == "plugins-reload" => {
+            print_state(&client.reload_plugins().await?)?;
+        }
+        [command, id, state] if command == "plugin" => {
+            let enabled = match state.as_str() {
+                "enable" => true,
+                "disable" => false,
+                _ => return Err("expected enable or disable".into()),
+            };
+            print_state(&client.set_plugin_enabled(id.clone(), enabled).await?)?;
+        }
         [command] if command == "watch" => loop {
             let (snapshot, mut subscription) = client.subscribe().await?;
             print_state(&snapshot)?;
@@ -70,7 +81,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         },
-        _ => return Err("usage: LegionCLI [--mock] <status | watch | set-mode MODE | battery-conservation on|off | custom-mode | power-limit pl1|pl2|tgp WATTS | refresh-rate HZ | graphics-mode hybrid|discrete | keyboard-color RRGGBB | keyboard-brightness LEVEL>".into()),
+        _ => return Err("usage: LegionCLI [--mock] <status | watch | set-mode MODE | battery-conservation on|off | custom-mode | power-limit pl1|pl2|tgp WATTS | refresh-rate HZ | graphics-mode hybrid|discrete | keyboard-color RRGGBB | keyboard-brightness LEVEL | plugins-reload | plugin ID enable|disable>".into()),
     }
     Ok(())
 }

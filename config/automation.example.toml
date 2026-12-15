@@ -1,0 +1,15 @@
+[[pipeline]]
+trigger = "on_battery"
+cooldown_seconds = 10
+
+[[pipeline.actions]]
+type = "performance"
+mode = "quiet"
+
+[[pipeline]]
+trigger = "on_ac"
+cooldown_seconds = 10
+
+[[pipeline.actions]]
+type = "performance"
+mode = "balanced"

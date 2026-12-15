@@ -7,4 +7,8 @@ publish.workspace = true
 [dependencies]
 legion-common.workspace = true
 legion-hal.workspace = true
+serde.workspace = true
 tokio.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+tracing.workspace = true

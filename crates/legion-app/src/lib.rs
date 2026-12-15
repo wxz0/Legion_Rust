@@ -35,6 +35,18 @@ impl Client {
         self.request(Call::Apply(action)).await
     }
 
+    pub async fn reload_plugins(&self) -> Result<Snapshot, IpcError> {
+        self.request(Call::ReloadPlugins).await
+    }
+
+    pub async fn set_plugin_enabled(
+        &self,
+        id: String,
+        enabled: bool,
+    ) -> Result<Snapshot, IpcError> {
+        self.request(Call::SetPluginEnabled { id, enabled }).await
+    }
+
     // Calling again after a disconnect always retrieves a fresh snapshot first.
     pub async fn subscribe(&self) -> Result<(Snapshot, Subscription), IpcError> {
         legion_ipc::subscribe(&self.endpoint, self.next_id()).await

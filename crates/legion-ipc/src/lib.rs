@@ -38,27 +38,38 @@ pub trait Handler: Send + Sync + 'static {
     fn dispatch(&self, call: Call) -> impl Future<Output = Result<Snapshot, ApiError>> + Send;
 }
 
-pub async fn serve(endpoint: Endpoint, handler: impl Handler) -> io::Result<()> {
-    let listener = endpoint.listener()?;
-    let mut pending = listener.create(true)?;
-    let limit = Arc::new(Semaphore::new((CONNECTION_LIMIT - 1) as usize));
-    let handler = Arc::new(handler);
-    loop {
-        let permit = limit
-            .clone()
-            .acquire_owned()
-            .await
-            .expect("semaphore is open");
-        pending.connect().await?;
-        let active = pending;
-        pending = listener.create(false)?;
-        let handler = handler.clone();
-        tokio::spawn(async move {
-            let _permit = permit;
-            if let Err(error) = serve_connection(active, &*handler).await {
-                tracing::debug!(%error, "pipe connection closed");
-            }
-        });
+pub struct Server {
+    listener: pipe::Listener,
+    pending: NamedPipeServer,
+}
+
+impl Server {
+    pub fn bind(endpoint: Endpoint) -> io::Result<Self> {
+        let listener = endpoint.listener()?;
+        let pending = listener.create(true)?;
+        Ok(Self { listener, pending })
+    }
+
+    pub async fn run(mut self, handler: impl Handler) -> io::Result<()> {
+        let limit = Arc::new(Semaphore::new((CONNECTION_LIMIT - 1) as usize));
+        let handler = Arc::new(handler);
+        loop {
+            let permit = limit
+                .clone()
+                .acquire_owned()
+                .await
+                .expect("semaphore is open");
+            self.pending.connect().await?;
+            let next = self.listener.create(false)?;
+            let active = std::mem::replace(&mut self.pending, next);
+            let handler = handler.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                if let Err(error) = serve_connection(active, &*handler).await {
+                    tracing::debug!(%error, "pipe connection closed");
+                }
+            });
+        }
     }
 }
 
@@ -224,9 +235,14 @@ mod tests {
             conflicts: None,
             telemetry: Default::default(),
             advanced: Default::default(),
+            active_plugins: Vec::new(),
         };
         let (state, _) = watch::channel(initial.clone());
-        let server = tokio::spawn(serve(endpoint.clone(), TestHandler(state)));
+        let server = tokio::spawn(
+            Server::bind(endpoint.clone())
+                .unwrap()
+                .run(TestHandler(state)),
+        );
         let (snapshot, mut stream) = subscribe(&endpoint, 1).await.unwrap();
         assert_eq!(snapshot, initial);
 

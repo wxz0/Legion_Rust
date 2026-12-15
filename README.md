@@ -45,6 +45,12 @@ cargo run -p legion-cli -- --mock keyboard-brightness 2
 
 Agent 接收 Windows 的电源与显示变化通知，并在可用时订阅 Lenovo WMI 热模式事件。唤醒和检测到外部模式切换后会重新读取设备状态。
 
+## 自动化
+
+Agent 可通过 `--automation config/automation.example.toml` 加载规则。规则包含触发条件、冷却时间和按顺序运行的动作。支持交流电源切换、休眠唤醒、指定进程启动与退出、温度阈值和设备状态变化。
+
+通过 `--plugins DIR` 加载 Lua 插件目录。插件需要显式授权读取状态或请求写入。使用 `LegionCLI plugins-reload` 重读目录，或用 `LegionCLI plugin ID disable` 热停用一个插件。手动控制优先，所有硬件写入继续经过驱动、供电和范围检查。
+
 ## 验证
 
 ```powershell

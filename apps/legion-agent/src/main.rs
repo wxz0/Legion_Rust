@@ -1,30 +1,46 @@
 #[cfg(windows)]
 mod windows {
-    use std::sync::Arc;
+    use std::{path::PathBuf, sync::Arc};
 
-    use legion_common::Snapshot;
+    use legion_common::{Snapshot, Trigger};
     use legion_device::WindowsHardware;
     use legion_hal::{Hardware, MockHardware};
-    use legion_ipc::{Endpoint, Handler};
+    use legion_ipc::{Endpoint, Handler, Server};
+    use legion_plugin::{Manager, PluginError};
     use legion_protocol::{ApiError, Call};
-    use legion_service::LegionService;
-    use tokio::sync::watch;
+    use legion_service::{AutomationEvent, ControlOrigin, LegionService, Pipelines};
+    use tokio::sync::{Mutex, broadcast, watch};
 
-    struct Agent<H>(Arc<LegionService<H>>);
+    struct Agent<H> {
+        service: Arc<LegionService<H>>,
+        plugins: Arc<Mutex<Manager>>,
+        temperature_pipelines: bool,
+    }
 
     impl<H: Hardware> Handler for Agent<H> {
         fn subscribe(&self) -> watch::Receiver<Snapshot> {
-            self.0.subscribe()
+            self.service.subscribe()
         }
 
         async fn dispatch(&self, call: Call) -> Result<Snapshot, ApiError> {
             let result = match call {
-                Call::GetState | Call::Subscribe => return Ok(self.0.snapshot()),
-                Call::SetPerformance { mode } => self.0.set_performance(mode).await,
+                Call::GetState | Call::Subscribe => return Ok(self.service.snapshot()),
+                Call::SetPerformance { mode } => self.service.set_performance(mode).await,
                 Call::SetBatteryConservation { enabled } => {
-                    self.0.set_battery_conservation(enabled).await
+                    self.service.set_battery_conservation(enabled).await
                 }
-                Call::Apply(action) => self.0.apply_advanced(action).await,
+                Call::Apply(action) => self.service.apply_advanced(action).await,
+                call @ (Call::ReloadPlugins | Call::SetPluginEnabled { .. }) => {
+                    let mut plugins = self.plugins.lock().await;
+                    let released = match call {
+                        Call::SetPluginEnabled { id, enabled } => plugins.set_enabled(&id, enabled),
+                        _ => plugins.reload(),
+                    }
+                    .map_err(plugin_error)?;
+                    self.service.release_plugins(&released).await;
+                    publish_plugins(&self.service, &plugins, self.temperature_pipelines);
+                    return Ok(self.service.snapshot());
+                }
             };
             result.map_err(|error| {
                 tracing::warn!(%error, "hardware command rejected");
@@ -41,29 +57,137 @@ mod windows {
                     .unwrap_or_else(|_| "info".into()),
             )
             .init();
-        let args = std::env::args().skip(1).collect::<Vec<_>>();
-        match args.as_slice() {
-            [] => serve(false, WindowsHardware::detect().await?).await,
-            [flag] if flag == "--mock" => serve(true, MockHardware::default()).await,
-            [flag] if flag == "--probe" => {
-                let hardware = WindowsHardware::detect().await?;
-                println!("{}", serde_json::to_string_pretty(&hardware.snapshot())?);
-                Ok(())
-            }
-            _ => Err("usage: LegionAgent [--mock | --probe]".into()),
+        let options = Options::parse()?;
+        if options.probe {
+            let hardware = WindowsHardware::detect().await?;
+            println!("{}", serde_json::to_string_pretty(&hardware.snapshot())?);
+            return Ok(());
+        }
+        if options.mock {
+            serve(options, MockHardware::default()).await
+        } else {
+            serve(options, WindowsHardware::detect().await?).await
         }
     }
 
-    async fn serve(mock: bool, hardware: impl Hardware) -> Result<(), Box<dyn std::error::Error>> {
+    async fn serve(
+        options: Options,
+        hardware: impl Hardware,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mock = options.mock;
         tracing::info!(mock, "starting legion agent");
         let service = Arc::new(LegionService::new(hardware));
+        let pipelines = options
+            .automation
+            .as_deref()
+            .map(Pipelines::load)
+            .transpose()?
+            .unwrap_or_default();
+        let samples = pipelines.samples_temperature();
+        let games = pipelines.games();
+        let manager = Manager::new(options.plugins)?;
+        publish_plugins(&service, &manager, samples);
+        let plugins = Arc::new(Mutex::new(manager));
+        let events = service.events();
+        let server = Server::bind(Endpoint::current(mock)?)?;
+        service.emit(Trigger::Startup.into());
         tokio::select! {
-            result = legion_ipc::serve(Endpoint::current(mock)?, Agent(service.clone())) => result?,
+            result = server.run(Agent { service: service.clone(), plugins: plugins.clone(), temperature_pipelines: samples }) => result?,
             () = service.monitor(mock) => {},
             () = service.listen() => {},
+            () = service.watch_games(games) => {},
+            () = service.expire_leases() => {},
+            () = automate(&service, plugins, pipelines, events) => {},
             result = tokio::signal::ctrl_c() => result?,
         }
         Ok(())
+    }
+
+    async fn automate<H: Hardware>(
+        service: &LegionService<H>,
+        plugins: Arc<Mutex<Manager>>,
+        mut pipelines: Pipelines,
+        mut events: broadcast::Receiver<AutomationEvent>,
+    ) {
+        loop {
+            let event = match events.recv().await {
+                Ok(event) => event,
+                Err(broadcast::error::RecvError::Lagged(count)) => {
+                    tracing::warn!(count, "automation events were skipped");
+                    continue;
+                }
+                Err(broadcast::error::RecvError::Closed) => return,
+            };
+            for chain in pipelines.actions(&event, &service.snapshot()) {
+                for action in chain {
+                    if let Err(error) = service.apply(ControlOrigin::Pipeline, action).await {
+                        tracing::debug!(%error, "pipeline action was rejected");
+                        break;
+                    }
+                }
+            }
+            let mut plugins = plugins.lock().await;
+            let result = plugins.run(event.trigger, &service.snapshot());
+            if !result.disabled.is_empty() {
+                service.release_plugins(&result.disabled).await;
+                publish_plugins(service, &plugins, pipelines.samples_temperature());
+            }
+            for (plugin, action) in result.actions {
+                if let Err(error) = service.apply(ControlOrigin::Plugin(plugin), action).await {
+                    tracing::debug!(%error, "plugin action was rejected");
+                }
+            }
+        }
+    }
+
+    fn publish_plugins<H: Hardware>(
+        service: &LegionService<H>,
+        plugins: &Manager,
+        temperature_pipelines: bool,
+    ) {
+        service.update_plugins(plugins.enabled());
+        service.set_background_sampling(temperature_pipelines || plugins.wants_temperature());
+    }
+
+    fn plugin_error(error: PluginError) -> ApiError {
+        tracing::warn!(%error, "plugin update failed");
+        ApiError::Backend
+    }
+
+    #[derive(Default)]
+    struct Options {
+        mock: bool,
+        probe: bool,
+        automation: Option<PathBuf>,
+        plugins: Option<PathBuf>,
+    }
+
+    impl Options {
+        fn parse() -> Result<Self, Box<dyn std::error::Error>> {
+            const USAGE: &str =
+                "usage: LegionAgent [--mock] [--automation FILE] [--plugins DIR] | --probe";
+            let mut options = Self::default();
+            let mut args = std::env::args_os().skip(1);
+            while let Some(flag) = args.next() {
+                match flag.to_str() {
+                    Some("--mock") if !options.mock => options.mock = true,
+                    Some("--probe") if !options.probe => options.probe = true,
+                    Some("--automation") if options.automation.is_none() => {
+                        options.automation = Some(args.next().ok_or(USAGE)?.into());
+                    }
+                    Some("--plugins") if options.plugins.is_none() => {
+                        options.plugins = Some(args.next().ok_or(USAGE)?.into());
+                    }
+                    _ => return Err(USAGE.into()),
+                }
+            }
+            if options.probe
+                && (options.mock || options.automation.is_some() || options.plugins.is_some())
+            {
+                return Err(USAGE.into());
+            }
+            Ok(options)
+        }
     }
 }
 

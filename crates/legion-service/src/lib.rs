@@ -1,22 +1,40 @@
-use legion_common::{AdvancedAction, HalError, PerformanceMode, Snapshot};
+mod arbitration;
+mod automation;
+
+use legion_common::{AdvancedAction, ControlAction, HalError, PerformanceMode, Snapshot};
 use legion_hal::Hardware;
-use tokio::sync::{Mutex, Notify, watch};
+use tokio::{
+    sync::{Mutex, Notify, broadcast, watch},
+    time::Instant,
+};
+
+use arbitration::Arbiter;
+pub use arbitration::ControlOrigin;
+pub use automation::{AutomationEvent, Pipelines};
 
 pub struct LegionService<H> {
-    hardware: Mutex<H>,
+    hardware: Mutex<(H, Arbiter)>,
     state: watch::Sender<Snapshot>,
+    events: broadcast::Sender<AutomationEvent>,
+    lease_changed: Notify,
     #[cfg(windows)]
     monitor_requested: Notify,
+    #[cfg(windows)]
+    background_sampling: watch::Sender<bool>,
 }
 
 impl<H: Hardware> LegionService<H> {
     pub fn new(hardware: H) -> Self {
         let (state, _) = watch::channel(hardware.snapshot());
         Self {
-            hardware: Mutex::new(hardware),
+            hardware: Mutex::new((hardware, Arbiter::default())),
             state,
+            events: broadcast::channel(32).0,
+            lease_changed: Notify::new(),
             #[cfg(windows)]
             monitor_requested: Notify::new(),
+            #[cfg(windows)]
+            background_sampling: watch::channel(false).0,
         }
     }
 
@@ -31,33 +49,90 @@ impl<H: Hardware> LegionService<H> {
         self.state.borrow().clone()
     }
 
+    pub fn events(&self) -> broadcast::Receiver<AutomationEvent> {
+        self.events.subscribe()
+    }
+
+    pub fn emit(&self, event: AutomationEvent) {
+        let _ = self.events.send(event);
+    }
+
     pub async fn set_performance(&self, mode: PerformanceMode) -> Result<Snapshot, HalError> {
-        let mut hardware = self.hardware.lock().await;
-        if !hardware.snapshot().performance_modes.contains(&mode) {
-            return Err(HalError::Unsupported);
-        }
-        let result = hardware.set_performance(mode).await;
-        let snapshot = self.publish(hardware.snapshot());
-        result.map(|()| snapshot)
+        self.apply(ControlOrigin::User, ControlAction::Performance { mode })
+            .await
     }
 
     pub async fn set_battery_conservation(&self, enabled: bool) -> Result<Snapshot, HalError> {
-        let mut hardware = self.hardware.lock().await;
-        let result = hardware.set_battery_conservation(enabled).await;
-        let snapshot = self.publish(hardware.snapshot());
-        result.map(|()| snapshot)
+        self.apply(ControlOrigin::User, ControlAction::Conservation { enabled })
+            .await
     }
 
     pub async fn apply_advanced(&self, action: AdvancedAction) -> Result<Snapshot, HalError> {
-        let mut hardware = self.hardware.lock().await;
-        let result = hardware.apply_advanced(action).await;
+        self.apply(
+            ControlOrigin::User,
+            ControlAction::Device { command: action },
+        )
+        .await
+    }
+
+    pub async fn apply(
+        &self,
+        origin: ControlOrigin,
+        action: ControlAction,
+    ) -> Result<Snapshot, HalError> {
+        let mut controlled = self.hardware.lock().await;
+        let (hardware, arbiter) = &mut *controlled;
+        let before = hardware.snapshot();
+        arbiter.check(&action, &origin, Instant::now())?;
+        let result = write(hardware, action.clone()).await;
         let snapshot = self.publish(hardware.snapshot());
+        if result.is_ok() {
+            arbiter.set(action, origin, &before, Instant::now());
+            self.lease_changed.notify_one();
+        }
         result.map(|()| snapshot)
+    }
+
+    pub async fn release_plugins(&self, ids: &[String]) {
+        let mut controlled = self.hardware.lock().await;
+        let (hardware, arbiter) = &mut *controlled;
+        let restore = arbiter.release(&hardware.snapshot(), ids, Instant::now());
+        for action in restore {
+            if let Err(error) = write(hardware, action).await {
+                tracing::warn!(%error, "could not restore state after plugin lease");
+            }
+        }
+        self.publish(hardware.snapshot());
+    }
+
+    pub async fn expire_leases(&self) {
+        loop {
+            let next = self.hardware.lock().await.1.next_expiry();
+            if let Some(expiry) = next {
+                tokio::select! {
+                    () = tokio::time::sleep_until(expiry) => self.release_plugins(&[]).await,
+                    () = self.lease_changed.notified() => {},
+                }
+            } else {
+                self.lease_changed.notified().await;
+            }
+        }
+    }
+
+    pub fn update_plugins(&self, plugins: Vec<String>) {
+        self.state.send_if_modified(|state| {
+            if state.active_plugins == plugins {
+                return false;
+            }
+            state.active_plugins = plugins;
+            true
+        });
     }
 
     fn publish(&self, mut snapshot: Snapshot) -> Snapshot {
         self.state.send_if_modified(|current| {
             snapshot.telemetry = current.telemetry;
+            snapshot.active_plugins.clone_from(&current.active_plugins);
             if *current == snapshot {
                 return false;
             }
@@ -68,47 +143,124 @@ impl<H: Hardware> LegionService<H> {
     }
 }
 
+async fn write<H: Hardware>(hardware: &mut H, action: ControlAction) -> Result<(), HalError> {
+    match action {
+        ControlAction::Performance { mode }
+            if hardware.snapshot().performance_modes.contains(&mode) =>
+        {
+            hardware.set_performance(mode).await
+        }
+        ControlAction::Performance { .. } => Err(HalError::Unsupported),
+        ControlAction::Conservation { enabled } => hardware.set_battery_conservation(enabled).await,
+        ControlAction::Device { command } => hardware.apply_advanced(command).await,
+    }
+}
+
 #[cfg(windows)]
 impl<H: Hardware> LegionService<H> {
     pub async fn listen(&self) {
-        use legion_common::HardwareEvent;
+        use legion_common::{HardwareEvent, Trigger};
+        use legion_hal::backends::power::power_status;
         use tokio::sync::broadcast::error::RecvError;
-        let source = self.hardware.lock().await.events();
+        let source = self.hardware.lock().await.0.events();
+        let mut last_power = None;
         if let Some(mut events) = source {
             loop {
-                match events.recv().await {
-                    Ok(HardwareEvent::Suspend) => {}
-                    Ok(_) | Err(RecvError::Lagged(_)) => self.refresh().await,
+                let trigger = match events.recv().await {
+                    Ok(HardwareEvent::Suspend) => Some(Trigger::Suspend),
+                    Ok(HardwareEvent::Resume) => {
+                        self.refresh(false).await;
+                        Some(Trigger::Resume)
+                    }
+                    Ok(HardwareEvent::ThermalModeChanged) => self
+                        .refresh(true)
+                        .await
+                        .then_some(Trigger::ThermalModeChanged),
+                    Ok(HardwareEvent::DisplayChanged) => {
+                        self.refresh(false).await;
+                        Some(Trigger::DisplayChanged)
+                    }
+                    Ok(HardwareEvent::PowerSourceChanged) => {
+                        self.refresh(false).await;
+                        let current = match power_status().ok().map(|status| status.ACLineStatus) {
+                            Some(1) => Some(Trigger::OnAc),
+                            Some(0) => Some(Trigger::OnBattery),
+                            _ => None,
+                        };
+                        if last_power == current {
+                            None
+                        } else {
+                            last_power = current;
+                            current
+                        }
+                    }
+                    Err(RecvError::Lagged(_)) => {
+                        self.refresh(false).await;
+                        None
+                    }
                     Err(RecvError::Closed) => break,
+                };
+                if let Some(trigger) = trigger {
+                    self.emit(trigger.into());
                 }
             }
         }
         std::future::pending::<()>().await;
     }
 
-    async fn refresh(&self) {
-        let mut hardware = self.hardware.lock().await;
+    async fn refresh(&self, from_hotkey: bool) -> bool {
+        let mut controlled = self.hardware.lock().await;
+        let (hardware, arbiter) = &mut *controlled;
+        let before = hardware.snapshot();
         hardware.refresh().await;
-        self.publish(hardware.snapshot());
+        let after = hardware.snapshot();
+        let changed = before.performance_mode != after.performance_mode;
+        if from_hotkey && changed {
+            let action = after.performance_mode.map_or(
+                ControlAction::Device {
+                    command: AdvancedAction::ActivateCustomMode,
+                },
+                |mode| ControlAction::Performance { mode },
+            );
+            arbiter.set(action, ControlOrigin::User, &after, Instant::now());
+        }
+        self.publish(after);
+        changed
+    }
+
+    pub fn set_background_sampling(&self, enabled: bool) {
+        self.background_sampling.send_if_modified(|current| {
+            if *current == enabled {
+                return false;
+            }
+            *current = enabled;
+            true
+        });
     }
 
     pub async fn monitor(&self, mock: bool) {
-        use legion_common::Telemetry;
+        use legion_common::{Telemetry, Trigger};
         use legion_hal::backends::telemetry::SystemTelemetry;
         use tokio::time::{Duration, MissedTickBehavior, interval};
 
+        let mut background = self.background_sampling.subscribe();
         loop {
-            while self.state.receiver_count() == 0 {
-                self.monitor_requested.notified().await;
+            while !*background.borrow() && self.state.receiver_count() == 0 {
+                tokio::select! {
+                    () = self.monitor_requested.notified() => {},
+                    _ = background.changed() => {},
+                }
             }
+            let always_sample = *background.borrow_and_update();
             let mut source = (!mock).then(SystemTelemetry::open);
-            let mut ticks = interval(Duration::from_secs(1));
+            let mut ticks = interval(Duration::from_secs(if always_sample { 2 } else { 1 }));
             ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
             let mut sample_number = 0u8;
             loop {
                 tokio::select! {
                     biased;
-                    _ = self.state.closed() => break,
+                    _ = background.changed() => break,
+                    _ = self.state.closed(), if !always_sample => break,
                     _ = ticks.tick() => {
                         let sample = if let Some(source) = source.as_mut() {
                             source.sample()
@@ -120,14 +272,50 @@ impl<H: Hardware> LegionService<H> {
                             }
                         };
                         self.update_telemetry(sample);
+                        if always_sample {
+                            self.emit(Trigger::Temperature.into());
+                        }
                         if sample_number.is_multiple_of(8) {
-                            self.refresh().await;
+                            self.refresh(false).await;
                         }
                         sample_number = sample_number.wrapping_add(1);
                     }
                 }
             }
             self.update_telemetry(Telemetry::default());
+        }
+    }
+
+    pub async fn watch_games(&self, games: Vec<String>) {
+        use legion_common::Trigger;
+        use std::collections::BTreeSet;
+        use tokio::time::{Duration, MissedTickBehavior, interval};
+
+        if games.is_empty() {
+            std::future::pending::<()>().await;
+        }
+        let mut previous = BTreeSet::new();
+        let mut ticks = interval(Duration::from_secs(2));
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            ticks.tick().await;
+            match legion_hal::backends::processes::running(&games) {
+                Ok(current) => {
+                    for (trigger, names) in [
+                        (Trigger::GameStarted, current.difference(&previous)),
+                        (Trigger::GameStopped, previous.difference(&current)),
+                    ] {
+                        for executable in names {
+                            self.emit(AutomationEvent {
+                                trigger,
+                                executable: Some(executable.clone()),
+                            });
+                        }
+                    }
+                    previous = current;
+                }
+                Err(error) => tracing::debug!(%error, "could not enumerate configured games"),
+            }
         }
     }
 

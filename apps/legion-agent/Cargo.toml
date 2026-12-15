@@ -13,6 +13,7 @@ legion-common.workspace = true
 legion-device.workspace = true
 legion-hal.workspace = true
 legion-ipc.workspace = true
+legion-plugin.workspace = true
 legion-protocol.workspace = true
 legion-service.workspace = true
 serde_json.workspace = true

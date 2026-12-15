@@ -105,6 +105,7 @@ impl Hardware for MockHardware {
             conflicts: Some(Vec::new()),
             telemetry: Default::default(),
             advanced: self.advanced.clone(),
+            active_plugins: Vec::new(),
         }
     }
 
