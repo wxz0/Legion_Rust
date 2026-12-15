@@ -3,7 +3,7 @@ use std::{
     io,
     os::windows::{
         fs::OpenOptionsExt,
-        io::{FromRawHandle, IntoRawHandle, OwnedHandle},
+        io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle},
     },
     ptr::{NonNull, null_mut},
 };
@@ -16,7 +16,8 @@ use windows_sys::Win32::{
             ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
             SDDL_REVISION_1,
         },
-        GetTokenInformation, SECURITY_ATTRIBUTES, TOKEN_GROUPS, TOKEN_QUERY, TokenLogonSid,
+        GetTokenInformation, SECURITY_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_QUERY,
+        TokenElevation, TokenLogonSid,
     },
     Storage::FileSystem::{
         FILE_APPEND_DATA, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
@@ -59,6 +60,7 @@ impl Endpoint {
         let rights = if self.mock {
             String::from("FA")
         } else {
+            require_elevation()?;
             format!("0x{CLIENT_RIGHTS:x}")
         };
         let sddl = format!(
@@ -142,14 +144,43 @@ impl<T> Drop for LocalMemory<T> {
     }
 }
 
-fn logon_sid() -> io::Result<String> {
+fn query_token() -> io::Result<OwnedHandle> {
     let mut token = null_mut();
     // The current process pseudo-handle is valid and the output is a new token handle.
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    let token = unsafe { OwnedHandle::from_raw_handle(token) };
-    use std::os::windows::io::AsRawHandle;
+    Ok(unsafe { OwnedHandle::from_raw_handle(token) })
+}
+
+fn require_elevation() -> io::Result<()> {
+    let token = query_token()?;
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut size = 0;
+    // The process token is queryable and the output buffer fits TOKEN_ELEVATION.
+    if unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenElevation,
+            (&raw mut elevation).cast(),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut size,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if elevation.TokenIsElevated == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the hardware agent requires an elevated Windows session",
+        ));
+    }
+    Ok(())
+}
+
+fn logon_sid() -> io::Result<String> {
+    let token = query_token()?;
     let mut size = 0;
     unsafe {
         GetTokenInformation(

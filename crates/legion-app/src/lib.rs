@@ -27,6 +27,10 @@ impl Client {
         self.request(Call::SetPerformance { mode }).await
     }
 
+    pub async fn set_battery_conservation(&self, enabled: bool) -> Result<Snapshot, IpcError> {
+        self.request(Call::SetBatteryConservation { enabled }).await
+    }
+
     // Calling again after a disconnect always retrieves a fresh snapshot first.
     pub async fn subscribe(&self) -> Result<(Snapshot, Subscription), IpcError> {
         legion_ipc::subscribe(&self.endpoint, self.next_id()).await

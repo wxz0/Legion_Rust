@@ -12,6 +12,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         [command, mode] if command == "set-mode" => {
             print_state(&client.set_performance(mode.parse()?).await?)?;
         }
+        [command, state] if command == "battery-conservation" => {
+            let enabled = match state.as_str() {
+                "on" => true,
+                "off" => false,
+                _ => return Err("expected on or off".into()),
+            };
+            print_state(&client.set_battery_conservation(enabled).await?)?;
+        }
         [command] if command == "watch" => loop {
             let (snapshot, mut subscription) = client.subscribe().await?;
             print_state(&snapshot)?;
@@ -25,7 +33,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         },
-        _ => return Err("usage: LegionCLI [--mock] <status | set-mode MODE | watch>".into()),
+        _ => return Err("usage: LegionCLI [--mock] <status | set-mode MODE | battery-conservation on|off | watch>".into()),
     }
     Ok(())
 }

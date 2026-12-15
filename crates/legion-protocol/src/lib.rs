@@ -21,6 +21,8 @@ pub enum Call {
     Subscribe,
     #[serde(rename = "performance.set_mode")]
     SetPerformance { mode: PerformanceMode },
+    #[serde(rename = "battery.set_conservation")]
+    SetBatteryConservation { enabled: bool },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -68,6 +70,10 @@ pub enum ApiError {
     Unsupported,
     #[error("hardware access denied")]
     AccessDenied,
+    #[error("performance mode requires AC power")]
+    RequiresAc,
+    #[error("another Lenovo controller may be active")]
+    Conflict,
     #[error("hardware operation failed; see agent logs")]
     Backend,
 }
@@ -77,6 +83,8 @@ impl From<&HalError> for ApiError {
         match error {
             HalError::Unsupported => Self::Unsupported,
             HalError::AccessDenied => Self::AccessDenied,
+            HalError::RequiresAc => Self::RequiresAc,
+            HalError::Conflict => Self::Conflict,
             HalError::Backend(_) => Self::Backend,
         }
     }

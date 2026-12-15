@@ -8,8 +8,10 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
+async-trait = "0.1"
 legion-app = { path = "crates/legion-app" }
 legion-common = { path = "crates/legion-common" }
+legion-device = { path = "crates/legion-device" }
 legion-hal = { path = "crates/legion-hal" }
 legion-ipc = { path = "crates/legion-ipc" }
 legion-protocol = { path = "crates/legion-protocol" }
@@ -22,3 +24,4 @@ tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "signal",
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 windows-sys = "0.61"
+wmi = { version = "0.18.4", default-features = false }

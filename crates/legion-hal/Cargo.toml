@@ -6,3 +6,10 @@ publish.workspace = true
 
 [dependencies]
 legion-common.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+serde.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_IO", "Win32_System_Power"] }
+wmi.workspace = true

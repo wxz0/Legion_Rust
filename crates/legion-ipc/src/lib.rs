@@ -218,6 +218,10 @@ mod tests {
         let initial = Snapshot {
             mock: true,
             performance_mode: Some(PerformanceMode::Balanced),
+            performance_modes: vec![PerformanceMode::Quiet, PerformanceMode::Balanced],
+            battery_conservation: None,
+            machine: None,
+            conflicts: None,
         };
         let (state, _) = watch::channel(initial.clone());
         let server = tokio::spawn(serve(endpoint.clone(), TestHandler(state)));

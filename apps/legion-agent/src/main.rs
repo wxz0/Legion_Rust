@@ -1,29 +1,32 @@
 #[cfg(windows)]
 mod windows {
     use legion_common::Snapshot;
-    use legion_hal::MockHardware;
+    use legion_device::WindowsHardware;
+    use legion_hal::{Hardware, MockHardware};
     use legion_ipc::{Endpoint, Handler};
     use legion_protocol::{ApiError, Call};
     use legion_service::LegionService;
     use tokio::sync::watch;
 
-    struct Agent(LegionService<MockHardware>);
+    struct Agent<H>(LegionService<H>);
 
-    impl Handler for Agent {
+    impl<H: Hardware> Handler for Agent<H> {
         fn subscribe(&self) -> watch::Receiver<Snapshot> {
             self.0.subscribe()
         }
 
         async fn dispatch(&self, call: Call) -> Result<Snapshot, ApiError> {
-            match call {
-                Call::GetState | Call::Subscribe => Ok(self.subscribe().borrow().clone()),
-                Call::SetPerformance { mode } => {
-                    self.0.set_performance(mode).await.map_err(|error| {
-                        tracing::warn!(%error, "could not set performance mode");
-                        ApiError::from(&error)
-                    })
+            let result = match call {
+                Call::GetState | Call::Subscribe => return Ok(self.subscribe().borrow().clone()),
+                Call::SetPerformance { mode } => self.0.set_performance(mode).await,
+                Call::SetBatteryConservation { enabled } => {
+                    self.0.set_battery_conservation(enabled).await
                 }
-            }
+            };
+            result.map_err(|error| {
+                tracing::warn!(%error, "hardware command rejected");
+                ApiError::from(&error)
+            })
         }
     }
 
@@ -36,13 +39,23 @@ mod windows {
             )
             .init();
         let args = std::env::args().skip(1).collect::<Vec<_>>();
-        if args.as_slice() != ["--mock"] {
-            return Err("usage: LegionAgent --mock".into());
+        match args.as_slice() {
+            [] => serve(false, WindowsHardware::detect().await?).await,
+            [flag] if flag == "--mock" => serve(true, MockHardware::default()).await,
+            [flag] if flag == "--probe" => {
+                let hardware = WindowsHardware::detect().await?;
+                println!("{}", serde_json::to_string_pretty(&hardware.snapshot())?);
+                Ok(())
+            }
+            _ => Err("usage: LegionAgent [--mock | --probe]".into()),
         }
-        tracing::info!("starting mock agent");
-        let agent = Agent(LegionService::new(MockHardware::default()));
+    }
+
+    async fn serve(mock: bool, hardware: impl Hardware) -> Result<(), Box<dyn std::error::Error>> {
+        tracing::info!(mock, "starting legion agent");
+        let agent = Agent(LegionService::new(hardware));
         tokio::select! {
-            result = legion_ipc::serve(Endpoint::current(true)?, agent) => result?,
+            result = legion_ipc::serve(Endpoint::current(mock)?, agent) => result?,
             result = tokio::signal::ctrl_c() => result?,
         }
         Ok(())

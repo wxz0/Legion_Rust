@@ -13,8 +13,17 @@ cargo run -p legion-agent -- --mock
 ```powershell
 cargo run -p legion-cli -- --mock status
 cargo run -p legion-cli -- --mock set-mode quiet
+cargo run -p legion-cli -- --mock battery-conservation on
 cargo run -p legion-cli -- --mock watch
 ```
+
+## 真机探测与控制
+
+`cargo run -p legion-agent -- --probe` 输出只读探测结果，包括机型、BIOS、驱动状态和冲突服务。
+在同一个 Windows 登录会话内，以管理员身份运行 `cargo run -p legion-agent`，再从普通终端运行 `cargo run -p legion-cli -- status`。
+真机写入根据运行时能力、供电和联想控制服务状态放行。
+
+WMI 方法与 EnergyDrv 电池协议的参考版本为 [Lenovo Legion Toolkit ab16eb1](https://github.com/LenovoLegionToolkit-Team/LenovoLegionToolkit/tree/ab16eb1b7972eee998cd845a7ca0b2c5c5e67997)。[上游采用 GPLv3 并附带插件链接例外](https://github.com/LenovoLegionToolkit-Team/LenovoLegionToolkit/blob/ab16eb1b7972eee998cd845a7ca0b2c5c5e67997/LICENSE)。
 
 ## 验证
 

@@ -3,3 +3,10 @@ name = "legion-device"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+async-trait.workspace = true
+legion-common.workspace = true
+legion-hal.workspace = true
+tokio.workspace = true
+tracing.workspace = true

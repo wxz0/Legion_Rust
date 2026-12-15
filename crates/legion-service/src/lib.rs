@@ -22,11 +22,22 @@ impl<H: Hardware> LegionService<H> {
 
     pub async fn set_performance(&self, mode: PerformanceMode) -> Result<Snapshot, HalError> {
         let mut hardware = self.hardware.lock().await;
-        if hardware.snapshot().performance_mode.is_none() {
+        if !hardware.snapshot().performance_modes.contains(&mode) {
             return Err(HalError::Unsupported);
         }
         let result = hardware.set_performance(mode).await;
-        let snapshot = hardware.snapshot();
+        let snapshot = self.publish(hardware.snapshot());
+        result.map(|()| snapshot)
+    }
+
+    pub async fn set_battery_conservation(&self, enabled: bool) -> Result<Snapshot, HalError> {
+        let mut hardware = self.hardware.lock().await;
+        let result = hardware.set_battery_conservation(enabled).await;
+        let snapshot = self.publish(hardware.snapshot());
+        result.map(|()| snapshot)
+    }
+
+    fn publish(&self, snapshot: Snapshot) -> Snapshot {
         self.state.send_if_modified(|current| {
             if *current == snapshot {
                 return false;
@@ -34,6 +45,6 @@ impl<H: Hardware> LegionService<H> {
             current.clone_from(&snapshot);
             true
         });
-        result.map(|()| snapshot)
+        snapshot
     }
 }
