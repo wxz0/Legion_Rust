@@ -34,10 +34,10 @@ enum Resource {
     Battery,
     AlwaysOnUsb,
     FlipToStart,
+    InstantBoot,
     LogoLight,
     Display,
     ScreenBrightness,
-    InstantBoot,
     Graphics,
     Keyboard,
 }
@@ -60,13 +60,13 @@ impl From<&ControlAction> for Resource {
                 }
                 AdvancedAction::AlwaysOnUsb { .. } => Self::AlwaysOnUsb,
                 AdvancedAction::FlipToStart { .. } => Self::FlipToStart,
+                AdvancedAction::InstantBoot { .. } => Self::InstantBoot,
                 AdvancedAction::LogoLight { .. } => Self::LogoLight,
                 AdvancedAction::ActivateCustomMode
                 | AdvancedAction::PowerLimit { .. }
                 | AdvancedAction::FanFullSpeed { .. }
                 | AdvancedAction::FanTable { .. }
                 | AdvancedAction::ResetFanTable => Self::Performance,
-                AdvancedAction::InstantBoot { .. } => Self::InstantBoot,
                 AdvancedAction::KeyboardColor { .. }
                 | AdvancedAction::KeyboardZones { .. }
                 | AdvancedAction::KeyboardBrightness { .. }

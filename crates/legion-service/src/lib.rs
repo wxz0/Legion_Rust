@@ -367,6 +367,22 @@ impl<H: Hardware> LegionService<H> {
         std::future::pending::<()>().await;
     }
 
+    async fn sync_hotkeys(&self, backlight: bool, locks: bool) {
+        for delay_ms in [0u64, 150] {
+            if delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            }
+            let mut controlled = self.hardware.lock().await;
+            if backlight {
+                controlled.0.refresh_white_backlight().await;
+            }
+            if locks {
+                controlled.0.refresh_peripheral_locks().await;
+            }
+            self.publish(controlled.0.snapshot());
+        }
+    }
+
     async fn refresh(&self, from_hotkey: bool) -> bool {
         let mut controlled = self.hardware.lock().await;
         let (hardware, arbiter) = &mut *controlled;
@@ -442,6 +458,10 @@ impl<H: Hardware> LegionService<H> {
                                 gpu_celsius: poll_gpu.then(|| 43 + i32::from(sample_number % 5)),
                                 gpu_percent: poll_gpu.then(|| 15 + sample_number % 10),
                                 gpu_mhz: poll_gpu.then(|| 1440 + u32::from(sample_number % 5) * 45),
+                                memory_percent: Some(46 + sample_number % 6),
+                                memory_used_mb: Some(15_100 + u32::from(sample_number % 6) * 180),
+                                memory_total_mb: Some(32_768),
+                                memory_mhz: Some(5200),
                                 fan1_rpm: Some(1700 + u32::from(sample_number % 4) * 100),
                                 fan2_rpm: Some(1600 + u32::from(sample_number % 4) * 100),
                                 battery_percent: Some(72),
@@ -455,22 +475,6 @@ impl<H: Hardware> LegionService<H> {
                             if sample_number.is_multiple_of(4) {
                                 sensors = tokio::time::timeout(Duration::from_millis(400), thermal.thermal_readings())
                                     .await.unwrap_or_default();
-    async fn sync_hotkeys(&self, backlight: bool, locks: bool) {
-        for delay_ms in [0u64, 150] {
-            if delay_ms > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-            }
-            let mut controlled = self.hardware.lock().await;
-            if backlight {
-                controlled.0.refresh_white_backlight().await;
-            }
-            if locks {
-                controlled.0.refresh_peripheral_locks().await;
-            }
-            self.publish(controlled.0.snapshot());
-        }
-    }
-
                             }
                             sample.cpu_celsius = sensors.cpu_celsius;
                             sample.fan1_rpm = sensors.fan1_rpm;
@@ -483,6 +487,11 @@ impl<H: Hardware> LegionService<H> {
                         }
                         if sample_number.is_multiple_of(8) {
                             self.refresh(false).await;
+                        } else if sample_number.is_multiple_of(2) {
+                            let mut controlled = self.hardware.lock().await;
+                            controlled.0.refresh_white_backlight().await;
+                            controlled.0.refresh_peripheral_locks().await;
+                            self.publish(controlled.0.snapshot());
                         }
                         sample_number = sample_number.wrapping_add(1);
                     }
@@ -542,10 +551,6 @@ impl<H: Hardware> LegionService<H> {
                 return false;
             }
             state.telemetry = sample;
-                                memory_percent: Some(46 + sample_number % 6),
-                                memory_used_mb: Some(15_100 + u32::from(sample_number % 6) * 180),
-                                memory_total_mb: Some(32_768),
-                                memory_mhz: Some(5200),
             state.advanced.discrete_gpu = gpu;
             true
         });
@@ -571,11 +576,6 @@ mod preset_transactions {
         async fn resume(&mut self) {}
         async fn set_performance(&mut self, mode: PerformanceMode) -> Result<(), HalError> {
             self.inner.set_performance(mode).await
-                        } else if sample_number.is_multiple_of(2) {
-                            let mut controlled = self.hardware.lock().await;
-                            controlled.0.refresh_white_backlight().await;
-                            controlled.0.refresh_peripheral_locks().await;
-                            self.publish(controlled.0.snapshot());
         }
         async fn set_battery_conservation(&mut self, enabled: bool) -> Result<(), HalError> {
             self.inner.set_battery_conservation(enabled).await

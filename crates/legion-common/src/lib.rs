@@ -79,10 +79,6 @@ pub struct Telemetry {
     pub gpu_celsius: Option<i32>,
     pub gpu_percent: Option<u8>,
     pub gpu_mhz: Option<u32>,
-    pub fan1_rpm: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub motherboard_celsius: Option<i32>,
-    pub fan2_rpm: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_percent: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -91,6 +87,10 @@ pub struct Telemetry {
     pub memory_total_mb: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_mhz: Option<u32>,
+    pub fan1_rpm: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motherboard_celsius: Option<i32>,
+    pub fan2_rpm: Option<u32>,
     pub battery_percent: Option<u8>,
 }
 
@@ -121,11 +121,11 @@ pub struct AdvancedState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flip_to_start: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instant_boot: Option<InstantBootMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logo_light: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fn_lock: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instant_boot: Option<InstantBootMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub win_key_lock: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -195,10 +195,6 @@ pub enum AlwaysOnUsbMode {
     OnAlways,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct DisplayState {
-    pub refresh_hz: u32,
-    pub rates_hz: Vec<u32>,
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InstantBootMode {
@@ -208,6 +204,10 @@ pub enum InstantBootMode {
     AcAdapterAndUsbPowerDelivery,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DisplayState {
+    pub refresh_hz: u32,
+    pub rates_hz: Vec<u32>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -404,11 +404,11 @@ pub enum AdvancedAction {
     AlwaysOnUsb { mode: AlwaysOnUsbMode },
     BatteryNightCharge { enabled: bool },
     FlipToStart { enabled: bool },
+    InstantBoot { mode: InstantBootMode },
     LogoLight { enabled: bool },
     FnLock { enabled: bool },
     WinKeyLock { enabled: bool },
     TouchpadLock { enabled: bool },
-    InstantBoot { mode: InstantBootMode },
     Hdr { enabled: bool },
     Overdrive { enabled: bool },
     RestartDiscreteGpu,
@@ -423,11 +423,11 @@ pub enum HardwareEvent {
     DisplayChanged,
     PeripheralLocksChanged,
     WhiteBacklightChanged,
+    UtilityHotkey,
     RefreshRateHotkey,
 }
 
 impl AdvancedAction {
-    UtilityHotkey,
     pub const fn is_display_extension(&self) -> bool {
         match self {
             Self::GraphicsMode { mode } => mode.is_extended(),
@@ -467,11 +467,11 @@ impl AdvancedAction {
             | Self::AlwaysOnUsb { .. }
             | Self::BatteryNightCharge { .. }
             | Self::FlipToStart { .. }
+            | Self::InstantBoot { .. }
             | Self::LogoLight { .. } => false,
             _ => true,
         }
     }
-            | Self::InstantBoot { .. }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

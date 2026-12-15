@@ -271,11 +271,11 @@ impl Hardware for WindowsHardware {
                 Feature::AlwaysOnUsb => state.advanced.always_on_usb = None,
                 Feature::BatteryNightCharge => state.advanced.battery_night_charge = None,
                 Feature::FlipToStart => state.advanced.flip_to_start = None,
+                Feature::InstantBoot => state.advanced.instant_boot = None,
                 Feature::CustomPower => state.advanced.custom_power = None,
                 Feature::CustomFanCurve => {
                     if let Some(mode) = state.advanced.custom_power.as_mut() {
                         mode.firmware_fans.clear();
-                Feature::InstantBoot => state.advanced.instant_boot = None,
                         mode.fan_table = None;
                         mode.fan_full_speed = None;
                     }
@@ -350,11 +350,11 @@ impl Hardware for WindowsHardware {
                 self.snapshot.advanced.graphics_modes = modes;
             }
         }
+        self.refresh_peripheral_locks().await;
         self.refresh_white_backlight().await;
         let pack = read_power_settings(self.energy_power_settings).await;
         self.snapshot.advanced.battery_health = pack.health;
         self.snapshot.advanced.always_on_usb = pack.usb;
-        self.refresh_peripheral_locks().await;
         self.snapshot.advanced.battery_night_charge = pack.night_charge;
         // Firmware policy is slow-changing and doesn't need to be queried on every telemetry refresh.
         if (self.flip_to_start.is_some() || self.instant_boot)
@@ -528,11 +528,11 @@ impl Hardware for WindowsHardware {
             AdvancedAction::AlwaysOnUsb { .. } => Feature::AlwaysOnUsb,
             AdvancedAction::BatteryNightCharge { .. } => Feature::BatteryNightCharge,
             AdvancedAction::FlipToStart { .. } => Feature::FlipToStart,
+            AdvancedAction::InstantBoot { .. } => Feature::InstantBoot,
             AdvancedAction::LogoLight { .. } => Feature::LogoLight,
             AdvancedAction::FnLock { .. } => Feature::FnLock,
             AdvancedAction::WinKeyLock { .. } => Feature::WinKeyLock,
             AdvancedAction::TouchpadLock { .. } => Feature::TouchpadLock,
-            AdvancedAction::InstantBoot { .. } => Feature::InstantBoot,
             AdvancedAction::Hdr { .. } => Feature::Hdr,
             AdvancedAction::Overdrive { .. } => Feature::Overdrive,
             AdvancedAction::RestartDiscreteGpu => Feature::RestartDiscreteGpu,
@@ -635,10 +635,6 @@ impl Hardware for WindowsHardware {
                 };
                 result.map(|_| ())
             }
-            AdvancedAction::Hdr { enabled } => {
-                if self.snapshot.advanced.hdr.is_none() {
-                    return Err(HalError::Unsupported);
-                }
             AdvancedAction::InstantBoot { mode } => {
                 if !self.instant_boot {
                     return Err(HalError::Unsupported);
@@ -651,6 +647,10 @@ impl Hardware for WindowsHardware {
                 };
                 result.map(|_| ())
             }
+            AdvancedAction::Hdr { enabled } => {
+                if self.snapshot.advanced.hdr.is_none() {
+                    return Err(HalError::Unsupported);
+                }
                 self.check_power_setting_write().await?;
                 let result = run_blocking(move || display::set_hdr(enabled)).await;
                 self.update_display();
