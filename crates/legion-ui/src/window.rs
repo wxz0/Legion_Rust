@@ -1,7 +1,7 @@
 use std::{thread, time::Duration};
 
 use legion_app::Client;
-use legion_common::{DriverStatus, PerformanceMode, Snapshot};
+use legion_common::{AdvancedAction, DriverStatus, GraphicsMode, PerformanceMode, Snapshot};
 use slint::{ComponentHandle, Weak};
 use tokio::sync::{mpsc, oneshot};
 
@@ -10,6 +10,7 @@ use crate::Dashboard;
 enum Command {
     Mode(PerformanceMode),
     Conservation(bool),
+    Advanced(AdvancedAction),
 }
 
 pub fn run(mock: bool) -> Result<(), Box<dyn std::error::Error>> {
@@ -49,7 +50,34 @@ pub fn run(mock: bool) -> Result<(), Box<dyn std::error::Error>> {
         submit(&view, &mode_commands, Command::Mode(mode));
     });
     let view = window.as_weak();
-    window.on_set_conservation(move |value| submit(&view, &commands, Command::Conservation(value)));
+    let battery_commands = commands.clone();
+    window.on_set_conservation(move |value| {
+        submit(&view, &battery_commands, Command::Conservation(value))
+    });
+    let view = window.as_weak();
+    let refresh_commands = commands.clone();
+    window.on_set_refresh_rate(move |hz| {
+        if let Ok(hz) = u32::try_from(hz) {
+            submit(
+                &view,
+                &refresh_commands,
+                Command::Advanced(AdvancedAction::RefreshRate { hz }),
+            );
+        }
+    });
+    let view = window.as_weak();
+    window.on_set_graphics_mode(move |discrete| {
+        let mode = if discrete {
+            GraphicsMode::Discrete
+        } else {
+            GraphicsMode::Hybrid
+        };
+        submit(
+            &view,
+            &commands,
+            Command::Advanced(AdvancedAction::GraphicsMode { mode }),
+        );
+    });
 
     let result = window.run();
     let _ = shutdown.send(());
@@ -101,6 +129,7 @@ async fn apply_commands(
         let result = match command {
             Command::Mode(mode) => client.set_performance(mode).await,
             Command::Conservation(enabled) => client.set_battery_conservation(enabled).await,
+            Command::Advanced(action) => client.apply(action).await,
         };
         let error = result.err().map(|error| error.to_string());
         let _ = view.upgrade_in_event_loop(move |window| {
@@ -137,6 +166,14 @@ fn set_state(view: &Weak<Dashboard>, state: Snapshot) {
             Some(PerformanceMode::Quiet) => ("安静", 0),
             Some(PerformanceMode::Balanced) => ("均衡", 1),
             Some(PerformanceMode::Performance) => ("性能", 2),
+            None if state
+                .advanced
+                .custom_power
+                .as_ref()
+                .is_some_and(|mode| mode.active) =>
+            {
+                ("自定义", -1)
+            }
             None if state.performance_modes.is_empty() => ("性能模式不可用", -1),
             None => ("固件模式未识别", -1),
         };
@@ -151,6 +188,31 @@ fn set_state(view: &Weak<Dashboard>, state: Snapshot) {
         );
         window.set_battery_supported(state.battery_conservation.is_some());
         window.set_battery_conservation(state.battery_conservation.unwrap_or(false));
+        if let Some(display) = &state.advanced.display {
+            window.set_display_status(format!("主屏刷新率  {} Hz", display.refresh_hz).into());
+            let next = display
+                .rates_hz
+                .iter()
+                .copied()
+                .find(|&rate| rate > display.refresh_hz)
+                .or_else(|| display.rates_hz.first().copied())
+                .filter(|&rate| rate != display.refresh_hz)
+                .and_then(|rate| i32::try_from(rate).ok())
+                .unwrap_or(0);
+            window.set_next_refresh_rate(next);
+        } else {
+            window.set_display_status("".into());
+            window.set_next_refresh_rate(0);
+        }
+        window.set_graphics_status(
+            match state.advanced.graphics {
+                Some(GraphicsMode::Hybrid) => "混合显卡",
+                Some(GraphicsMode::Discrete) => "独显直连",
+                None => "",
+            }
+            .into(),
+        );
+        window.set_discrete(state.advanced.graphics == Some(GraphicsMode::Discrete));
         if let Some(machine) = &state.machine {
             window.set_model_name(machine.model.as_deref().unwrap_or("Legion Rust").into());
             window.set_drivers(

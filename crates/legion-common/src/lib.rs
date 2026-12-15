@@ -36,6 +36,8 @@ pub struct Snapshot {
     pub conflicts: Option<Vec<String>>,
     #[serde(default)]
     pub telemetry: Telemetry,
+    #[serde(default)]
+    pub advanced: AdvancedState,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -43,6 +45,114 @@ pub struct Telemetry {
     pub cpu_percent: Option<u8>,
     pub gpu_celsius: Option<i32>,
     pub battery_percent: Option<u8>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AdvancedState {
+    pub display: Option<DisplayState>,
+    pub graphics: Option<GraphicsMode>,
+    pub custom_power: Option<CustomPower>,
+    pub keyboard: Option<KeyboardKind>,
+    pub keyboard_color: Option<Color>,
+    pub keyboard_brightness: Option<u8>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DisplayState {
+    pub refresh_hz: u32,
+    pub rates_hz: Vec<u32>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GraphicsMode {
+    Hybrid,
+    Discrete,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyboardKind {
+    FourZone,
+    Spectrum,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PowerLimit {
+    CpuPl1,
+    CpuPl2,
+    GpuTgp,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControllerVersion {
+    V1,
+    V2,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CustomPower {
+    pub version: ControllerVersion,
+    pub active: bool,
+    pub limits: Vec<LimitState>,
+    pub firmware_fans: Vec<FirmwareFan>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct LimitState {
+    pub limit: PowerLimit,
+    pub watts: u32,
+    pub min_watts: u32,
+    pub max_watts: u32,
+    pub step_watts: u32,
+    pub default_watts: u32,
+}
+
+impl LimitState {
+    pub fn accepts(&self, watts: u32) -> bool {
+        self.step_watts > 0
+            && (self.min_watts..=self.max_watts).contains(&watts)
+            && (watts - self.min_watts).is_multiple_of(self.step_watts)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct FirmwareFan {
+    pub fan: u16,
+    pub sensor: u32,
+    pub temperatures: Vec<u16>,
+    pub speeds: Vec<u16>,
+    pub min_speed: u16,
+    pub max_speed: u16,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Color {
+    pub red: u8,
+    pub green: u8,
+    pub blue: u8,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum AdvancedAction {
+    RefreshRate { hz: u32 },
+    GraphicsMode { mode: GraphicsMode },
+    ActivateCustomMode,
+    PowerLimit { limit: PowerLimit, watts: u32 },
+    KeyboardColor { color: Color },
+    KeyboardBrightness { level: u8 },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HardwareEvent {
+    PowerSourceChanged,
+    Suspend,
+    Resume,
+    ThermalModeChanged,
+    DisplayChanged,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -121,6 +231,8 @@ pub enum HalError {
     RequiresAc,
     #[error("another Lenovo controller may be active")]
     Conflict,
+    #[error("the requested value is outside the active hardware range")]
+    InvalidValue,
     #[error("hardware operation failed: {0}")]
     Backend(String),
 }

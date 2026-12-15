@@ -77,7 +77,7 @@ async fn serve_connection(pipe: NamedPipeServer, handler: &impl Handler) -> Resu
         handler.dispatch(request.call).await
     };
     let outcome = match result {
-        Ok(snapshot) => Outcome::Result(snapshot),
+        Ok(snapshot) => Outcome::Result(Box::new(snapshot)),
         Err(error) => Outcome::Error(error),
     };
     let response = Message::Response(Response {
@@ -96,7 +96,7 @@ async fn serve_connection(pipe: NamedPipeServer, handler: &impl Handler) -> Resu
                         break;
                     }
                     let state = stream.borrow_and_update().clone();
-                    let message = Message::Event(Event { version: VERSION, update: Update::StateChanged(state) });
+                    let message = Message::Event(Event { version: VERSION, update: Update::StateChanged(Box::new(state)) });
                     send(&mut pipe, &message).await?;
                 }
             }
@@ -123,7 +123,7 @@ impl Subscription {
             Message::Event(Event {
                 version: VERSION,
                 update: Update::StateChanged(snapshot),
-            }) => Ok(snapshot),
+            }) => Ok(*snapshot),
             _ => Err(IpcError::UnexpectedResponse),
         }
     }
@@ -166,7 +166,7 @@ async fn connect(
             id: reply,
             outcome,
         }) if reply == id => match outcome {
-            Outcome::Result(state) => Ok((pipe, state)),
+            Outcome::Result(state) => Ok((pipe, *state)),
             Outcome::Error(error) => Err(error.into()),
         },
         _ => Err(IpcError::UnexpectedResponse),
@@ -223,6 +223,7 @@ mod tests {
             machine: None,
             conflicts: None,
             telemetry: Default::default(),
+            advanced: Default::default(),
         };
         let (state, _) = watch::channel(initial.clone());
         let server = tokio::spawn(serve(endpoint.clone(), TestHandler(state)));

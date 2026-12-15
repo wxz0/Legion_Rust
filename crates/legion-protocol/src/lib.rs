@@ -1,4 +1,4 @@
-use legion_common::{HalError, PerformanceMode, Snapshot};
+use legion_common::{AdvancedAction, HalError, PerformanceMode, Snapshot};
 use serde::{Deserialize, Serialize};
 
 pub const VERSION: u16 = 1;
@@ -23,6 +23,8 @@ pub enum Call {
     SetPerformance { mode: PerformanceMode },
     #[serde(rename = "battery.set_conservation")]
     SetBatteryConservation { enabled: bool },
+    #[serde(rename = "device.apply")]
+    Apply(AdvancedAction),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -43,7 +45,7 @@ pub struct Response {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
-    Result(Snapshot),
+    Result(Box<Snapshot>),
     Error(ApiError),
 }
 
@@ -58,7 +60,7 @@ pub struct Event {
 #[serde(tag = "event", content = "data")]
 pub enum Update {
     #[serde(rename = "state.changed")]
-    StateChanged(Snapshot),
+    StateChanged(Box<Snapshot>),
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, thiserror::Error)]
@@ -74,6 +76,8 @@ pub enum ApiError {
     RequiresAc,
     #[error("another Lenovo controller may be active")]
     Conflict,
+    #[error("the requested value is outside the active hardware range")]
+    InvalidValue,
     #[error("hardware operation failed; see agent logs")]
     Backend,
 }
@@ -85,6 +89,7 @@ impl From<&HalError> for ApiError {
             HalError::AccessDenied => Self::AccessDenied,
             HalError::RequiresAc => Self::RequiresAc,
             HalError::Conflict => Self::Conflict,
+            HalError::InvalidValue => Self::InvalidValue,
             HalError::Backend(_) => Self::Backend,
         }
     }

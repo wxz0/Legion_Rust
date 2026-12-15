@@ -28,6 +28,23 @@ cargo run -p legion-desktop -- --mock
 
 WMI 方法与 EnergyDrv 电池协议的参考版本为 [Lenovo Legion Toolkit ab16eb1](https://github.com/LenovoLegionToolkit-Team/LenovoLegionToolkit/tree/ab16eb1b7972eee998cd845a7ca0b2c5c5e67997)。[上游采用 GPLv3 并附带插件链接例外](https://github.com/LenovoLegionToolkit-Team/LenovoLegionToolkit/blob/ab16eb1b7972eee998cd845a7ca0b2c5c5e67997/LICENSE)。
 
+### 高级控制
+
+`LegionCLI status` 的 `advanced` 字段列出固件可读的功能、功耗范围和当前主屏可用刷新率。以下命令可先在模拟设备上运行。
+
+```powershell
+cargo run -p legion-cli -- --mock custom-mode
+cargo run -p legion-cli -- --mock power-limit pl1 50
+cargo run -p legion-cli -- --mock refresh-rate 165
+cargo run -p legion-cli -- --mock graphics-mode hybrid
+cargo run -p legion-cli -- --mock keyboard-color 80c8ff
+cargo run -p legion-cli -- --mock keyboard-brightness 2
+```
+
+自定义功耗写入要求设备已处于自定义模式并连接交流电源。每次写入都会重新读取固件范围和步长。显示器控制使用 Windows 枚举出的主屏刷新率并先验证候选模式。当前 HID 支持四区 RGB 静态颜色和 Spectrum 亮度，固件风扇曲线以只读数据提供。
+
+Agent 接收 Windows 的电源与显示变化通知，并在可用时订阅 Lenovo WMI 热模式事件。唤醒和检测到外部模式切换后会重新读取设备状态。
+
 ## 验证
 
 ```powershell

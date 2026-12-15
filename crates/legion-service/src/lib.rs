@@ -1,4 +1,4 @@
-use legion_common::{HalError, PerformanceMode, Snapshot};
+use legion_common::{AdvancedAction, HalError, PerformanceMode, Snapshot};
 use legion_hal::Hardware;
 use tokio::sync::{Mutex, Notify, watch};
 
@@ -48,6 +48,13 @@ impl<H: Hardware> LegionService<H> {
         result.map(|()| snapshot)
     }
 
+    pub async fn apply_advanced(&self, action: AdvancedAction) -> Result<Snapshot, HalError> {
+        let mut hardware = self.hardware.lock().await;
+        let result = hardware.apply_advanced(action).await;
+        let snapshot = self.publish(hardware.snapshot());
+        result.map(|()| snapshot)
+    }
+
     fn publish(&self, mut snapshot: Snapshot) -> Snapshot {
         self.state.send_if_modified(|current| {
             snapshot.telemetry = current.telemetry;
@@ -63,6 +70,28 @@ impl<H: Hardware> LegionService<H> {
 
 #[cfg(windows)]
 impl<H: Hardware> LegionService<H> {
+    pub async fn listen(&self) {
+        use legion_common::HardwareEvent;
+        use tokio::sync::broadcast::error::RecvError;
+        let source = self.hardware.lock().await.events();
+        if let Some(mut events) = source {
+            loop {
+                match events.recv().await {
+                    Ok(HardwareEvent::Suspend) => {}
+                    Ok(_) | Err(RecvError::Lagged(_)) => self.refresh().await,
+                    Err(RecvError::Closed) => break,
+                }
+            }
+        }
+        std::future::pending::<()>().await;
+    }
+
+    async fn refresh(&self) {
+        let mut hardware = self.hardware.lock().await;
+        hardware.refresh().await;
+        self.publish(hardware.snapshot());
+    }
+
     pub async fn monitor(&self, mock: bool) {
         use legion_common::Telemetry;
         use legion_hal::backends::telemetry::SystemTelemetry;
@@ -92,9 +121,7 @@ impl<H: Hardware> LegionService<H> {
                         };
                         self.update_telemetry(sample);
                         if sample_number.is_multiple_of(8) {
-                            let mut hardware = self.hardware.lock().await;
-                            hardware.refresh().await;
-                            self.publish(hardware.snapshot());
+                            self.refresh().await;
                         }
                         sample_number = sample_number.wrapping_add(1);
                     }

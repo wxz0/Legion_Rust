@@ -1,11 +1,14 @@
 use legion_common::{
-    BiosVersion, DriverHealth, DriverStatus, HalError, MachineInformation, PerformanceMode,
-    Snapshot,
+    AdvancedAction, AdvancedState, BiosVersion, DriverHealth, DriverStatus, HalError,
+    HardwareEvent, MachineInformation, PerformanceMode, Snapshot,
 };
 use legion_hal::{
     BASIC_MODES, Hardware,
     backends::{
+        display,
         energy_drv::EnergyDriver,
+        keyboard,
+        notifications::WindowNotifications,
         power::power_status,
         wmi::{FirmwareProbe, WmiHandle},
     },
@@ -17,6 +20,7 @@ pub struct WindowsHardware {
     wmi: WmiHandle,
     battery: Option<CompositeFeature<bool>>,
     snapshot: Snapshot,
+    notifications: Option<WindowNotifications>,
 }
 
 impl WindowsHardware {
@@ -48,6 +52,23 @@ impl WindowsHardware {
             let candidate: Box<dyn HardwareFeature<State = bool>> = Box::new(EnergyConservation);
             battery = CompositeFeature::detect([candidate]).await;
         }
+        let mut advanced = AdvancedState {
+            display: display::status().ok(),
+            ..AdvancedState::default()
+        };
+        if lenovo {
+            let (graphics, power, lighting) = tokio::join!(
+                wmi.graphics_mode(),
+                wmi.custom_power(),
+                tokio::task::spawn_blocking(keyboard::detect)
+            );
+            advanced.graphics = graphics.ok();
+            advanced.custom_power = power.ok();
+            if let Ok(Ok((kind, brightness))) = lighting {
+                advanced.keyboard = Some(kind);
+                advanced.keyboard_brightness = brightness;
+            }
+        }
         let machine = MachineInformation {
             model: identity
                 .as_ref()
@@ -72,11 +93,13 @@ impl WindowsHardware {
             machine: Some(machine),
             conflicts: wmi.conflicts().await.ok(),
             telemetry: Default::default(),
+            advanced,
         };
         Ok(Self {
             wmi,
             battery: battery.map(|(feature, _)| feature),
             snapshot,
+            notifications: None,
         })
     }
 
@@ -103,6 +126,22 @@ impl Hardware for WindowsHardware {
         if let Some(battery) = &self.battery {
             self.snapshot.battery_conservation = battery.get_state().await.ok();
         }
+        self.snapshot.advanced.display = display::status().ok();
+        if self.snapshot.advanced.custom_power.is_some()
+            && let Ok(power) = self.wmi.custom_power().await
+        {
+            self.snapshot.advanced.custom_power = Some(power);
+        }
+    }
+
+    fn events(&mut self) -> Option<tokio::sync::broadcast::Receiver<HardwareEvent>> {
+        let receiver = self.wmi.events();
+        if self.notifications.is_none() {
+            self.notifications = WindowNotifications::start(self.wmi.event_sender())
+                .inspect_err(|error| tracing::warn!(%error, "Windows notifications unavailable"))
+                .ok();
+        }
+        Some(receiver)
     }
 
     async fn set_performance(&mut self, mode: PerformanceMode) -> Result<(), HalError> {
@@ -118,6 +157,9 @@ impl Hardware for WindowsHardware {
             Ok(()) => Some(mode),
             Err(_) => self.wmi.performance().await.ok().flatten(),
         };
+        if let Some(custom) = self.snapshot.advanced.custom_power.as_mut() {
+            custom.active = custom.active && result.is_err();
+        }
         result
     }
 
@@ -135,6 +177,71 @@ impl Hardware for WindowsHardware {
             }
         }
     }
+
+    async fn apply_advanced(&mut self, action: AdvancedAction) -> Result<(), HalError> {
+        self.check_conflicts().await?;
+        match action {
+            AdvancedAction::RefreshRate { hz } => {
+                let result = display::set_refresh_rate(hz);
+                self.snapshot.advanced.display = display::status().ok();
+                result
+            }
+            AdvancedAction::GraphicsMode { mode } => {
+                if self.snapshot.advanced.graphics.is_none() {
+                    return Err(HalError::Unsupported);
+                }
+                let result = self.wmi.set_graphics_mode(mode).await;
+                self.snapshot.advanced.graphics = self.wmi.graphics_mode().await.ok();
+                result
+            }
+            action @ (AdvancedAction::ActivateCustomMode | AdvancedAction::PowerLimit { .. }) => {
+                if self.snapshot.advanced.custom_power.is_none() {
+                    return Err(HalError::Unsupported);
+                }
+                let result = match action {
+                    AdvancedAction::PowerLimit { limit, watts } => {
+                        self.wmi.set_power_limit(limit, watts).await
+                    }
+                    _ => self.wmi.set_custom_mode().await,
+                };
+                self.snapshot.advanced.custom_power = self.wmi.custom_power().await.ok();
+                self.snapshot.performance_mode = self.wmi.performance().await.ok().flatten();
+                result
+            }
+            AdvancedAction::KeyboardColor { color } => {
+                if self.snapshot.advanced.keyboard.is_none() {
+                    return Err(HalError::Unsupported);
+                }
+                let level = self
+                    .snapshot
+                    .advanced
+                    .keyboard_brightness
+                    .unwrap_or(1)
+                    .clamp(1, 2);
+                run_blocking(move || keyboard::set_color(color, level)).await?;
+                self.snapshot.advanced.keyboard_color = Some(color);
+                self.snapshot.advanced.keyboard_brightness = Some(level);
+                Ok(())
+            }
+            AdvancedAction::KeyboardBrightness { level } => {
+                if self.snapshot.advanced.keyboard.is_none() {
+                    return Err(HalError::Unsupported);
+                }
+                let color = self.snapshot.advanced.keyboard_color;
+                run_blocking(move || keyboard::set_brightness(level, color)).await?;
+                self.snapshot.advanced.keyboard_brightness = Some(level);
+                Ok(())
+            }
+        }
+    }
+}
+
+async fn run_blocking(
+    call: impl FnOnce() -> Result<(), HalError> + Send + 'static,
+) -> Result<(), HalError> {
+    tokio::task::spawn_blocking(call)
+        .await
+        .map_err(|error| HalError::Backend(error.to_string()))?
 }
 
 fn supported_modes(firmware: &FirmwareProbe) -> Vec<PerformanceMode> {

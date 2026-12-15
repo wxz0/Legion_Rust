@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use legion_common::{PerformanceMode, Snapshot};
+use legion_common::{AdvancedAction, PerformanceMode, Snapshot};
 use legion_ipc::{Endpoint, IpcError, Subscription};
 use legion_protocol::Call;
 
@@ -29,6 +29,10 @@ impl Client {
 
     pub async fn set_battery_conservation(&self, enabled: bool) -> Result<Snapshot, IpcError> {
         self.request(Call::SetBatteryConservation { enabled }).await
+    }
+
+    pub async fn apply(&self, action: AdvancedAction) -> Result<Snapshot, IpcError> {
+        self.request(Call::Apply(action)).await
     }
 
     // Calling again after a disconnect always retrieves a fresh snapshot first.

@@ -24,6 +24,7 @@ mod windows {
                 Call::SetBatteryConservation { enabled } => {
                     self.0.set_battery_conservation(enabled).await
                 }
+                Call::Apply(action) => self.0.apply_advanced(action).await,
             };
             result.map_err(|error| {
                 tracing::warn!(%error, "hardware command rejected");
@@ -59,6 +60,7 @@ mod windows {
         tokio::select! {
             result = legion_ipc::serve(Endpoint::current(mock)?, Agent(service.clone())) => result?,
             () = service.monitor(mock) => {},
+            () = service.listen() => {},
             result = tokio::signal::ctrl_c() => result?,
         }
         Ok(())

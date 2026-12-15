@@ -1,10 +1,13 @@
-use std::{thread, time::Duration};
+use std::{future::pending, pin::Pin, thread, time::Duration};
 
-use legion_common::{DriverStatus, HalError, PerformanceMode};
+use futures_util::{Stream, StreamExt};
+use legion_common::{DriverStatus, HalError, HardwareEvent, PerformanceMode};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use windows_sys::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use wmi::{Variant, WMIConnection, WMIError};
+
+mod tuning;
 
 const GAME_ZONE: &str = "LENOVO_GAMEZONE_DATA";
 const OTHER_METHOD: &str = "LENOVO_OTHER_METHOD";
@@ -14,7 +17,10 @@ const CONFLICT_QUERY: &str = "SELECT Name FROM Win32_Service WHERE State <> 'Sto
 type Job = Box<dyn FnOnce(&Context) + Send>;
 
 #[derive(Clone)]
-pub struct WmiHandle(mpsc::Sender<Job>);
+pub struct WmiHandle {
+    jobs: mpsc::Sender<Job>,
+    events: broadcast::Sender<HardwareEvent>,
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -49,6 +55,8 @@ impl Default for FirmwareProbe {
 impl WmiHandle {
     pub async fn start() -> Result<Self, HalError> {
         let (sender, mut jobs) = mpsc::channel::<Job>(16);
+        let (events, _) = broadcast::channel(16);
+        let emit = events.clone();
         let (ready, startup) = oneshot::channel();
         thread::Builder::new()
             .name("legion-wmi".into())
@@ -65,13 +73,22 @@ impl WmiHandle {
                     cim: WMIConnection::new().map_err(wmi_error),
                     lenovo: WMIConnection::with_namespace_path(r"ROOT\WMI").map_err(wmi_error),
                 };
-                while let Some(job) = jobs.blocking_recv() {
-                    job(&context);
-                }
+                pump(context, &mut jobs, emit);
             })
             .map_err(|error| HalError::Backend(error.to_string()))?;
         startup.await.map_err(|_| worker_stopped())??;
-        Ok(Self(sender))
+        Ok(Self {
+            jobs: sender,
+            events,
+        })
+    }
+
+    pub fn events(&self) -> broadcast::Receiver<HardwareEvent> {
+        self.events.subscribe()
+    }
+
+    pub fn event_sender(&self) -> broadcast::Sender<HardwareEvent> {
+        self.events.clone()
     }
 
     pub async fn identify(&self) -> Result<ComputerIdentity, HalError> {
@@ -198,7 +215,7 @@ impl WmiHandle {
         action: impl FnOnce(&Context) -> Result<T, HalError> + Send + 'static,
     ) -> Result<T, HalError> {
         let (reply, result) = oneshot::channel();
-        self.0
+        self.jobs
             .send(Box::new(move |context| {
                 if !reply.is_closed() {
                     let _ = reply.send(action(context));
@@ -213,6 +230,76 @@ impl WmiHandle {
 struct Context {
     cim: Result<WMIConnection, HalError>,
     lenovo: Result<WMIConnection, HalError>,
+}
+
+#[derive(Deserialize)]
+struct PowerEvent {
+    #[serde(rename = "EventType")]
+    kind: u16,
+}
+
+#[derive(Deserialize)]
+struct ThermalEvent {
+    #[serde(rename = "mode")]
+    _mode: u32,
+}
+
+type Notification<'a, T> = Pin<Box<dyn Stream<Item = Result<T, WMIError>> + 'a>>;
+
+fn notification<'a, T: DeserializeOwned + 'a>(
+    connection: &'a Result<WMIConnection, HalError>,
+    query: &'static str,
+) -> Option<Notification<'a, T>> {
+    let connection = connection.as_ref().ok()?;
+    match connection.async_raw_notification(query) {
+        Ok(stream) => Some(Box::pin(stream)),
+        Err(error) => {
+            tracing::debug!(%error, %query, "WMI notification unavailable");
+            None
+        }
+    }
+}
+
+async fn next_notification<T>(stream: &mut Option<Notification<'_, T>>) -> Option<T> {
+    match stream {
+        Some(active) => match active.next().await {
+            Some(Ok(event)) => Some(event),
+            _ => {
+                *stream = None;
+                None
+            }
+        },
+        None => pending().await,
+    }
+}
+
+fn pump(context: Context, jobs: &mut mpsc::Receiver<Job>, emit: broadcast::Sender<HardwareEvent>) {
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread().build() else {
+        return;
+    };
+    runtime.block_on(async {
+        let mut power = notification::<PowerEvent>(&context.cim, "SELECT * FROM Win32_PowerManagementEvent");
+        let mut thermal = notification::<ThermalEvent>(&context.lenovo, "SELECT * FROM LENOVO_GAMEZONE_THERMAL_MODE_EVENT");
+        loop {
+            let event = tokio::select! {
+                job = jobs.recv() => {
+                    let Some(job) = job else { return };
+                    job(&context);
+                    None
+                }
+                power = next_notification(&mut power) => power.and_then(|event| match event.kind {
+                    4 => Some(HardwareEvent::Suspend),
+                    7 | 18 => Some(HardwareEvent::Resume),
+                    10 => Some(HardwareEvent::PowerSourceChanged),
+                    _ => None,
+                }),
+                event = next_notification(&mut thermal) => event.map(|_| HardwareEvent::ThermalModeChanged),
+            };
+            if let Some(event) = event {
+                let _ = emit.send(event);
+            }
+        }
+    });
 }
 
 struct ComApartment;

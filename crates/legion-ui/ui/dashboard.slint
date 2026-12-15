@@ -31,7 +31,7 @@ export component Dashboard inherits Window {
     title: "Legion Rust";
     preferred-width: 790px;
     min-width: 610px;
-    min-height: 535px;
+    min-height: 560px;
     background: #101929;
     default-font-family: "Segoe UI";
 
@@ -47,6 +47,10 @@ export component Dashboard inherits Window {
     in property <bool> performance-supported;
     in property <bool> battery-supported;
     in property <bool> battery-conservation;
+    in property <string> display-status;
+    in property <int> next-refresh-rate;
+    in property <string> graphics-status;
+    in property <bool> discrete;
     in property <string> cpu: "—";
     in property <float> cpu-fill;
     in property <string> gpu: "—";
@@ -58,6 +62,8 @@ export component Dashboard inherits Window {
     in property <string> command-error;
     callback set-mode(int);
     callback set-conservation(bool);
+    callback set-refresh-rate(int);
+    callback set-graphics-mode(bool);
 
     VerticalLayout {
         padding: 30px;
@@ -117,6 +123,28 @@ export component Dashboard inherits Window {
                 text: root.battery-conservation ? "关闭养护" : "开启养护";
                 enabled: root.controls-enabled && !root.busy;
                 clicked => { root.set-conservation(!root.battery-conservation); }
+            }
+        }
+        if root.display-status != "": HorizontalLayout {
+            Text {
+                text: root.display-status; color: #eef5ff;
+                horizontal-stretch: 1; vertical-alignment: center;
+            }
+            if root.next-refresh-rate > 0: Button {
+                text: "切换至 " + root.next-refresh-rate + " Hz";
+                enabled: root.controls-enabled && !root.busy;
+                clicked => { root.set-refresh-rate(root.next-refresh-rate); }
+            }
+        }
+        if root.graphics-status != "": HorizontalLayout {
+            Text {
+                text: root.graphics-status; color: #eef5ff;
+                horizontal-stretch: 1; vertical-alignment: center;
+            }
+            Button {
+                text: root.discrete ? "切换为混合模式" : "切换为独显直连";
+                enabled: root.controls-enabled && !root.busy;
+                clicked => { root.set-graphics-mode(!root.discrete); }
             }
         }
         if root.drivers != "": Text { text: root.drivers; color: #afc0dd; font-size: 13px; wrap: word-wrap; }
