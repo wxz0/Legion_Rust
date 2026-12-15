@@ -104,6 +104,24 @@ impl<H: legion_hal::Hardware> ActionExecutor for LegionService<H> {
 
 pub trait PopupSink {
     fn entering(&self, game: &ActiveGameSummary, duration: Duration, power_blocked: bool);
+    fn preparing(
+        &self,
+        game: &ActiveGameSummary,
+        _spec: &GameProfileSpec,
+        duration: Duration,
+        power_blocked: bool,
+    ) {
+        self.entering(game, duration, power_blocked);
+    }
+    fn prepared(
+        &self,
+        _game: &ActiveGameSummary,
+        _duration: Duration,
+        _power_blocked: bool,
+        _snapshot: &Snapshot,
+        _reclaimed_mb: Option<u32>,
+    ) {
+    }
     fn restored(&self, duration: Duration);
 }
 
@@ -136,6 +154,7 @@ pub struct GameScheduler<S> {
     policy_dirty: bool,
     last_ac: Option<bool>,
     last_cleanup: Option<Instant>,
+    paused_explicitly: bool,
 }
 
 impl<S: SessionStore> GameScheduler<S> {
@@ -165,11 +184,104 @@ impl<S: SessionStore> GameScheduler<S> {
             policy_dirty: false,
             last_ac: None,
             last_cleanup: None,
+            paused_explicitly: false,
         })
     }
 
     pub fn status(&self) -> &GameSchedulerStatus {
         &self.status
+    }
+
+    pub fn config(&self) -> &GameSchedulerConfig {
+        &self.config
+    }
+
+    pub fn is_suspended(&self) -> bool {
+        self.suspended
+    }
+
+    pub async fn set_paused(
+        &mut self,
+        paused: bool,
+        executor: &impl ActionExecutor,
+    ) -> io::Result<()> {
+        if !self.config.enabled {
+            return Ok(());
+        }
+        if !paused {
+            self.resume_automatic(executor).await?;
+        }
+        if self.paused_explicitly != paused {
+            self.paused_explicitly = paused;
+            self.policy_dirty = true;
+            self.log(if paused {
+                "Game scheduler paused"
+            } else {
+                "Game scheduler resumed"
+            });
+        }
+        self.refresh_pause_status();
+        Ok(())
+    }
+
+    fn refresh_pause_status(&mut self) {
+        if !self.config.enabled {
+            self.status.paused = false;
+            self.status.phase = GameSchedulerPhase::Disabled;
+            return;
+        }
+        self.status.paused =
+            self.paused_explicitly || self.session.as_ref().is_some_and(|session| session.paused);
+        if matches!(
+            self.status.phase,
+            GameSchedulerPhase::Active
+                | GameSchedulerPhase::Idle
+                | GameSchedulerPhase::PausedByUser
+        ) {
+            self.status.phase = if self.status.paused {
+                GameSchedulerPhase::PausedByUser
+            } else if self.session.is_some() && !self.active.is_empty() {
+                GameSchedulerPhase::Active
+            } else {
+                GameSchedulerPhase::Idle
+            };
+        }
+    }
+
+    pub async fn clean_now(
+        &mut self,
+        mode: MemoryCleanupMode,
+        protected: &BTreeSet<u32>,
+        clock: &impl Clock,
+        executor: &impl ActionExecutor,
+    ) -> Result<(), HalError> {
+        if mode == MemoryCleanupMode::Disabled
+            || self.suspended
+            || (!executor.snapshot().mock && protected.is_empty())
+        {
+            return Err(HalError::InvalidValue);
+        }
+        let now = clock.now();
+        if self
+            .last_cleanup
+            .is_some_and(|last| now.saturating_duration_since(last) < Duration::from_secs(60))
+        {
+            self.log("Memory cleanup skipped: cooldown");
+            return Ok(());
+        }
+        match executor.clean_memory(mode, 0, protected).await {
+            Ok(Some(amount)) => {
+                self.last_cleanup = Some(now);
+                self.status.last_memory_reclaimed_mb = Some(amount);
+                self.log(format!("Manual memory cleanup: {amount} MB"));
+            }
+            Ok(None) => self.log("Memory cleanup skipped"),
+            Err(error) => {
+                self.last_cleanup = Some(now);
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     /// Next service tick for restore/retry work, independent of process detection.
@@ -205,10 +317,14 @@ impl<S: SessionStore> GameScheduler<S> {
     pub fn replace_config(&mut self, config: GameSchedulerConfig) -> Result<(), ConfigError> {
         config.validate().map_err(ConfigError::Invalid)?;
         if self.config != config {
+            if !config.enabled {
+                self.paused_explicitly = false;
+            }
             self.status.config_revision = self.status.config_revision.wrapping_add(1);
             self.status.enabled = config.enabled;
             self.config = config;
             self.policy_dirty = true;
+            self.refresh_pause_status();
         }
         Ok(())
     }
@@ -248,6 +364,7 @@ impl<S: SessionStore> GameScheduler<S> {
         // Honor the override in memory even if writing the journal fails. On recovery the
         // current-value comparison is the second line of defense against stale restores.
         self.session = Some(session);
+        self.refresh_pause_status();
         self.save_session()
     }
 
@@ -264,6 +381,7 @@ impl<S: SessionStore> GameScheduler<S> {
         session.paused = false;
         self.persist(session)?;
         executor.resume_thermal_control().await;
+        self.refresh_pause_status();
         self.policy_dirty = true;
         Ok(())
     }
@@ -304,7 +422,9 @@ impl<S: SessionStore> GameScheduler<S> {
         let old_primary = self.primary.clone();
         self.observe(observations, foreground_pid, now);
         let rejoined = self.deadline.is_some();
-        if let Some(primary) = &self.primary {
+        if let Some(primary) = &self.primary
+            && (!self.paused_explicitly || self.session.is_some())
+        {
             self.deadline = None;
             let game = &self.active[primary];
             let summary = game.summary.clone();
@@ -332,7 +452,7 @@ impl<S: SessionStore> GameScheduler<S> {
                 self.status.last_memory_reclaimed_mb = None;
                 self.log(format!("Game started: {}", summary.display_name));
                 if self.config.popup.enabled {
-                    popup.entering(&summary, self.popup_duration(), blocked);
+                    popup.preparing(&summary, &spec, self.popup_duration(), blocked);
                 }
                 if spec.memory_cleanup != MemoryCleanupMode::Disabled
                     && self.last_cleanup.is_none_or(|last| {
@@ -372,7 +492,8 @@ impl<S: SessionStore> GameScheduler<S> {
             {
                 self.manual_override(ManualOverrideEvent::ThermalMode)?;
             }
-            self.status.phase = if self.session().paused {
+            self.refresh_pause_status();
+            self.status.phase = if self.status.paused {
                 GameSchedulerPhase::PausedByUser
             } else {
                 GameSchedulerPhase::Active
@@ -390,6 +511,15 @@ impl<S: SessionStore> GameScheduler<S> {
                 self.apply_profile(&spec, ac, now, executor).await?;
                 self.policy_dirty = false;
                 self.recovering = false;
+            }
+            if entering && self.config.popup.enabled {
+                popup.prepared(
+                    &summary,
+                    self.popup_duration(),
+                    blocked,
+                    &executor.snapshot(),
+                    self.status.last_memory_reclaimed_mb,
+                );
             }
         } else if self.session.is_some() {
             self.clear_status();
@@ -412,6 +542,7 @@ impl<S: SessionStore> GameScheduler<S> {
         } else {
             self.clear_status();
             self.status.phase = GameSchedulerPhase::Idle;
+            self.refresh_pause_status();
         }
         Ok(())
     }
@@ -492,7 +623,7 @@ impl<S: SessionStore> GameScheduler<S> {
         now: Instant,
         executor: &impl ActionExecutor,
     ) -> io::Result<()> {
-        if !self.session().paused {
+        if !self.session().paused && !self.paused_explicitly {
             let mode = match &spec.target_mode {
                 GameTargetMode::Performance if ac => {
                     Some(SoftwareMode::Standard(PerformanceMode::Performance))
@@ -535,6 +666,26 @@ impl<S: SessionStore> GameScheduler<S> {
                     self.apply_custom(profile, now, executor).await?;
                 }
             }
+        }
+        // Pause freezes the profile without forfeiting the original baseline. Battery safety still applies.
+        if self.paused_explicitly {
+            if !ac
+                && self.owns_thermal(executor)
+                && matches!(
+                    SoftwareMode::from_snapshot(&executor.snapshot()),
+                    Some(
+                        SoftwareMode::Custom | SoftwareMode::Standard(PerformanceMode::Performance)
+                    )
+                )
+            {
+                self.set_mode(
+                    SoftwareMode::Standard(PerformanceMode::Balanced),
+                    now,
+                    executor,
+                )
+                .await?;
+            }
+            return Ok(());
         }
         for (lock, target) in [
             (PeripheralLock::Fn, spec.fn_lock),
@@ -708,6 +859,7 @@ impl<S: SessionStore> GameScheduler<S> {
             } else {
                 GameSchedulerPhase::Disabled
             };
+            self.refresh_pause_status();
             self.log("Game session ended");
             if notify && self.config.popup.enabled && self.config.popup.notify_on_restore {
                 popup.restored(self.popup_duration());

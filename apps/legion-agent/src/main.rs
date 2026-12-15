@@ -1,6 +1,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod game_runtime;
+#[cfg(windows)]
 mod host;
 #[cfg(windows)]
 mod tray;
@@ -11,6 +13,7 @@ mod windows {
     use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 
     use crate::{
+        game_runtime::{MockPower, Runtime as GameRuntime, SchedulerHandle},
         host::Host,
         tray::{Desktop, Tray, TrayAction},
     };
@@ -22,9 +25,10 @@ mod windows {
     };
     use legion_ipc::{Endpoint, Handler, Server};
     use legion_plugin::{Manager, PluginError};
-    use legion_protocol::{ApiError, Call};
+    use legion_protocol::{ApiError, Call, Outcome};
+    use legion_service::game_scheduler::InteractiveGameFiles;
     use legion_service::{AutomationEvent, ControlOrigin, LegionService, Pipelines};
-    use tokio::sync::{Mutex, broadcast, mpsc, watch};
+    use tokio::sync::{Mutex, broadcast, mpsc, oneshot, watch};
 
     struct Agent<H> {
         service: Arc<LegionService<H>>,
@@ -33,11 +37,20 @@ mod windows {
         games: watch::Sender<Vec<String>>,
         automation_path: PathBuf,
         host: Mutex<Host>,
+        scheduler: Option<SchedulerHandle>,
     }
 
     impl<H: Hardware> Handler for Agent<H> {
         fn subscribe(&self, poll_gpu: bool) -> (watch::Receiver<Snapshot>, impl Send) {
             self.service.subscribe(poll_gpu)
+        }
+
+        async fn dispatch_game(&self, call: Call) -> Result<Outcome, ApiError> {
+            self.scheduler
+                .as_ref()
+                .ok_or(ApiError::Unsupported)?
+                .request(call)
+                .await
         }
 
         async fn dispatch(&self, call: Call) -> Result<Snapshot, ApiError> {
@@ -126,6 +139,7 @@ mod windows {
                     );
                     return Ok(self.service.snapshot());
                 }
+                _ => return Err(ApiError::Unsupported),
             };
             result.map_err(|error| {
                 tracing::warn!(%error, "hardware command rejected");
@@ -217,32 +231,70 @@ mod windows {
         let plugins = Arc::new(Mutex::new(manager));
         let events = service.events();
         let exe = std::env::current_exe()?;
+        let settings = match options.mock_game_dir {
+            Some(path) => InteractiveGameFiles::isolated_mock(std::path::absolute(path)?),
+            None => InteractiveGameFiles::new(mock),
+        };
+        let (runtime, scheduler, scheduler_menu) = match GameRuntime::initialize(
+            service.clone(),
+            settings,
+            mock,
+            options.mock_power.unwrap_or_default(),
+        )
+        .await
+        {
+            Ok((runtime, handle, menu)) => (Some(runtime), Some(handle), menu),
+            Err(error) => {
+                // A corrupt session journal is left intact; keep unrelated controls available.
+                tracing::warn!(%error, "game scheduler unavailable; leaving its session journal unchanged");
+                (None, None, watch::channel(None).1)
+            }
+        };
+        let (shutdown, stopped) = oneshot::channel();
+        let mut game_task = tokio::spawn(async move {
+            match runtime {
+                Some(runtime) => runtime.run(stopped).await,
+                None => {
+                    let _ = stopped.await;
+                }
+            }
+        });
         let (tray_sender, tray_actions) = mpsc::channel(8);
         let tray = if mock {
             None
         } else {
-            Tray::start(tray_sender, None)
+            Tray::start(tray_sender, scheduler_menu)
                 .inspect_err(|error| tracing::warn!(%error, "tray unavailable"))
                 .ok()
         };
         let host = Host::new(exe.clone(), mock, tray.is_some());
         service.update_host_settings(host.snapshot().await);
         service.emit(Trigger::Startup.into());
-        tokio::select! {
-            result = server.run(Agent { service: service.clone(), plugins: plugins.clone(), pipelines: pipelines.clone(), games, automation_path, host: Mutex::new(host) }) => result?,
-            () = service.monitor(mock) => {},
-            () = service.listen() => {},
-            () = handle_tray(&service, Desktop::next_to(&exe), tray_actions) => {},
-            () = service.watch_games(watched_games) => {},
-            () = service.expire_leases() => {},
-            () = automate(&service, plugins, pipelines, events) => {},
-            result = tokio::signal::ctrl_c() => result?,
+        let mut task_finished = false;
+        let result = tokio::select! {
+            result = &mut game_task => {
+                task_finished = true;
+                result.map_err(std::io::Error::other)
+            }
+            result = server.run(Agent { service: service.clone(), plugins: plugins.clone(), pipelines: pipelines.clone(), games, automation_path, host: Mutex::new(host), scheduler: scheduler.clone() }) => result,
+            () = service.monitor(mock) => Ok(()),
+            () = service.listen() => Ok(()),
+            () = handle_tray(&service, scheduler.as_ref(), Desktop::next_to(&exe), tray_actions) => Ok(()),
+            () = service.watch_games(watched_games) => Ok(()),
+            () = service.expire_leases() => Ok(()),
+            () = automate(&service, plugins, pipelines, events) => Ok(()),
+            result = tokio::signal::ctrl_c() => result,
+        };
+        let _ = shutdown.send(());
+        if !task_finished {
+            let _ = game_task.await;
         }
-        Ok(())
+        Ok(result?)
     }
 
     async fn handle_tray<H: Hardware>(
         service: &LegionService<H>,
+        scheduler: Option<&SchedulerHandle>,
         desktop: Desktop,
         mut events: mpsc::Receiver<TrayAction>,
     ) {
@@ -250,8 +302,14 @@ mod windows {
         while let Some(action) = events.recv().await {
             let result = match action {
                 TrayAction::Exit => return,
-                // The menu is disabled until WP-G4 supplies a live scheduler status source.
-                TrayAction::ToggleGameSchedulerPause => Err(legion_common::HalError::Unsupported),
+                TrayAction::ToggleGameSchedulerPause => {
+                    if let Some(scheduler) = scheduler
+                        && let Err(error) = scheduler.toggle_pause().await
+                    {
+                        tracing::warn!(%error, "tray game scheduler command rejected");
+                    }
+                    continue;
+                }
                 TrayAction::Open => {
                     let desktop = desktop.clone();
                     match tokio::task::spawn_blocking(move || {
@@ -345,6 +403,8 @@ mod windows {
         background: bool,
         probe: bool,
         automation: Option<PathBuf>,
+        mock_game_dir: Option<PathBuf>,
+        mock_power: Option<MockPower>,
         plugins: Option<PathBuf>,
         quirks: Option<PathBuf>,
         validate_quirks: bool,
@@ -352,7 +412,7 @@ mod windows {
 
     impl Options {
         fn parse() -> Result<Self, Box<dyn std::error::Error>> {
-            const USAGE: &str = "usage: LegionAgent [--mock | --background] [--automation FILE] [--plugins DIR] [--quirks FILE] | --probe [--quirks FILE] | --validate-quirks FILE";
+            const USAGE: &str = "usage: LegionAgent [--mock | --background] [--automation FILE] [--plugins DIR] [--mock-game-dir DIR] [--mock-power ac|battery|unknown] [--quirks FILE] | --probe [--quirks FILE] | --validate-quirks FILE";
             let mut options = Self::default();
             let mut args = std::env::args_os().skip(1);
             while let Some(flag) = args.next() {
@@ -362,6 +422,19 @@ mod windows {
                     Some("--probe") if !options.probe => options.probe = true,
                     Some("--automation") if options.automation.is_none() => {
                         options.automation = Some(args.next().ok_or(USAGE)?.into());
+                    }
+                    Some("--mock-game-dir") if options.mock_game_dir.is_none() => {
+                        options.mock_game_dir = Some(args.next().ok_or(USAGE)?.into());
+                    }
+                    Some("--mock-power") if options.mock_power.is_none() => {
+                        options.mock_power = Some(
+                            match args.next().as_deref().and_then(|value| value.to_str()) {
+                                Some("ac") => MockPower::Ac,
+                                Some("battery") => MockPower::Battery,
+                                Some("unknown") => MockPower::Unknown,
+                                _ => return Err(USAGE.into()),
+                            },
+                        );
                     }
                     Some("--plugins") if options.plugins.is_none() => {
                         options.plugins = Some(args.next().ok_or(USAGE)?.into());
@@ -384,7 +457,8 @@ mod windows {
             {
                 return Err(USAGE.into());
             }
-            if (options.mock && options.background)
+            if ((options.mock_game_dir.is_some() || options.mock_power.is_some()) && !options.mock)
+                || (options.mock && options.background)
                 || options.validate_quirks
                     && (options.probe
                         || options.background

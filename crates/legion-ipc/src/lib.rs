@@ -36,6 +36,9 @@ pub enum IpcError {
 pub trait Handler: Send + Sync + 'static {
     fn subscribe(&self, poll_gpu: bool) -> (watch::Receiver<Snapshot>, impl Send);
     fn dispatch(&self, call: Call) -> impl Future<Output = Result<Snapshot, ApiError>> + Send;
+    fn dispatch_game(&self, _call: Call) -> impl Future<Output = Result<Outcome, ApiError>> + Send {
+        std::future::ready(Err(ApiError::Unsupported))
+    }
 }
 
 pub struct Server {
@@ -76,61 +79,55 @@ impl Server {
 async fn serve_connection(pipe: NamedPipeServer, handler: &impl Handler) -> Result<(), IpcError> {
     let mut pipe = BufStream::new(pipe);
     let request: Request = receive(&mut pipe, IO_TIMEOUT).await?;
+    let id = request.id;
+    let game_call = request.call.is_game_scheduler();
     let mut subscription = None;
     let godmode_v2 = request.godmode_v2;
     let power_settings = request.power_settings;
     let display_controls = request.display_controls;
     let peripheral_locks = request.peripheral_locks;
-    let result = if request.version != VERSION {
-        Err(ApiError::IncompatibleVersion)
-    } else if matches!(request.call, Call::Subscribe | Call::SubscribePassive) {
+    let result = if request.version == VERSION && game_call {
+        handler.dispatch_game(request.call).await
+    } else if request.version == VERSION
+        && matches!(request.call, Call::Subscribe | Call::SubscribePassive)
+    {
         let (mut stream, interest) = handler.subscribe(matches!(request.call, Call::Subscribe));
         let initial = stream.borrow_and_update().clone();
         subscription = Some((stream, interest));
-        Ok(initial)
+        Ok(Outcome::Result(Box::new(initial)))
     } else {
-        if (!godmode_v2 || !power_settings || !display_controls || !peripheral_locks)
-            && matches!(request.call, Call::ReplaceAutomation { .. })
-        {
-            // A legacy editor receives a filtered view; it must not erase unsupported rules.
-            match handler.dispatch(Call::GetState).await {
-                Ok(state)
-                    if state.extensions.as_ref().is_some_and(|ext| {
-                        ext.automation.iter().any(|rule| {
-                            !legion_protocol::supports_rule(
-                                rule,
-                                godmode_v2,
-                                power_settings,
-                                display_controls,
-                                peripheral_locks,
-                            )
-                        })
-                    }) =>
-                {
-                    Err(ApiError::IncompatibleVersion)
-                }
-                Ok(_) => handler.dispatch(request.call).await,
-                Err(error) => Err(error),
-            }
-        } else {
-            handler.dispatch(request.call).await
-        }
+        dispatch_snapshot(handler, request)
+            .await
+            .map(|snapshot| Outcome::Result(Box::new(snapshot)))
     };
     let outcome = match result {
-        Ok(snapshot) => Outcome::Result(Box::new(legion_protocol::adapt_state(
-            snapshot,
+        Ok(Outcome::Result(snapshot)) => Outcome::Result(Box::new(legion_protocol::adapt_state(
+            *snapshot,
             godmode_v2,
             power_settings,
             display_controls,
             peripheral_locks,
         ))),
+        Ok(outcome) => outcome,
         Err(error) => Outcome::Error(error),
     };
-    let response = Message::Response(Response {
+    let mut response = Message::Response(Response {
         version: VERSION,
-        id: request.id,
+        id,
         outcome,
     });
+    if game_call
+        && serde_json::to_vec(&response)
+            .map_err(io::Error::other)?
+            .len()
+            > legion_protocol::MAX_FRAME
+    {
+        response = Message::Response(Response {
+            version: VERSION,
+            id,
+            outcome: Outcome::Error(ApiError::InvalidValue),
+        });
+    }
     send(&mut pipe, &response).await?;
     if let Some((mut stream, _interest)) = subscription {
         let mut unexpected = [0];
@@ -138,12 +135,11 @@ async fn serve_connection(pipe: NamedPipeServer, handler: &impl Handler) -> Resu
             tokio::select! {
                 _ = pipe.read(&mut unexpected) => break,
                 changed = stream.changed() => {
-                    if changed.is_err() {
-                        break;
-                    }
-                    let state = stream.borrow_and_update().clone();
-                    let message = Message::Event(Event { version: VERSION, update: Update::StateChanged(Box::new(legion_protocol::adapt_state(state, godmode_v2, power_settings, display_controls, peripheral_locks))) });
-                    send(&mut pipe, &message).await?;
+                    if changed.is_err() { break; }
+                    let snapshot = stream.borrow_and_update().clone();
+                    let snapshot = legion_protocol::adapt_state(snapshot, godmode_v2, power_settings, display_controls, peripheral_locks);
+                    let event = Message::Event(Event { version: VERSION, update: Update::StateChanged(Box::new(snapshot)) });
+                    send(&mut pipe, &event).await?;
                 }
             }
         }
@@ -151,12 +147,52 @@ async fn serve_connection(pipe: NamedPipeServer, handler: &impl Handler) -> Resu
     Ok(())
 }
 
+async fn dispatch_snapshot(handler: &impl Handler, request: Request) -> Result<Snapshot, ApiError> {
+    if request.version != VERSION {
+        return Err(ApiError::IncompatibleVersion);
+    }
+    if (!request.godmode_v2
+        || !request.power_settings
+        || !request.display_controls
+        || !request.peripheral_locks)
+        && matches!(request.call, Call::ReplaceAutomation { .. })
+    {
+        // A legacy editor receives a filtered view; it must not erase unsupported rules.
+        let state = handler.dispatch(Call::GetState).await?;
+        if state.extensions.as_ref().is_some_and(|ext| {
+            ext.automation.iter().any(|rule| {
+                !legion_protocol::supports_rule(
+                    rule,
+                    request.godmode_v2,
+                    request.power_settings,
+                    request.display_controls,
+                    request.peripheral_locks,
+                )
+            })
+        }) {
+            return Err(ApiError::IncompatibleVersion);
+        }
+    }
+    handler.dispatch(request.call).await
+}
+
 pub async fn request(endpoint: &Endpoint, id: u64, call: Call) -> Result<Snapshot, IpcError> {
     if matches!(call, Call::Subscribe | Call::SubscribePassive) {
         return Err(IpcError::UnexpectedResponse);
     }
-    let (_, snapshot) = connect(endpoint, id, call).await?;
-    Ok(snapshot)
+    match request_outcome(endpoint, id, call).await? {
+        Outcome::Result(snapshot) => Ok(*snapshot),
+        _ => Err(IpcError::UnexpectedResponse),
+    }
+}
+
+pub async fn request_outcome(
+    endpoint: &Endpoint,
+    id: u64,
+    call: Call,
+) -> Result<Outcome, IpcError> {
+    let (_, outcome) = connect(endpoint, id, call).await?;
+    Ok(outcome)
 }
 
 pub struct Subscription {
@@ -189,15 +225,18 @@ pub async fn subscribe_with_gpu(
     } else {
         Call::SubscribePassive
     };
-    let (pipe, snapshot) = connect(endpoint, id, call).await?;
-    Ok((snapshot, Subscription { pipe }))
+    let (pipe, outcome) = connect(endpoint, id, call).await?;
+    match outcome {
+        Outcome::Result(snapshot) => Ok((*snapshot, Subscription { pipe })),
+        _ => Err(IpcError::UnexpectedResponse),
+    }
 }
 
 async fn connect(
     endpoint: &Endpoint,
     id: u64,
     call: Call,
-) -> Result<(BufStream<NamedPipeClient>, Snapshot), IpcError> {
+) -> Result<(BufStream<NamedPipeClient>, Outcome), IpcError> {
     let pipe = timeout(IO_TIMEOUT, async {
         loop {
             match endpoint.open() {
@@ -216,6 +255,8 @@ async fn connect(
         Call::ManageConflictSuite { .. } | Call::ManageLenovoStartup { .. }
     ) {
         Duration::from_secs(35)
+    } else if call.is_game_scheduler() {
+        Duration::from_secs(15)
     } else {
         IO_TIMEOUT
     };
@@ -238,8 +279,8 @@ async fn connect(
             id: reply,
             outcome,
         }) if reply == id => match outcome {
-            Outcome::Result(state) => Ok((pipe, *state)),
             Outcome::Error(error) => Err(error.into()),
+            outcome => Ok((pipe, outcome)),
         },
         _ => Err(IpcError::UnexpectedResponse),
     }
@@ -283,6 +324,14 @@ mod tests {
             }
             Ok(self.0.borrow().clone())
         }
+
+        async fn dispatch_game(&self, call: Call) -> Result<Outcome, ApiError> {
+            match call {
+                Call::GameSchedulerGetConfig => Ok(Outcome::GameSchedulerConfig(Box::default())),
+                Call::GameSchedulerDiscoverGames => Ok(Outcome::DiscoveredGames(Vec::new())),
+                _ => Err(ApiError::Unsupported),
+            }
+        }
     }
 
     #[tokio::test]
@@ -307,6 +356,16 @@ mod tests {
                 .run(TestHandler(state)),
         );
         let (snapshot, mut stream) = subscribe(&endpoint, 1).await.unwrap();
+        assert!(
+            matches!(request_outcome(&endpoint, 4, Call::GameSchedulerGetConfig).await.unwrap(), Outcome::GameSchedulerConfig(config) if !config.enabled)
+        );
+        assert!(
+            matches!(request_outcome(&endpoint, 5, Call::GameSchedulerDiscoverGames).await.unwrap(), Outcome::DiscoveredGames(games) if games.is_empty())
+        );
+        assert!(matches!(
+            request(&endpoint, 6, Call::GameSchedulerGetConfig).await,
+            Err(IpcError::UnexpectedResponse)
+        ));
         assert_eq!(snapshot, initial);
 
         let command = Call::SetPerformance {

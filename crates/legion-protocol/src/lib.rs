@@ -121,6 +121,37 @@ pub enum Call {
     },
     #[serde(rename = "performance.apply_preset")]
     ApplyPowerPreset { limits: Vec<PowerSetting> },
+    #[serde(rename = "game_scheduler.get_config")]
+    GameSchedulerGetConfig,
+    #[serde(rename = "game_scheduler.replace_config")]
+    GameSchedulerReplaceConfig {
+        revision: u32,
+        config: Box<legion_common::game_scheduler::GameSchedulerConfig>,
+    },
+    #[serde(rename = "game_scheduler.set_paused")]
+    GameSchedulerSetPaused { paused: bool },
+    #[serde(rename = "game_scheduler.discover_games")]
+    GameSchedulerDiscoverGames,
+    #[serde(rename = "game_scheduler.test_popup")]
+    GameSchedulerTestPopup,
+    #[serde(rename = "game_scheduler.clean_memory")]
+    GameSchedulerCleanMemory {
+        mode: legion_common::game_scheduler::MemoryCleanupMode,
+    },
+}
+
+impl Call {
+    pub fn is_game_scheduler(&self) -> bool {
+        matches!(
+            self,
+            Self::GameSchedulerGetConfig
+                | Self::GameSchedulerReplaceConfig { .. }
+                | Self::GameSchedulerSetPaused { .. }
+                | Self::GameSchedulerDiscoverGames
+                | Self::GameSchedulerTestPopup
+                | Self::GameSchedulerCleanMemory { .. }
+        )
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -142,6 +173,8 @@ pub struct Response {
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
     Result(Box<Snapshot>),
+    GameSchedulerConfig(Box<legion_common::game_scheduler::GameSchedulerConfig>),
+    DiscoveredGames(Vec<legion_common::game_scheduler::DiscoveredGame>),
     Error(ApiError),
 }
 
@@ -176,7 +209,9 @@ pub enum ApiError {
     InvalidValue,
     #[error("a higher-priority control source currently holds this resource")]
     ControlLease,
-    #[error("automation rules changed in another client")]
+    #[error("memory cleanup requires an active detected game")]
+    NoActiveGame,
+    #[error("settings changed in another client")]
     AutomationChanged,
     #[error("hardware operation failed; see agent logs")]
     Backend,
@@ -384,5 +419,121 @@ mod host_settings_compatibility {
             }
         ));
         assert_eq!(VERSION, 1);
+    }
+}
+
+#[cfg(test)]
+mod game_scheduler_compatibility {
+    use super::*;
+    use legion_common::{
+        Extensions,
+        game_scheduler::{DiscoveredGame, GameSchedulerStatus, GameSource, MemoryCleanupMode},
+    };
+
+    #[test]
+    fn scheduler_methods_and_typed_replies_round_trip_in_v1() {
+        let calls = [
+            ("game_scheduler.get_config", Call::GameSchedulerGetConfig),
+            (
+                "game_scheduler.replace_config",
+                Call::GameSchedulerReplaceConfig {
+                    revision: 7,
+                    config: Box::default(),
+                },
+            ),
+            (
+                "game_scheduler.set_paused",
+                Call::GameSchedulerSetPaused { paused: true },
+            ),
+            (
+                "game_scheduler.discover_games",
+                Call::GameSchedulerDiscoverGames,
+            ),
+            ("game_scheduler.test_popup", Call::GameSchedulerTestPopup),
+            (
+                "game_scheduler.clean_memory",
+                Call::GameSchedulerCleanMemory {
+                    mode: MemoryCleanupMode::WorkingSetAndStandby,
+                },
+            ),
+        ];
+        assert_eq!(VERSION, 1);
+        for (method, call) in calls {
+            let wire = serde_json::to_value(Request {
+                version: VERSION,
+                id: 42,
+                godmode_v2: true,
+                power_settings: true,
+                display_controls: true,
+                peripheral_locks: true,
+                call,
+            })
+            .unwrap();
+            assert_eq!(wire["method"], method);
+            let decoded: Request = serde_json::from_value(wire.clone()).unwrap();
+            assert!(decoded.call.is_game_scheduler());
+            assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
+        }
+        for outcome in [
+            Outcome::GameSchedulerConfig(Box::default()),
+            Outcome::DiscoveredGames(vec![DiscoveredGame {
+                display_name: "Demo".into(),
+                executable: "demo.exe".into(),
+                full_path: None,
+                source: GameSource::Profile,
+            }]),
+        ] {
+            let wire = serde_json::to_value(Message::Response(Response {
+                version: VERSION,
+                id: 42,
+                outcome,
+            }))
+            .unwrap();
+            assert_eq!(wire["version"], 1);
+            assert_eq!(
+                serde_json::to_value(serde_json::from_value::<Message>(wire.clone()).unwrap())
+                    .unwrap(),
+                wire
+            );
+        }
+    }
+
+    #[test]
+    fn old_clients_ignore_scheduler_extension_in_the_existing_result() {
+        #[derive(Deserialize)]
+        struct LegacyResponse {
+            version: u16,
+            result: LegacySnapshot,
+        }
+        #[derive(Deserialize)]
+        struct LegacySnapshot {
+            mock: bool,
+            extensions: LegacyExtensions,
+        }
+        #[derive(Deserialize)]
+        struct LegacyExtensions {
+            automation_revision: u32,
+        }
+        let snapshot: Snapshot = serde_json::from_value(serde_json::json!({
+            "mock": true, "performance_mode": "balanced", "battery_conservation": null,
+            "extensions": Extensions { automation_revision: 3, game_scheduler: Some(GameSchedulerStatus {
+                enabled: true, paused: true, ..Default::default()
+            }), ..Default::default() },
+        })).unwrap();
+        let snapshot = adapt_state(snapshot, false, false, false, false);
+        let wire = serde_json::to_value(Response {
+            version: VERSION,
+            id: 5,
+            outcome: Outcome::Result(Box::new(snapshot)),
+        })
+        .unwrap();
+        assert_eq!(
+            wire["result"]["extensions"]["game_scheduler"]["paused"],
+            true
+        );
+        let old: LegacyResponse = serde_json::from_value(wire).unwrap();
+        assert_eq!(old.version, 1);
+        assert!(old.result.mock);
+        assert_eq!(old.result.extensions.automation_revision, 3);
     }
 }

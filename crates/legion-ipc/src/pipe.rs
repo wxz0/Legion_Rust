@@ -40,8 +40,22 @@ pub struct Endpoint {
 
 impl Endpoint {
     pub fn current(mock: bool) -> io::Result<Self> {
-        let name = if mock { "mock" } else { "agent" };
-        Self::new(name, mock)
+        if mock && let Some(instance) = std::env::var_os("LEGION_MOCK_INSTANCE") {
+            let instance = instance
+                .to_str()
+                .filter(|name| {
+                    !name.is_empty()
+                        && name.len() <= 48
+                        && name
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+                })
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "invalid mock instance name")
+                })?;
+            return Self::new(&format!("mock.{instance}"), true);
+        }
+        Self::new(if mock { "mock" } else { "agent" }, mock)
     }
 
     fn new(name: &str, mock: bool) -> io::Result<Self> {

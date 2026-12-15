@@ -123,14 +123,26 @@ pub(super) fn clear_session(path: &Path) -> io::Result<()> {
 
 /// Only resolves the production and mock paths under the interactive user's LocalAppData.
 #[cfg(windows)]
+#[derive(Clone)]
 pub struct InteractiveGameFiles {
     mock: bool,
+    mock_dir: Option<std::path::PathBuf>,
 }
 
 #[cfg(windows)]
 impl InteractiveGameFiles {
     pub fn new(mock: bool) -> Self {
-        Self { mock }
+        Self {
+            mock,
+            mock_dir: None,
+        }
+    }
+
+    pub fn isolated_mock(dir: std::path::PathBuf) -> Self {
+        Self {
+            mock: true,
+            mock_dir: Some(dir),
+        }
     }
 
     fn with_path<T, E: From<io::Error>>(
@@ -141,7 +153,11 @@ impl InteractiveGameFiles {
     ) -> Result<T, E> {
         use legion_hal::backends::{app_data, interactive_user};
         interactive_user::as_user(|| {
-            let path = app_data::product_data()?.join(if self.mock { mock_name } else { name });
+            let dir = match &self.mock_dir {
+                Some(dir) => dir.clone(),
+                None => app_data::product_data()?,
+            };
+            let path = dir.join(if self.mock { mock_name } else { name });
             f(&path)
         })?
     }

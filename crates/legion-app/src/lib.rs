@@ -5,11 +5,12 @@ pub mod diagnose;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use legion_common::game_scheduler::{DiscoveredGame, GameSchedulerConfig, MemoryCleanupMode};
 use legion_common::{AdvancedAction, AutomationRule, PerformanceMode, PowerSetting, Snapshot};
 pub use legion_ipc::IpcError;
 use legion_ipc::{Endpoint, Subscription};
 pub use legion_protocol::ApiError;
-use legion_protocol::Call;
+use legion_protocol::{Call, Outcome};
 
 pub struct Client {
     endpoint: Endpoint,
@@ -96,6 +97,56 @@ impl Client {
         poll_gpu: bool,
     ) -> Result<(Snapshot, Subscription), IpcError> {
         legion_ipc::subscribe_with_gpu(&self.endpoint, self.next_id(), poll_gpu).await
+    }
+
+    pub async fn game_scheduler_config(&self) -> Result<GameSchedulerConfig, IpcError> {
+        match legion_ipc::request_outcome(
+            &self.endpoint,
+            self.next_id(),
+            Call::GameSchedulerGetConfig,
+        )
+        .await?
+        {
+            Outcome::GameSchedulerConfig(config) => Ok(*config),
+            _ => Err(IpcError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn replace_game_scheduler_config(
+        &self,
+        revision: u32,
+        config: GameSchedulerConfig,
+    ) -> Result<Snapshot, IpcError> {
+        self.request(Call::GameSchedulerReplaceConfig {
+            revision,
+            config: Box::new(config),
+        })
+        .await
+    }
+
+    pub async fn pause_game_scheduler(&self, paused: bool) -> Result<Snapshot, IpcError> {
+        self.request(Call::GameSchedulerSetPaused { paused }).await
+    }
+
+    pub async fn discover_games(&self) -> Result<Vec<DiscoveredGame>, IpcError> {
+        match legion_ipc::request_outcome(
+            &self.endpoint,
+            self.next_id(),
+            Call::GameSchedulerDiscoverGames,
+        )
+        .await?
+        {
+            Outcome::DiscoveredGames(games) => Ok(games),
+            _ => Err(IpcError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn test_game_popup(&self) -> Result<Snapshot, IpcError> {
+        self.request(Call::GameSchedulerTestPopup).await
+    }
+
+    pub async fn clean_game_memory(&self, mode: MemoryCleanupMode) -> Result<Snapshot, IpcError> {
+        self.request(Call::GameSchedulerCleanMemory { mode }).await
     }
 
     async fn request(&self, call: Call) -> Result<Snapshot, IpcError> {

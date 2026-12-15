@@ -51,7 +51,7 @@ pub struct Tray {
 }
 struct Context {
     sender: mpsc::Sender<TrayAction>,
-    scheduler_paused: Option<watch::Receiver<bool>>,
+    scheduler_paused: watch::Receiver<Option<bool>>,
     taskbar_created: u32,
 }
 
@@ -59,7 +59,7 @@ impl Tray {
     // Without a scheduler status source the action is shown but disabled.
     pub fn start(
         sender: mpsc::Sender<TrayAction>,
-        scheduler_paused: Option<watch::Receiver<bool>>,
+        scheduler_paused: watch::Receiver<Option<bool>>,
     ) -> io::Result<Self> {
         let (ready, result) = std::sync::mpsc::sync_channel(1);
         let worker = thread::Builder::new()
@@ -234,12 +234,7 @@ unsafe extern "system" fn window_proc(
                 WM_LBUTTONUP | WM_LBUTTONDBLCLK => Some(TrayAction::Open),
                 WM_RBUTTONUP | WM_CONTEXTMENU => {
                     // Copy the status before TrackPopupMenu can dispatch nested messages.
-                    let paused = unsafe {
-                        (*context)
-                            .scheduler_paused
-                            .as_ref()
-                            .map(|state| *state.borrow())
-                    };
+                    let paused = unsafe { *(*context).scheduler_paused.borrow() };
                     menu(hwnd, paused)
                 }
                 _ => None,
@@ -268,7 +263,7 @@ fn menu(hwnd: HWND, scheduler_paused: Option<bool>) -> Option<TrayAction> {
         let (flags, label) = match scheduler_paused {
             Some(true) => (MF_STRING, w!("游戏调度：恢复")),
             Some(false) => (MF_STRING, w!("游戏调度：暂停")),
-            None => (MF_STRING | MF_GRAYED, w!("游戏调度：尚未接入")),
+            None => (MF_STRING | MF_GRAYED, w!("游戏调度：未启用")),
         };
         AppendMenuW(menu, flags, 7, label);
         AppendMenuW(menu, MF_SEPARATOR, 0, null());

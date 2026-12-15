@@ -317,6 +317,8 @@ pub enum TriStateAction {
 #[serde(default)]
 pub struct GameSchedulerStatus {
     pub enabled: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
     pub phase: GameSchedulerPhase,
     pub active_games: Vec<ActiveGameSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]

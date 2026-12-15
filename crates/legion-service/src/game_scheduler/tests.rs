@@ -746,3 +746,43 @@ async fn memory_threshold_is_delegated_to_the_executor() {
     assert_eq!(rig.scheduler.status().last_memory_reclaimed_mb, None);
     assert_eq!(rig.mode(), PERFORMANCE);
 }
+
+#[tokio::test]
+async fn explicit_pause_blocks_new_profiles_without_losing_the_active_baseline() {
+    let mut rig = TestRig::new(config());
+    let match_game = game(99, "pause");
+    let baseline = rig.mode();
+    rig.scheduler.set_paused(true, &rig.executor).await.unwrap();
+    rig.tick(std::slice::from_ref(&match_game), None).await;
+    assert_eq!(rig.phase(), GameSchedulerPhase::PausedByUser);
+    assert_eq!(rig.mode(), baseline);
+    assert!(rig.scheduler.status().paused);
+    assert!(rig.journal.load().unwrap().is_none());
+    rig.scheduler
+        .set_paused(false, &rig.executor)
+        .await
+        .unwrap();
+    rig.tick(std::slice::from_ref(&match_game), None).await;
+    assert_eq!(rig.phase(), GameSchedulerPhase::Active);
+    assert_eq!(
+        rig.mode(),
+        Some(SoftwareMode::Standard(PerformanceMode::Performance))
+    );
+    rig.scheduler.set_paused(true, &rig.executor).await.unwrap();
+    rig.env.ac.set(Some(false));
+    rig.tick(std::slice::from_ref(&match_game), None).await;
+    assert_eq!(
+        rig.mode(),
+        Some(SoftwareMode::Standard(PerformanceMode::Balanced))
+    );
+    rig.env.ac.set(Some(true));
+    rig.tick(&[match_game], None).await;
+    assert_eq!(
+        rig.mode(),
+        Some(SoftwareMode::Standard(PerformanceMode::Balanced))
+    );
+    rig.exit().await;
+    assert_eq!(rig.mode(), baseline);
+    assert!(rig.scheduler.status().paused);
+    assert!(rig.journal.load().unwrap().is_none());
+}

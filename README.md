@@ -48,7 +48,7 @@ cargo run -p legion-cli -- --mock overdrive on
 cargo run -p legion-cli -- --mock graphics-mode hybrid-igpu
 ```
 
-自定义功耗写入要求设备已处于自定义模式并连接交流电源。每次写入都会重新读取固件范围和步长。显示控制优先选择真实内屏，并校验候选刷新率。HDR 切换会回读状态并确认刷新率维持原值。Logo 灯是「键盘与外设」中的独立开关，只在检测到支持时显示。 同页的 Fn 锁、Win 键锁、触控板锁也按能力显示，仅手动操作，写入需接交流电。触控板锁优先使用受支持的 Precision 路径，其次使用 GameZone 固件；固件回读不等同于 Windows 设置里的启用状态。切换独显直连与混合模式后，需要手动重启 Windows；纯核显与自动混合是混合模式下的子模式。仅当混合模式已生效、独显已上电且未连接任何显示器等条件都满足时，才允许执行 `LegionCLI gpu-restart`。固件风扇曲线以只读数据提供。
+自定义功耗写入要求设备已处于自定义模式并连接交流电源。每次写入都会重新读取固件范围和步长。显示控制优先选择真实内屏，并校验候选刷新率。HDR 切换会回读状态并确认刷新率维持原值。Logo 灯是「键盘与外设」中的独立开关，只在检测到支持时显示。 同页的 Fn 锁、Win 键锁、触控板锁也按能力显示。外设锁不要求连接交流电，但仍受联想控制冲突检查。触控板锁优先使用受支持的 Precision 路径，其次使用 GameZone 固件；固件回读不等同于 Windows 设置里的启用状态。切换独显直连与混合模式后，需要手动重启 Windows；纯核显与自动混合是混合模式下的子模式。仅当混合模式已生效、独显已上电且未连接任何显示器等条件都满足时，才允许执行 `LegionCLI gpu-restart`。固件风扇曲线以只读数据提供。
 
 桌面自定义模式可以保存当前功耗为命名预设，按机型与 BIOS 版本管理。应用预设前，Agent 校验全部功耗档位，并按安全顺序调整 PL1 和 PL2。EnergyDrv 报告充电模式时，电池页提供养护和快充控制，两者互斥。
 
@@ -65,6 +65,26 @@ Agent 可通过 `--automation config/automation.example.toml` 加载规则。规
 通过 `--plugins DIR` 加载 Lua 插件目录。插件需要显式授权读取状态或请求写入。使用 `LegionCLI plugins-reload` 重读目录，或用 `LegionCLI plugin ID disable` 热停用一个插件。手动控制优先，所有硬件写入继续经过驱动、供电和范围检查。
 
 桌面「自动化调度」支持编辑触发条件、调整规则与动作顺序。点击应用后，Agent 会先校验并原子保存，再更新生效规则；保存失败时继续使用原规则。下次启动自动读取 `%LOCALAPPDATA%\LegionRust\automation.toml`。`--mock` 使用独立的 `automation.mock.toml`；显式传入 `--automation FILE` 时，该文件同时是加载和保存目标。在「插件与扩展」可以查看权限、生效的 BIOS 规则，在独立「运行日志」页签查看近期记录，并热重载或停用插件。
+
+## 游戏自动调度
+
+Agent 默认关闭游戏自动调度。启用后按 `%LOCALAPPDATA%\LegionRust\game_scheduler.toml` 中的档案应用设置；游戏退出后按配置延迟恢复，保留用户手动修改的设置。手动切档只暂停当前会话的自动性能切换；CLI 或托盘发起的显式暂停会持续到恢复或关闭总开关。
+
+```powershell
+LegionCLI game-status
+LegionCLI game-scheduler on
+LegionCLI game-scheduler pause
+LegionCLI game-scheduler resume
+LegionCLI game-scheduler off
+LegionCLI game-discover
+LegionCLI game-popup-test
+LegionCLI memory-clean          # 只裁剪工作集
+LegionCLI memory-clean --standby # 显式请求额外清理 Standby 列表
+```
+
+真机手动清理要求检测到运行中的游戏，并与自动清理共用冷却。加 `--mock` 不会写硬件或清理真实内存，弹窗预览仅写日志。模拟供电可在 Agent 启动时用 `--mock --mock-power ac|battery|unknown` 指定。
+
+隔离回归脚本 `apps/legion-agent/tests/mock_scheduler.ps1` 使用独立命名管道和 `--mock-game-dir`，覆盖游戏启动、退出恢复、暂停／恢复、手动接管、电池限档、配置持久化及损坏降级。
 
 ## 托盘、联想服务与登录自启
 

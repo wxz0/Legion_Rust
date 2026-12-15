@@ -2,6 +2,7 @@
 use legion_common::{
     AdvancedAction, AlwaysOnUsbMode, Color, ConflictSuite, GraphicsMode, InstantBootMode,
     PowerLimit, Snapshot,
+    game_scheduler::{GameSchedulerStatus, MemoryCleanupMode},
 };
 
 #[cfg(windows)]
@@ -15,6 +16,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = legion_app::Client::new(mock)?;
     match args {
         [command] if command == "status" => print_state(&client.snapshot().await?)?,
+        [command] if command == "game-status" => print_state(game_status(&client.snapshot().await?)?)?,
+        [command, action] if command == "game-scheduler" => {
+            let snapshot = match action.as_str() {
+                "on" | "off" => {
+                    // Read the revision first so a concurrent edit cannot be silently overwritten.
+                    let revision = game_status(&client.snapshot().await?)?.config_revision;
+                    let mut config = client.game_scheduler_config().await?;
+                    config.enabled = action == "on";
+                    client.replace_game_scheduler_config(revision, config).await?
+                }
+                "pause" | "resume" => client.pause_game_scheduler(action == "pause").await?,
+                _ => return Err("expected on, off, pause or resume".into()),
+            };
+            print_state(game_status(&snapshot)?)?;
+        }
+        [command] if command == "game-discover" => print_state(&client.discover_games().await?)?,
+        [command] if command == "game-popup-test" => print_state(game_status(&client.test_game_popup().await?)?)?,
+        [command, rest @ ..] if command == "memory-clean" => {
+            let mode = match rest {
+                [] => MemoryCleanupMode::WorkingSetOnly,
+                [flag] if flag == "--standby" => MemoryCleanupMode::WorkingSetAndStandby,
+                _ => return Err("usage: LegionCLI [--mock] memory-clean [--standby]".into()),
+            };
+            print_state(game_status(&client.clean_game_memory(mode).await?)?)?;
+        }
         [command] if command == "host-settings" => {
             print_host(&client.refresh_host_settings().await?)?;
         }
@@ -211,9 +237,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         },
-        _ => return Err("usage: LegionCLI [--mock] <status | diagnose | host-settings | lenovo-startup pause|resume | agent-autostart on|off | conflict-suite vantage|zone|space pause|resume | automation-replace JSON_FILE | watch | set-mode MODE | battery-conservation on|off | always-on-usb off|sleep|always | instant-boot off|ac|usb-pd|both | night-charge on|off | flip-to-start on|off | logo-light on|off | fn-lock on|off | win-lock on|off | touchpad-lock on|off | custom-mode | power-limit pl1|pl2|peak|cross|cpu-temp|tgp|gpu-boost|gpu-temp|gpu-tpp|gpu-to-cpu VALUE | fan-full-speed on|off | fan-table RESET_OR_10_LEVELS | refresh-rate HZ | screen-brightness PERCENT | hdr on|off | overdrive on|off | graphics-mode hybrid|hybrid-igpu|hybrid-auto|discrete | gpu-restart | keyboard-color RRGGBB | keyboard-brightness LEVEL | plugins-reload | plugin ID enable|disable>".into()),
+        _ => return Err("usage: LegionCLI [--mock] <status | game-status | game-scheduler on|off|pause|resume | game-discover | game-popup-test | memory-clean [--standby] | diagnose | host-settings | lenovo-startup pause|resume | agent-autostart on|off | conflict-suite vantage|zone|space pause|resume | automation-replace JSON_FILE | watch | set-mode MODE | battery-conservation on|off | always-on-usb off|sleep|always | instant-boot off|ac|usb-pd|both | night-charge on|off | flip-to-start on|off | logo-light on|off | fn-lock on|off | win-lock on|off | touchpad-lock on|off | custom-mode | power-limit pl1|pl2|peak|cross|cpu-temp|tgp|gpu-boost|gpu-temp|gpu-tpp|gpu-to-cpu VALUE | fan-full-speed on|off | fan-table RESET_OR_10_LEVELS | refresh-rate HZ | screen-brightness PERCENT | hdr on|off | overdrive on|off | graphics-mode hybrid|hybrid-igpu|hybrid-auto|discrete | gpu-restart | keyboard-color RRGGBB | keyboard-brightness LEVEL | plugins-reload | plugin ID enable|disable>".into()),
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn game_status(snapshot: &Snapshot) -> Result<&GameSchedulerStatus, Box<dyn std::error::Error>> {
+    snapshot
+        .extensions
+        .as_ref()
+        .and_then(|ext| ext.game_scheduler.as_ref())
+        .ok_or_else(|| "game scheduler unavailable".into())
 }
 
 #[cfg(windows)]
