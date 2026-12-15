@@ -5,18 +5,18 @@ use super::{nvapi::NvApi, power::power_status};
 
 pub struct SystemTelemetry {
     previous_cpu: Option<(u64, u64)>,
-    gpu: Option<NvApi>,
+    gpu: Option<Option<NvApi>>,
 }
 
 impl SystemTelemetry {
     pub fn open() -> Self {
         Self {
             previous_cpu: cpu_times(),
-            gpu: NvApi::open(),
+            gpu: None,
         }
     }
 
-    pub fn sample(&mut self) -> Telemetry {
+    pub fn sample(&mut self, poll_gpu: bool) -> Telemetry {
         let cpu_percent = cpu_times().and_then(|current| {
             let previous = self.previous_cpu.replace(current)?;
             let idle = current.0.checked_sub(previous.0)?;
@@ -24,7 +24,15 @@ impl SystemTelemetry {
             let busy = total.checked_sub(idle)?;
             Some((busy.saturating_mul(100).checked_div(total)?) as u8)
         });
-        let gpu_celsius = self.gpu.as_ref().and_then(NvApi::temperature);
+        let gpu_celsius = if poll_gpu {
+            self.gpu
+                .get_or_insert_with(NvApi::open)
+                .as_ref()
+                .and_then(NvApi::temperature)
+        } else {
+            self.gpu = None;
+            None
+        };
         let battery_percent = power_status()
             .ok()
             .map(|power| power.BatteryLifePercent)

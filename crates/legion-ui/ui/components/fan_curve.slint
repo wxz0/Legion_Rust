@@ -1,0 +1,19 @@
+import { Curve } from "../model.slint";
+import { Theme } from "../theme/tokens.slint";
+import { Detail } from "controls.slint";
+
+export component FanCurve inherits VerticalLayout {
+    in property <Curve> curve;
+    spacing: 7px;
+    Detail { text: root.curve.label; }
+    Rectangle {
+        height: 105px; background: Theme.window; border-radius: 5px;
+        for line in 4: Rectangle { y: (parent.height - 1px) * line / 3; height: 1px; background: Theme.border; }
+        Path {
+            x: 8px; y: 5px; width: parent.width - 16px; height: parent.height - 10px;
+            viewbox-width: 100; viewbox-height: 100; commands: root.curve.plot;
+            stroke: Theme.custom; stroke-width: 1.5px;
+        }
+    }
+    Detail { text: root.curve.points; font-size: 11px; }
+}

@@ -7,8 +7,11 @@ publish.workspace = true
 [target.'cfg(windows)'.dependencies]
 legion-app.workspace = true
 legion-common.workspace = true
-slint.workspace = true
+raw-window-handle = "0.6"
+serde_json.workspace = true
+slint = { workspace = true, features = ["raw-window-handle-06"] }
 tokio.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Graphics_Dwm", "Win32_System_SystemInformation", "Win32_UI_Controls_Dialogs", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(windows)'.build-dependencies]
 slint-build.workspace = true

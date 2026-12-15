@@ -1,0 +1,80 @@
+import { Theme } from "../theme/tokens.slint";
+
+export component Panel inherits Rectangle {
+    background: Theme.card; border-radius: Theme.radius; border-width: 1px; border-color: Theme.border;
+    @children
+}
+export component Heading inherits Text {
+    color: Theme.primary; font-size: 16px; font-weight: 650;
+}
+export component Detail inherits Text {
+    color: Theme.muted; font-size: 13px; wrap: word-wrap;
+}
+export component Action inherits Rectangle {
+    in property <string> label;
+    in property <string> symbol;
+    in property <bool> icon-only;
+    in property <bool> enabled: true;
+    in property <bool> selected;
+    in property <color> tint: Theme.accent;
+    in property <bool> flat;
+    out property <bool> hovered: touch.has-hover;
+    callback activated();
+    min-height: 36px; preferred-height: 36px;
+    min-width: root.icon-only ? 36px : contents.min-width + 22px;
+    border-radius: 6px;
+    border-width: focus.has-focus || !root.flat ? 1px : 0px;
+    border-color: focus.has-focus || root.selected ? root.tint : Theme.border;
+    background: root.selected ? Theme.selected : touch.has-hover && root.enabled ? Theme.hover : root.flat ? transparent : Theme.card;
+    opacity: root.enabled ? 1 : 0.56;
+    accessible-role: button; accessible-label: root.label; accessible-enabled: root.enabled;
+    accessible-action-default => { if (root.enabled) { root.activated(); } }
+    forward-focus: focus;
+    contents := HorizontalLayout {
+        padding-left: root.icon-only ? 0px : 10px; padding-right: root.icon-only ? 0px : 10px;
+        spacing: 9px; alignment: root.icon-only ? center : start;
+        if root.symbol != "": Text {
+            width: 20px; font-size: 15px; font-family: "Segoe Fluent Icons";
+            color: root.selected ? root.tint : Theme.muted;
+            horizontal-alignment: center; vertical-alignment: center; text: root.symbol;
+        }
+        if !root.icon-only: Text {
+            text: root.label; color: root.selected ? root.tint : Theme.primary; font-size: 13px;
+            font-weight: root.selected ? 650 : 450; vertical-alignment: center;
+        }
+    }
+    focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") {
+                root.activated();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled; mouse-cursor: pointer;
+        clicked => { focus.focus(); root.activated(); }
+    }
+}
+
+export component Badge inherits Rectangle {
+    in property <string> label;
+    in property <color> tint: Theme.muted;
+    in property <bool> dot: false;
+    border-radius: 5px; border-width: 1px; border-color: Theme.border; background: Theme.card;
+    min-height: 26px; horizontal-stretch: 0;
+    HorizontalLayout {
+        padding-left: 9px; padding-right: 9px; spacing: 6px; alignment: center;
+        if root.dot: Rectangle { width: 6px; height: 6px; border-radius: 3px; background: root.tint; }
+        Text { text: root.label; color: root.tint; font-size: 12px; vertical-alignment: center; }
+    }
+}
+export component InfoRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> value;
+    spacing: 12px; min-height: 27px;
+    Detail { text: root.label; vertical-alignment: center; horizontal-stretch: 1; }
+    Text { text: root.value; vertical-alignment: center; color: Theme.primary; font-size: 13px; }
+}

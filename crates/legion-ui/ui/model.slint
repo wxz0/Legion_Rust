@@ -1,0 +1,63 @@
+export enum Page { dashboard, performance, gpu, battery, keyboard, automation, plugins, settings }
+export struct Metric { name: string, value: string, detail: string, fill: float }
+export struct Sample { timestamp: string, cpu: string, gpu: string, battery: string }
+export struct Plot { cpu: string, gpu: string, battery: string }
+export struct Choice { label: string, value: int }
+export struct PowerControl { name: string, id: int, watts: int, low: int, high: int, step: int }
+export struct Curve { label: string, plot: string, points: string }
+export struct PluginRow { id: string, enabled: bool, can-enable: bool, permissions: string }
+export struct Info { label: string, value: string }
+
+export global Device {
+    in-out property <Page> page: Page.dashboard;
+    in property <bool> connected;
+    in property <bool> mock;
+    in property <bool> writable;
+    in-out property <bool> busy;
+    in property <string> model: "Legion Rust";
+    in property <string> identity;
+    in property <string> warning;
+    in-out property <string> error;
+    in-out property <string> notice;
+    in property <int> mode: -1;
+    in property <[int]> modes;
+    in property <bool> custom-mode;
+    in property <[PowerControl]> limits;
+    in property <[Curve]> fans;
+    in property <int> graphics: -1;
+    in property <int> refresh;
+    in property <[Choice]> rates;
+    in property <bool> conservation-supported;
+    in property <bool> conservation;
+    in property <int> keyboard;
+    in property <int> brightness: -1;
+    in property <string> keyboard-color;
+    in property <[Metric]> metrics;
+    in property <[Sample]> samples;
+    in property <Plot> plot;
+    in-out property <bool> paused;
+    in-out property <bool> gpu-poll;
+    in property <[Info]> drivers;
+    in property <[string]> quirks;
+    in property <[PluginRow]> plugins;
+    in property <[string]> plugin-log;
+    in property <bool> plugins-configured;
+    in-out property <int> theme-mode;
+    in property <bool> autostart;
+    callback set-mode(int);
+    callback set-conservation(bool);
+    callback set-refresh(int);
+    callback set-graphics(int);
+    callback set-power(int, int);
+    callback set-brightness(int);
+    callback set-color(string);
+    callback toggle-pause();
+    callback toggle-gpu-poll();
+    callback set-theme(int);
+    callback export-csv();
+    callback export-report();
+    callback reload-plugins();
+    callback toggle-plugin(string, bool);
+    callback open-services();
+    callback set-autostart(bool);
+}

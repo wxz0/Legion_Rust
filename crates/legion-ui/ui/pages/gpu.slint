@@ -1,0 +1,65 @@
+import { Device, Choice } from "../model.slint";
+import { Theme } from "../theme/tokens.slint";
+import { Action, Detail, Heading, Panel } from "../components/controls.slint";
+
+export component GpuPage inherits VerticalLayout {
+    in-out property <int> confirm-mode: -1;
+    spacing: Theme.gap;
+    if Device.graphics >= 0: Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 10px;
+            Heading { text: "显卡工作模式"; }
+            HorizontalLayout {
+                spacing: 8px; alignment: start;
+                Action {
+                    label: "混合显卡"; selected: Device.graphics == 0; enabled: Device.writable && !Device.busy;
+                    activated => { root.confirm-mode = Device.graphics == 0 ? -1 : 0; }
+                }
+                Action {
+                    label: "独显直连"; selected: Device.graphics == 1; enabled: Device.writable && !Device.busy;
+                    activated => { root.confirm-mode = Device.graphics == 1 ? -1 : 1; }
+                }
+            }
+            if root.confirm-mode >= 0: Detail { text: "切换显卡模式后可能需要重启 Windows。请先保存正在编辑的文件。"; }
+            if root.confirm-mode >= 0: HorizontalLayout {
+                spacing: 8px; alignment: start;
+                Action {
+                    label: "确认切换"; enabled: Device.writable && !Device.busy;
+                    activated => { Device.set-graphics(root.confirm-mode); root.confirm-mode = -1; }
+                }
+                Action { label: "取消"; activated => { root.confirm-mode = -1; } }
+            }
+        }
+    }
+    if Device.refresh > 0: Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 10px;
+            Heading { text: "主屏刷新率"; }
+            Detail { text: "当前 " + Device.refresh + " Hz"; }
+            for group in (Device.rates.length + 3) / 4: HorizontalLayout {
+                spacing: 8px; alignment: start;
+                for column in min(4, Device.rates.length - group * 4): Action {
+                    property <Choice> rate: Device.rates[group * 4 + column];
+                    label: rate.label; selected: rate.value == Device.refresh;
+                    enabled: Device.writable && !Device.busy;
+                    activated => { if (rate.value != Device.refresh) { Device.set-refresh(rate.value); } }
+                }
+            }
+        }
+    }
+    Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 10px;
+            Heading { text: "独显温度采样"; }
+            Detail { text: "查询 NVIDIA 温度可能唤醒独显。"; }
+            HorizontalLayout {
+                alignment: start;
+                Action {
+                    label: Device.gpu-poll ? "关闭独显采样" : "启用独显采样";
+                    selected: Device.gpu-poll; enabled: Device.connected;
+                    activated => { Device.toggle-gpu-poll(); }
+                }
+            }
+        }
+    }
+}

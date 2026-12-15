@@ -8,4 +8,6 @@ publish.workspace = true
 legion-common.workspace = true
 legion-ipc.workspace = true
 legion-protocol.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
+windows-sys = { workspace = true, features = ["Win32_System_Registry"] }

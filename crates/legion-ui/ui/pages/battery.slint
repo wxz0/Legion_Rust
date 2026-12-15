@@ -1,0 +1,18 @@
+import { Device } from "../model.slint";
+import { Action, Detail, Heading, Panel } from "../components/controls.slint";
+
+export component BatteryPage inherits Panel {
+    VerticalLayout {
+        padding: 16px; spacing: 10px;
+        Heading { text: "电池养护"; }
+        Detail { text: Device.conservation ? "养护已开启，固件限制最高充电量。" : "养护已关闭，电池按常规方式充电。"; }
+        HorizontalLayout {
+            alignment: start;
+            Action {
+                label: Device.conservation ? "关闭养护" : "开启养护";
+                selected: Device.conservation; enabled: Device.writable && !Device.busy;
+                activated => { Device.set-conservation(!Device.conservation); }
+            }
+        }
+    }
+}

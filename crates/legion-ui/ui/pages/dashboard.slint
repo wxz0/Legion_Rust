@@ -1,0 +1,28 @@
+import { Device } from "../model.slint";
+import { Theme } from "../theme/tokens.slint";
+import { Badge, Detail } from "../components/controls.slint";
+import { ModeSelector } from "../components/mode_selector.slint";
+import { StatCard } from "../components/stat_card.slint";
+import { LiveTable } from "../components/live_table.slint";
+
+export component DashboardPage inherits VerticalLayout {
+    spacing: Theme.gap;
+    if Device.conservation-supported || Device.graphics >= 0: HorizontalLayout {
+        spacing: 7px; alignment: start;
+        if Device.conservation-supported: Badge {
+            label: Device.conservation ? "电池养护开启" : "电池养护关闭";
+            tint: Device.conservation ? Theme.positive : Theme.muted; dot: true;
+        }
+        if Device.graphics >= 0: Badge {
+            label: Device.graphics == 1 ? "独显直连" : "混合显卡"; dot: true;
+        }
+    }
+    if Device.modes.length > 0: ModeSelector {}
+    HorizontalLayout {
+        spacing: 9px;
+        for entry[index] in Device.metrics: StatCard {
+            metric: entry; tint: index == 0 ? Theme.accent : entry.name == "GPU 温度" ? Theme.custom : Theme.positive;
+        }
+    }
+    LiveTable {}
+}

@@ -18,13 +18,15 @@ mod windows {
     }
 
     impl<H: Hardware> Handler for Agent<H> {
-        fn subscribe(&self) -> watch::Receiver<Snapshot> {
-            self.service.subscribe()
+        fn subscribe(&self, poll_gpu: bool) -> (watch::Receiver<Snapshot>, impl Send) {
+            self.service.subscribe(poll_gpu)
         }
 
         async fn dispatch(&self, call: Call) -> Result<Snapshot, ApiError> {
             let result = match call {
-                Call::GetState | Call::Subscribe => return Ok(self.service.snapshot()),
+                Call::GetState | Call::Subscribe | Call::SubscribePassive => {
+                    return Ok(self.service.snapshot());
+                }
                 Call::SetPerformance { mode } => self.service.set_performance(mode).await,
                 Call::SetBatteryConservation { enabled } => {
                     self.service.set_battery_conservation(enabled).await

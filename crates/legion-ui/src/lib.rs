@@ -1,5 +1,6 @@
 #![cfg(windows)]
 
+mod bindings;
 mod window;
 
 slint::include_modules!();

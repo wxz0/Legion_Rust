@@ -2,9 +2,6 @@
 use legion_common::{AdvancedAction, Color, GraphicsMode, PowerLimit};
 
 #[cfg(windows)]
-mod diagnose;
-
-#[cfg(windows)]
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
@@ -17,7 +14,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         [command] if command == "status" => print_state(&client.snapshot().await?)?,
         [command] if command == "diagnose" => {
             let snapshot = client.snapshot().await?;
-            println!("{}", serde_json::to_string_pretty(&diagnose::report(&snapshot))?);
+            println!("{}", serde_json::to_string_pretty(&legion_app::diagnose::report(&snapshot))?);
         }
         [command, mode] if command == "set-mode" => {
             print_state(&client.set_performance(mode.parse()?).await?)?;

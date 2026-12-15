@@ -1,0 +1,49 @@
+import { Device } from "../model.slint";
+import { Theme } from "../theme/tokens.slint";
+import { Action, Detail, Heading, Panel } from "../components/controls.slint";
+
+export component PluginsPage inherits VerticalLayout {
+    spacing: Theme.gap;
+    Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 11px;
+            HorizontalLayout {
+                Heading { text: "Lua 插件"; horizontal-stretch: 1; vertical-alignment: center; }
+                Action {
+                    label: "热重载"; enabled: Device.connected && Device.plugins-configured && !Device.busy;
+                    activated => { Device.reload-plugins(); }
+                }
+            }
+            if !Device.plugins-configured: Detail { text: "使用 --plugins DIR 启动 Agent 来指定 Lua 插件目录。"; }
+            if Device.plugins-configured && Device.plugins.length == 0: Detail { text: "插件目录中暂无清单。"; }
+            for plugin in Device.plugins: HorizontalLayout {
+                spacing: 10px;
+                VerticalLayout {
+                    spacing: 4px; horizontal-stretch: 1;
+                    Heading { text: plugin.id; }
+                    Detail { text: plugin.permissions; }
+                }
+                Action {
+                    label: plugin.enabled ? "停用" : "启用";
+                    enabled: Device.connected && !Device.busy && (plugin.enabled || plugin.can-enable);
+                    activated => { Device.toggle-plugin(plugin.id, !plugin.enabled); }
+                }
+            }
+        }
+    }
+    if Device.plugin-log.length > 0: Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 8px;
+            Heading { text: "插件运行日志"; }
+            for message in Device.plugin-log: Detail { text: message; }
+        }
+    }
+    Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 8px;
+            Heading { text: "生效的 BIOS 规则"; }
+            if Device.quirks.length == 0: Detail { text: "当前没有匹配的兼容规则。"; }
+            for rule in Device.quirks: Detail { text: rule; }
+        }
+    }
+}

@@ -1,0 +1,47 @@
+import { Device } from "../model.slint";
+import { Theme } from "../theme/tokens.slint";
+import { Action, Detail, Heading, InfoRow, Panel } from "../components/controls.slint";
+
+export component SettingsPage inherits VerticalLayout {
+    spacing: Theme.gap;
+    Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 10px;
+            Heading { text: "外观"; }
+            HorizontalLayout {
+                spacing: 8px; alignment: start;
+                for choice in 3: Action {
+                    label: choice == 0 ? "跟随系统" : choice == 1 ? "白天" : "夜间";
+                    selected: Device.theme-mode == choice;
+                    activated => { Device.set-theme(choice); }
+                }
+            }
+        }
+    }
+    Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 10px;
+            HorizontalLayout {
+                Heading { text: "驱动与服务"; horizontal-stretch: 1; vertical-alignment: center; }
+                Action { label: "打开服务"; activated => { Device.open-services(); } }
+                Action {
+                    label: "导出诊断报告"; enabled: Device.connected;
+                    activated => { Device.export-report(); }
+                }
+            }
+            if Device.identity != "": Detail { text: Device.identity; }
+            if Device.drivers.length == 0: Detail { text: Device.mock ? "模拟设备不访问驱动。" : "等待设备诊断。"; }
+            for row in Device.drivers: InfoRow { label: row.label; value: row.value; }
+        }
+    }
+    Panel {
+        HorizontalLayout {
+            padding: 16px; spacing: 10px;
+            Heading { text: "登录时启动界面"; horizontal-stretch: 1; vertical-alignment: center; }
+            Action {
+                label: Device.autostart ? "关闭自启" : "开启自启"; selected: Device.autostart;
+                activated => { Device.set-autostart(!Device.autostart); }
+            }
+        }
+    }
+}

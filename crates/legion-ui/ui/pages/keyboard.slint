@@ -1,0 +1,41 @@
+import { LineEdit } from "std-widgets.slint";
+import { Device } from "../model.slint";
+import { Theme } from "../theme/tokens.slint";
+import { Action, Detail, Heading, Panel } from "../components/controls.slint";
+
+export component KeyboardPage inherits VerticalLayout {
+    spacing: Theme.gap;
+    if Device.keyboard == 1: Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 10px;
+            Heading { text: "四区 RGB"; }
+            Detail { text: "将同一静态颜色应用到四个区域。"; }
+            HorizontalLayout {
+                spacing: 8px; alignment: start;
+                field := LineEdit {
+                    text: Device.keyboard-color; placeholder-text: "#80C8FF"; width: 128px;
+                    enabled: Device.writable && !Device.busy; accessible-label: "键盘颜色";
+                }
+                Action {
+                    label: "应用颜色"; enabled: field.enabled && field.text != "";
+                    activated => { Device.set-color(field.text); }
+                }
+            }
+        }
+    }
+    if Device.brightness >= 0: Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 10px;
+            Heading { text: "键盘背光亮度"; }
+            HorizontalLayout {
+                spacing: 8px; alignment: start;
+                for level in 3: Action {
+                    label: level == 0 ? "关闭" : level == 1 ? "低" : "高";
+                    selected: Device.brightness == level;
+                    enabled: Device.writable && !Device.busy;
+                    activated => { if (Device.brightness != level) { Device.set-brightness(level); } }
+                }
+            }
+        }
+    }
+}

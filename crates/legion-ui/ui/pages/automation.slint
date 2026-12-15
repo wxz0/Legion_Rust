@@ -1,0 +1,9 @@
+import { Panel, Detail, Heading } from "../components/controls.slint";
+
+export component AutomationPage inherits Panel {
+    VerticalLayout {
+        padding: 16px; spacing: 10px;
+        Heading { text: "自动化规则"; }
+        Detail { text: "使用 --automation FILE 启动 Agent 以加载规则配置。"; }
+    }
+}

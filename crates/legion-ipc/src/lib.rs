@@ -34,7 +34,7 @@ pub enum IpcError {
 }
 
 pub trait Handler: Send + Sync + 'static {
-    fn subscribe(&self) -> watch::Receiver<Snapshot>;
+    fn subscribe(&self, poll_gpu: bool) -> (watch::Receiver<Snapshot>, impl Send);
     fn dispatch(&self, call: Call) -> impl Future<Output = Result<Snapshot, ApiError>> + Send;
 }
 
@@ -79,10 +79,10 @@ async fn serve_connection(pipe: NamedPipeServer, handler: &impl Handler) -> Resu
     let mut subscription = None;
     let result = if request.version != VERSION {
         Err(ApiError::IncompatibleVersion)
-    } else if matches!(request.call, Call::Subscribe) {
-        let mut stream = handler.subscribe();
+    } else if matches!(request.call, Call::Subscribe | Call::SubscribePassive) {
+        let (mut stream, interest) = handler.subscribe(matches!(request.call, Call::Subscribe));
         let initial = stream.borrow_and_update().clone();
-        subscription = Some(stream);
+        subscription = Some((stream, interest));
         Ok(initial)
     } else {
         handler.dispatch(request.call).await
@@ -97,7 +97,7 @@ async fn serve_connection(pipe: NamedPipeServer, handler: &impl Handler) -> Resu
         outcome,
     });
     send(&mut pipe, &response).await?;
-    if let Some(mut stream) = subscription {
+    if let Some((mut stream, _interest)) = subscription {
         let mut unexpected = [0];
         loop {
             tokio::select! {
@@ -117,7 +117,7 @@ async fn serve_connection(pipe: NamedPipeServer, handler: &impl Handler) -> Resu
 }
 
 pub async fn request(endpoint: &Endpoint, id: u64, call: Call) -> Result<Snapshot, IpcError> {
-    if matches!(call, Call::Subscribe) {
+    if matches!(call, Call::Subscribe | Call::SubscribePassive) {
         return Err(IpcError::UnexpectedResponse);
     }
     let (_, snapshot) = connect(endpoint, id, call).await?;
@@ -141,7 +141,20 @@ impl Subscription {
 }
 
 pub async fn subscribe(endpoint: &Endpoint, id: u64) -> Result<(Snapshot, Subscription), IpcError> {
-    let (pipe, snapshot) = connect(endpoint, id, Call::Subscribe).await?;
+    subscribe_with_gpu(endpoint, id, true).await
+}
+
+pub async fn subscribe_with_gpu(
+    endpoint: &Endpoint,
+    id: u64,
+    poll_gpu: bool,
+) -> Result<(Snapshot, Subscription), IpcError> {
+    let call = if poll_gpu {
+        Call::Subscribe
+    } else {
+        Call::SubscribePassive
+    };
+    let (pipe, snapshot) = connect(endpoint, id, call).await?;
     Ok((snapshot, Subscription { pipe }))
 }
 
@@ -210,8 +223,8 @@ mod tests {
     struct TestHandler(watch::Sender<Snapshot>);
 
     impl Handler for TestHandler {
-        fn subscribe(&self) -> watch::Receiver<Snapshot> {
-            self.0.subscribe()
+        fn subscribe(&self, _poll_gpu: bool) -> (watch::Receiver<Snapshot>, impl Send) {
+            (self.0.subscribe(), ())
         }
 
         async fn dispatch(&self, call: Call) -> Result<Snapshot, ApiError> {

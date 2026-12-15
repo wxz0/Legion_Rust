@@ -19,6 +19,8 @@ pub enum Call {
     GetState,
     #[serde(rename = "state.subscribe")]
     Subscribe,
+    #[serde(rename = "state.subscribe_passive")]
+    SubscribePassive,
     #[serde(rename = "performance.set_mode")]
     SetPerformance { mode: PerformanceMode },
     #[serde(rename = "battery.set_conservation")]

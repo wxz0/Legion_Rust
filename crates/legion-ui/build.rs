@@ -1,8 +1,8 @@
 fn main() {
     #[cfg(windows)]
     slint_build::compile_with_config(
-        "ui/dashboard.slint",
-        slint_build::CompilerConfiguration::new().with_style("fluent-dark".into()),
+        "ui/app.slint",
+        slint_build::CompilerConfiguration::new().with_style("fluent".into()),
     )
-    .expect("compile desktop dashboard");
+    .expect("compile desktop UI");
 }

@@ -1,0 +1,49 @@
+import { Slider } from "std-widgets.slint";
+import { Device } from "../model.slint";
+import { Theme } from "../theme/tokens.slint";
+import { Action, Detail, Heading, Panel } from "../components/controls.slint";
+import { FanCurve } from "../components/fan_curve.slint";
+
+export component PerformancePage inherits VerticalLayout {
+    spacing: Theme.gap;
+    Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 11px;
+            HorizontalLayout {
+                Heading { text: "功耗限制"; horizontal-stretch: 1; vertical-alignment: center; }
+                Action {
+                    label: Device.mode == 3 ? "自定义已启用" : "启用自定义模式";
+                    enabled: Device.writable && !Device.busy && Device.mode != 3;
+                    activated => { Device.set-mode(3); }
+                }
+            }
+            Detail { text: "功耗范围和步长来自固件。调整前请接通交流电源并启用自定义模式。"; }
+            for limit in Device.limits: VerticalLayout {
+                spacing: 4px;
+                HorizontalLayout {
+                    Detail { text: limit.name; horizontal-stretch: 1; }
+                    Heading { text: setting.value + " W"; }
+                }
+                setting := Slider {
+                    minimum: limit.low; maximum: limit.high; step: max(1, limit.step); value: limit.watts;
+                    enabled: Device.writable && Device.mode == 3 && !Device.busy;
+                }
+                HorizontalLayout {
+                    Detail { text: limit.low + "–" + limit.high + " W  ·  步长 " + limit.step + " W"; horizontal-stretch: 1; vertical-alignment: center; }
+                    Action {
+                        label: "应用"; enabled: setting.enabled && setting.value != limit.watts;
+                        activated => { Device.set-power(limit.id, round(setting.value)); }
+                    }
+                }
+            }
+        }
+    }
+    if Device.fans.length > 0: Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 12px;
+            Heading { text: "固件风扇曲线"; }
+            Detail { text: "当前固件曲线可查看。"; }
+            for curve in Device.fans: FanCurve { curve: curve; }
+        }
+    }
+}

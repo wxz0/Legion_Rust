@@ -1,5 +1,8 @@
 #![cfg(windows)]
 
+pub mod config;
+pub mod diagnose;
+
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use legion_common::{AdvancedAction, PerformanceMode, Snapshot};
@@ -50,6 +53,13 @@ impl Client {
     // Calling again after a disconnect always retrieves a fresh snapshot first.
     pub async fn subscribe(&self) -> Result<(Snapshot, Subscription), IpcError> {
         legion_ipc::subscribe(&self.endpoint, self.next_id()).await
+    }
+
+    pub async fn subscribe_with_gpu(
+        &self,
+        poll_gpu: bool,
+    ) -> Result<(Snapshot, Subscription), IpcError> {
+        legion_ipc::subscribe_with_gpu(&self.endpoint, self.next_id(), poll_gpu).await
     }
 
     async fn request(&self, call: Call) -> Result<Snapshot, IpcError> {

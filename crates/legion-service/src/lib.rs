@@ -21,6 +21,17 @@ pub struct LegionService<H> {
     monitor_requested: Notify,
     #[cfg(windows)]
     background_sampling: watch::Sender<bool>,
+    gpu_clients: std::sync::Arc<watch::Sender<usize>>,
+}
+
+pub struct SamplingInterest(Option<std::sync::Arc<watch::Sender<usize>>>);
+
+impl Drop for SamplingInterest {
+    fn drop(&mut self) {
+        if let Some(clients) = &self.0 {
+            clients.send_modify(|count| *count -= 1);
+        }
+    }
 }
 
 impl<H: Hardware> LegionService<H> {
@@ -35,14 +46,19 @@ impl<H: Hardware> LegionService<H> {
             monitor_requested: Notify::new(),
             #[cfg(windows)]
             background_sampling: watch::channel(false).0,
+            gpu_clients: std::sync::Arc::new(watch::channel(0).0),
         }
     }
 
-    pub fn subscribe(&self) -> watch::Receiver<Snapshot> {
+    pub fn subscribe(&self, poll_gpu: bool) -> (watch::Receiver<Snapshot>, SamplingInterest) {
         let receiver = self.state.subscribe();
+        let gpu_clients = poll_gpu.then(|| {
+            self.gpu_clients.send_modify(|count| *count += 1);
+            self.gpu_clients.clone()
+        });
         #[cfg(windows)]
         self.monitor_requested.notify_one();
-        receiver
+        (receiver, SamplingInterest(gpu_clients))
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -255,7 +271,7 @@ impl<H: Hardware> LegionService<H> {
             }
             let always_sample = *background.borrow_and_update();
             let mut source = (!mock).then(SystemTelemetry::open);
-            let mut ticks = interval(Duration::from_secs(if always_sample { 2 } else { 1 }));
+            let mut ticks = interval(Duration::from_secs(1));
             ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
             let mut sample_number = 0u8;
             loop {
@@ -265,7 +281,7 @@ impl<H: Hardware> LegionService<H> {
                     _ = self.state.closed(), if !always_sample => break,
                     _ = ticks.tick() => {
                         let sample = if let Some(source) = source.as_mut() {
-                            source.sample()
+                            source.sample(always_sample || *self.gpu_clients.borrow() > 0)
                         } else {
                             Telemetry {
                                 cpu_percent: Some(21 + sample_number % 12),
@@ -274,7 +290,7 @@ impl<H: Hardware> LegionService<H> {
                             }
                         };
                         self.update_telemetry(sample);
-                        if always_sample {
+                        if always_sample && sample_number.is_multiple_of(2) {
                             self.emit(Trigger::Temperature.into());
                         }
                         if sample_number.is_multiple_of(8) {
