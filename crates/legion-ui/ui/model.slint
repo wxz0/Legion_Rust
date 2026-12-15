@@ -70,17 +70,18 @@ export global Device {
     callback set-screen-level(int);
     in property <int> refresh;
     in property <int> screen-brightness: -1;
-    out property <bool> display-visible: graphics >= 0 || refresh > 0 || screen-brightness >= 0 || hdr-supported || overdrive-supported || gpu-state != "";
+    out property <bool> display-visible: graphics >= 0 || refresh > 0 || screen-brightness >= 0 || hdr-supported || overdrive-supported;
     in property <[Choice]> rates;
     in property <bool> conservation-supported;
     in property <[Info]> battery-readings;
     out property <bool> battery-visible: battery-readings.length > 0 || conservation-supported || rapid-supported
-        || always-on-usb >= 0 || night-charge-supported || flip-to-start-supported;
+        || always-on-usb >= 0 || night-charge-supported || flip-to-start-supported || instant-boot >= 0;
     in property <int> always-on-usb: -1;
     in property <bool> night-charge-supported;
     in property <bool> night-charge;
     in property <bool> flip-to-start-supported;
     in property <bool> flip-to-start;
+    in property <int> instant-boot: -1;
     in property <bool> conservation;
     in property <bool> rapid-supported;
     in property <bool> rapid;
@@ -104,6 +105,7 @@ export global Device {
     in property <[string]> keyboard-zones: ["", "", "", ""];
     in property <Metric> cpu-metric;
     in property <Metric> gpu-metric;
+    in property <Metric> memory-metric;
     in property <string> fan1-rpm: "—";
     in property <string> fan2-rpm: "—";
     in property <[Info]> drivers;
@@ -126,6 +128,7 @@ export global Device {
     callback set-always-on-usb(int);
     callback set-night-charge(bool);
     callback set-flip-to-start(bool);
+    callback set-instant-boot(int);
     callback save-preset(string);
     callback apply-preset(string);
     callback delete-preset(string);

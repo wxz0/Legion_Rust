@@ -397,6 +397,16 @@ fn action_label(action: &ControlAction) -> SharedString {
             AdvancedAction::LogoLight { enabled: false } => "关闭 A 面 Logo 灯".into(),
             AdvancedAction::FlipToStart { enabled: true } => "开启翻盖开机".into(),
             AdvancedAction::FlipToStart { enabled: false } => "关闭翻盖开机".into(),
+            AdvancedAction::InstantBoot { mode } => {
+                use legion_common::InstantBootMode::*;
+                match mode {
+                    Off => "关闭通电自启",
+                    AcAdapter => "仅电源适配器通电自启",
+                    UsbPowerDelivery => "仅 USB-PD 通电自启",
+                    AcAdapterAndUsbPowerDelivery => "电源适配器与 USB-PD 通电自启",
+                }
+                .into()
+            }
             AdvancedAction::RapidCharge { enabled } => if *enabled {
                 "开启快速充电"
             } else {

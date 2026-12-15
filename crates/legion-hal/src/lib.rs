@@ -2,8 +2,8 @@ use std::future::Future;
 
 use legion_common::{
     AdvancedAction, AdvancedState, AlwaysOnUsbMode, BatteryHealth, ControllerVersion, CustomPower,
-    DEFAULT_FAN_TABLE, DisplayState, GraphicsMode, HalError, KeyboardKind, LimitState,
-    PerformanceMode, PowerLimit, ScreenBrightness, Snapshot, validate_fan_table,
+    DEFAULT_FAN_TABLE, DisplayState, GraphicsMode, HalError, InstantBootMode, KeyboardKind,
+    LimitState, PerformanceMode, PowerLimit, ScreenBrightness, Snapshot, validate_fan_table,
 };
 
 #[cfg(windows)]
@@ -147,6 +147,7 @@ impl Default for MockHardware {
                 always_on_usb: Some(AlwaysOnUsbMode::Off),
                 battery_night_charge: Some(false),
                 flip_to_start: Some(false),
+                instant_boot: Some(InstantBootMode::Off),
                 logo_light: Some(false),
                 fn_lock: Some(false),
                 win_key_lock: Some(false),
@@ -316,6 +317,7 @@ impl Hardware for MockHardware {
                 self.advanced.battery_night_charge = Some(enabled)
             }
             AdvancedAction::FlipToStart { enabled } => self.advanced.flip_to_start = Some(enabled),
+            AdvancedAction::InstantBoot { mode } => self.advanced.instant_boot = Some(mode),
             AdvancedAction::LogoLight { enabled } => self.advanced.logo_light = Some(enabled),
             AdvancedAction::FnLock { enabled } => self.advanced.fn_lock = Some(enabled),
             AdvancedAction::WinKeyLock { enabled } => self.advanced.win_key_lock = Some(enabled),

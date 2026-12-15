@@ -1,8 +1,8 @@
 use std::{fmt::Write, rc::Rc};
 
 use legion_common::{
-    AlwaysOnUsbMode, BatteryHealth, DriverStatus, GraphicsMode, KeyboardKind, PerformanceMode,
-    PowerLimit, Snapshot, Telemetry,
+    AlwaysOnUsbMode, BatteryHealth, DriverStatus, GraphicsMode, InstantBootMode, KeyboardKind,
+    PerformanceMode, PowerLimit, Snapshot, Telemetry,
 };
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
@@ -312,6 +312,13 @@ impl ViewState {
         device.set_night_charge(snapshot.advanced.battery_night_charge.unwrap_or(false));
         device.set_flip_to_start_supported(snapshot.advanced.flip_to_start.is_some());
         device.set_flip_to_start(snapshot.advanced.flip_to_start.unwrap_or(false));
+        device.set_instant_boot(match snapshot.advanced.instant_boot {
+            None => -1,
+            Some(InstantBootMode::Off) => 0,
+            Some(InstantBootMode::AcAdapter) => 1,
+            Some(InstantBootMode::UsbPowerDelivery) => 2,
+            Some(InstantBootMode::AcAdapterAndUsbPowerDelivery) => 3,
+        });
         let preset_target = crate::presets::target(&snapshot);
         if previous.and_then(crate::presets::target) != preset_target {
             crate::presets::refresh(&device, preset_target.as_deref());
@@ -583,6 +590,24 @@ pub(crate) fn show_dashboard(device: &Device<'_>, sample: Telemetry) {
         [
             info("利用率", sample.gpu_percent, "%"),
             info("核心频率", sample.gpu_mhz, "MHz"),
+        ],
+    ));
+    let memory_usage = match (sample.memory_used_mb, sample.memory_total_mb) {
+        (Some(used), Some(total)) if total > 0 => Some(format!(
+            "{:.1} / {:.1}",
+            f64::from(used) / 1024.0,
+            f64::from(total) / 1024.0
+        )),
+        _ => None,
+    };
+    device.set_memory_metric(metric(
+        "内存",
+        reading(sample.memory_percent, "%"),
+        sample.memory_percent,
+        "",
+        [
+            info("已用容量", memory_usage, "GB"),
+            info("运行频率", sample.memory_mhz, "MHz"),
         ],
     ));
     let rpm =

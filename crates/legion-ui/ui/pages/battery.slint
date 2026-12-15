@@ -37,7 +37,7 @@ export component BatteryPage inherits VerticalLayout {
             }
         }
     }
-    if Device.always-on-usb >= 0 || Device.flip-to-start-supported: Panel {
+    if Device.always-on-usb >= 0 || Device.flip-to-start-supported || Device.instant-boot >= 0: Panel {
         VerticalLayout {
             padding: 16px; spacing: 8px;
             Heading { text: "电源选项"; }
@@ -56,6 +56,16 @@ export component BatteryPage inherits VerticalLayout {
                 checked: Device.flip-to-start;
                 enabled: Device.writable && !Device.busy;
                 toggled(value) => { Device.set-flip-to-start(value); }
+            }
+            if (Device.always-on-usb >= 0 || Device.flip-to-start-supported) && Device.instant-boot >= 0: Divider {}
+            if Device.instant-boot >= 0: SettingRow {
+                title: "通电自启";
+                for label[index] in ["关闭", "仅适配器", "仅 USB-PD", "全部"]: Action {
+                    label: label;
+                    selected: Device.instant-boot == index;
+                    enabled: Device.writable && !Device.busy && !self.selected;
+                    activated => { Device.set-instant-boot(index); }
+                }
             }
         }
     }

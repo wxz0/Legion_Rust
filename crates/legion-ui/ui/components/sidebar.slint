@@ -43,23 +43,25 @@ export component Sidebar inherits Rectangle {
     VerticalLayout {
         padding: 10px; spacing: 5px;
         HorizontalLayout {
-            height: 44px; spacing: 8px;
-            if !root.collapsed: Rectangle {
-                width: 27px; height: 27px; border-radius: 7px; background: Theme.selected;
-                Path {
-                    width: 17px; height: 15px; viewbox-width: 20; viewbox-height: 18;
-                    commands: "M2 14 L10 3 L18 14 M5 14 L10 7 L15 14";
-                    stroke: Theme.accent; stroke-width: 1.5px;
+            height: 44px;
+            padding-left: root.collapsed ? 4px : 6px;
+            spacing: 10px;
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 28px; height: 28px; border-radius: 7px; background: Theme.selected;
+                    Path {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        width: 17px; height: 15px; viewbox-width: 20; viewbox-height: 18;
+                        commands: "M2 14 L10 3 L18 14 M5 14 L10 7 L15 14";
+                        stroke: Theme.accent; stroke-width: 1.5px;
+                    }
                 }
             }
             if !root.collapsed: Text {
                 text: "Legion Rust"; color: Theme.primary; font-size: 15px; font-weight: 700;
                 vertical-alignment: center; horizontal-stretch: 1;
-            }
-            menu := Action {
-                symbol: "\u{E700}"; label: root.collapsed ? "展开侧栏" : "收起侧栏";
-                icon-only: true; flat: true; width: 36px;
-                activated => { root.collapsed = !root.collapsed; }
             }
         }
         Rectangle { height: 1px; background: Theme.border; }
@@ -81,5 +83,11 @@ export component Sidebar inherits Rectangle {
             activated => { Device.set-theme(Theme.is-dark ? 1 : 2); }
         }
         settings := Nav { page: Page.settings; symbol: "\u{E713}"; icon-only: root.collapsed; }
+        menu := Action {
+            flat: true; icon-only: root.collapsed;
+            symbol: root.collapsed ? "\u{E8A0}" : "\u{E89F}";
+            label: root.collapsed ? "展开侧栏" : "收起侧栏";
+            activated => { root.collapsed = !root.collapsed; }
+        }
     }
 }

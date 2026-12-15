@@ -12,8 +12,8 @@ use std::{
 
 use legion_app::{ApiError, Client, IpcError, config, diagnose};
 use legion_common::{
-    AdvancedAction, AlwaysOnUsbMode, AutomationRule, Color, GraphicsMode, PerformanceMode,
-    PowerLimit, PowerSetting, Snapshot,
+    AdvancedAction, AlwaysOnUsbMode, AutomationRule, Color, GraphicsMode, InstantBootMode,
+    PerformanceMode, PowerLimit, PowerSetting, Snapshot,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::{CloseRequestResponse, ComponentHandle, Model, Timer, TimerMode, Weak};
@@ -67,14 +67,14 @@ enum Demand {
     Dormant,
     State,
     Dashboard,
-    Battery,
+    Passive,
     Settings,
 }
 
 fn page_demand(page: Page) -> Demand {
     match page {
         Page::Dashboard | Page::Gpu => Demand::Dashboard,
-        Page::Battery => Demand::Battery,
+        Page::Battery | Page::Keyboard => Demand::Passive,
         Page::Settings => Demand::Settings,
         _ => Demand::State,
     }
@@ -262,6 +262,17 @@ fn bind_commands(window: &AppWindow, queue: mpsc::Sender<Command>, state: &Rc<Re
     let send = submitter(window, queue.clone());
     device.on_set_flip_to_start(move |enabled| {
         send(Command::Advanced(AdvancedAction::FlipToStart { enabled }));
+    });
+    let send = submitter(window, queue.clone());
+    device.on_set_instant_boot(move |value| {
+        let mode = match value {
+            0 => InstantBootMode::Off,
+            1 => InstantBootMode::AcAdapter,
+            2 => InstantBootMode::UsbPowerDelivery,
+            3 => InstantBootMode::AcAdapterAndUsbPowerDelivery,
+            _ => return,
+        };
+        send(Command::Advanced(AdvancedAction::InstantBoot { mode }));
     });
     let send = submitter(window, queue.clone());
     device
@@ -587,7 +598,7 @@ async fn observe_while(client: &Client, events: &ui_channel::Sender<Event>, dema
             send_snapshot(events, client.snapshot().await);
             tokio::time::sleep(Duration::from_secs(3)).await;
         },
-        Demand::Dashboard | Demand::Battery => loop {
+        Demand::Dashboard | Demand::Passive => loop {
             let result = if demand == Demand::Dashboard {
                 client.subscribe().await
             } else {
@@ -600,7 +611,7 @@ async fn observe_while(client: &Client, events: &ui_channel::Sender<Event>, dema
                         let _ = events.send(Event::Snapshot(Box::new(snapshot)));
                     }
                 }
-                Err(_) if demand == Demand::Battery => {
+                Err(_) if demand == Demand::Passive => {
                     send_snapshot(events, client.snapshot().await);
                     tokio::time::sleep(Duration::from_secs(3)).await;
                     continue;

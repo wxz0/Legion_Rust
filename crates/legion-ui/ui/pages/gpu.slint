@@ -1,12 +1,10 @@
 import { Slider } from "std-widgets.slint";
 import { Device, Choice } from "../model.slint";
 import { Theme } from "../theme/tokens.slint";
-import { Action, Detail, Divider, Heading, InfoRow, Panel, ToggleRow } from "../components/controls.slint";
+import { Action, Detail, Divider, Heading, Panel, ToggleRow } from "../components/controls.slint";
 
 export component GpuPage inherits VerticalLayout {
     in-out property <int> confirm-mode: -1;
-    in-out property <bool> confirm-restart;
-    in-out property <bool> show-processes;
     spacing: Theme.gap;
     if Device.graphics >= 0: Panel {
         VerticalLayout {
@@ -38,36 +36,6 @@ export component GpuPage inherits VerticalLayout {
                 }
                 Action { label: "取消"; activated => { root.confirm-mode = -1; } }
             }
-        }
-    }
-    if Device.gpu-state != "": Panel {
-        VerticalLayout {
-            padding: 16px; spacing: 8px;
-            Heading { text: "独显状态"; }
-            Detail { text: Device.gpu-state; }
-            if Device.gpu-processes.length > 0: HorizontalLayout {
-                alignment: start;
-                Action {
-                    label: root.show-processes ? "收起进程列表" : "查看占用进程（" + Device.gpu-processes.length + "）";
-                    activated => { root.show-processes = !root.show-processes; }
-                }
-            }
-            if root.show-processes: VerticalLayout {
-                for proc in Device.gpu-processes: InfoRow { label: proc.label; value: proc.value; }
-            }
-            if Device.gpu-can-restart: HorizontalLayout {
-                alignment: start; spacing: 8px;
-                if !root.confirm-restart: Action {
-                    label: "重启独显驱动"; danger: true; enabled: Device.writable && !Device.busy;
-                    activated => { root.confirm-restart = true; }
-                }
-                if root.confirm-restart: Action {
-                    label: "确认重启驱动"; danger: true; enabled: Device.writable && !Device.busy;
-                    activated => { root.confirm-restart = false; Device.restart-gpu(); }
-                }
-                if root.confirm-restart: Action { label: "取消"; activated => { root.confirm-restart = false; } }
-            }
-            if Device.gpu-can-restart && root.confirm-restart: Detail { text: "正在使用独显的程序可能中断，请先保存工作。"; }
         }
     }
     if Device.refresh > 0: Panel {

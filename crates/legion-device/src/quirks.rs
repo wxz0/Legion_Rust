@@ -29,6 +29,7 @@ pub(crate) enum Feature {
     AlwaysOnUsb,
     BatteryNightCharge,
     FlipToStart,
+    InstantBoot,
     CustomPower,
     CustomFanCurve,
     GraphicsMode,

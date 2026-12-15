@@ -10,6 +10,7 @@ use wmi::{IWbemClassWrapper, Variant, WMIConnection, WMIError};
 mod flip_to_start;
 mod graphics;
 pub use graphics::OdBackend;
+mod instant_boot;
 mod keyboard;
 mod peripheral_locks;
 pub use peripheral_locks::GameZoneLock;
@@ -341,8 +342,21 @@ struct WinLockEvent {
 
 #[derive(Deserialize)]
 struct UtilityKeyEvent {
-    #[serde(rename = "PressTypeDataVal")]
-    key: u32,
+    #[serde(rename = "PressTypeDataVal", default)]
+    key: Option<Variant>,
+}
+
+impl UtilityKeyEvent {
+    fn key_code(&self) -> Option<u32> {
+        match self.key.as_ref()? {
+            Variant::UI4(value) => Some(*value),
+            Variant::UI2(value) => Some(u32::from(*value)),
+            Variant::UI1(value) => Some(u32::from(*value)),
+            Variant::I4(value) => u32::try_from(*value).ok(),
+            Variant::I2(value) => u32::try_from(*value).ok(),
+            _ => None,
+        }
+    }
 }
 
 type Notification<'a, T> = Pin<Box<dyn Stream<Item = Result<T, WMIError>> + 'a>>;
@@ -365,7 +379,11 @@ async fn next_notification<T>(stream: &mut Option<Notification<'_, T>>) -> Optio
     match stream {
         Some(active) => match active.next().await {
             Some(Ok(event)) => Some(event),
-            _ => {
+            Some(Err(error)) => {
+                tracing::debug!(%error, "ignoring WMI notification error");
+                None
+            }
+            None => {
                 *stream = None;
                 None
             }
@@ -398,7 +416,11 @@ fn pump(context: Context, jobs: &mut mpsc::Receiver<Job>, emit: broadcast::Sende
                 }),
                 event = next_notification(&mut thermal) => event.map(|_| HardwareEvent::ThermalModeChanged),
                 event = next_notification(&mut win_lock) => event.map(|_| HardwareEvent::PeripheralLocksChanged),
-                event = next_notification(&mut utility_key) => event.and_then(|event| decode_utility_key(event.key)),
+                event = next_notification(&mut utility_key) => event.and_then(|event| {
+                    let code = event.key_code()?;
+                    tracing::debug!(code, "received LENOVO_UTILITY_EVENT");
+                    decode_utility_key(code)
+                }),
             };
             if let Some(event) = event {
                 let _ = emit.send(event);
@@ -605,10 +627,13 @@ fn worker_stopped() -> HalError {
 
 fn decode_utility_key(key: u32) -> Option<HardwareEvent> {
     match key {
-        2 | 3 => Some(HardwareEvent::PeripheralLocksChanged),
+        0 => None,
+        2 | 3 | 0x04 | 0x05 | 0x1e | 0x1f => Some(HardwareEvent::PeripheralLocksChanged),
         64..=66 => Some(HardwareEvent::WhiteBacklightChanged),
         16 | 0x0041_002a => Some(HardwareEvent::RefreshRateHotkey),
-        _ => None,
+        // Other BIOS-specific Lenovo Fn utility codes still refresh backlight & lock readback
+        // without ever triggering Fn+R refresh-rate switching.
+        _ => Some(HardwareEvent::UtilityHotkey),
     }
 }
 
@@ -625,6 +650,14 @@ mod utility_hotkey_tests {
             decode_utility_key(3),
             Some(HardwareEvent::PeripheralLocksChanged)
         );
+        assert_eq!(
+            decode_utility_key(0x1e),
+            Some(HardwareEvent::PeripheralLocksChanged)
+        );
+        assert_eq!(
+            decode_utility_key(0x1f),
+            Some(HardwareEvent::PeripheralLocksChanged)
+        );
         for code in [64, 65, 66] {
             assert_eq!(
                 decode_utility_key(code),
@@ -639,7 +672,7 @@ mod utility_hotkey_tests {
             decode_utility_key(0x0041_002a),
             Some(HardwareEvent::RefreshRateHotkey)
         );
-        assert_eq!(decode_utility_key(4), None);
-        assert_eq!(decode_utility_key(u32::MAX), None);
+        assert_eq!(decode_utility_key(0), None);
+        assert_eq!(decode_utility_key(99), Some(HardwareEvent::UtilityHotkey));
     }
 }

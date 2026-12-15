@@ -37,6 +37,7 @@ enum Resource {
     LogoLight,
     Display,
     ScreenBrightness,
+    InstantBoot,
     Graphics,
     Keyboard,
 }
@@ -65,6 +66,7 @@ impl From<&ControlAction> for Resource {
                 | AdvancedAction::FanFullSpeed { .. }
                 | AdvancedAction::FanTable { .. }
                 | AdvancedAction::ResetFanTable => Self::Performance,
+                AdvancedAction::InstantBoot { .. } => Self::InstantBoot,
                 AdvancedAction::KeyboardColor { .. }
                 | AdvancedAction::KeyboardZones { .. }
                 | AdvancedAction::KeyboardBrightness { .. }

@@ -36,18 +36,25 @@ export component DashboardPage inherits VerticalLayout {
         StatCard { metric: Device.cpu-metric; }
         StatCard { metric: Device.gpu-metric; tint: Theme.custom; }
     }
-    Panel {
-        VerticalLayout {
-            padding: 16px; spacing: 12px;
-            HorizontalLayout {
-                Heading { text: "风扇转速"; horizontal-stretch: 1; }
-                Detail { text: "RPM"; font-size: 12px; vertical-alignment: center; }
-            }
-            HorizontalLayout {
-                spacing: 20px;
-                FanReading { label: "风扇 1"; speed: Device.fan1-rpm; }
-                Rectangle { width: 1px; background: Theme.border; }
-                FanReading { label: "风扇 2"; speed: Device.fan2-rpm; }
+    HorizontalLayout {
+        spacing: Theme.gap;
+        StatCard { metric: Device.memory-metric; tint: Theme.positive; }
+        Panel {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            preferred-width: 0px;
+            VerticalLayout {
+                padding: 15px; spacing: 12px;
+                HorizontalLayout {
+                    Heading { text: "风扇转速"; horizontal-stretch: 1; }
+                    Detail { text: "RPM"; font-size: 12px; vertical-alignment: center; }
+                }
+                HorizontalLayout {
+                    spacing: 14px;
+                    FanReading { label: "风扇 1"; speed: Device.fan1-rpm; }
+                    Rectangle { width: 1px; background: Theme.border; }
+                    FanReading { label: "风扇 2"; speed: Device.fan2-rpm; }
+                }
             }
         }
     }

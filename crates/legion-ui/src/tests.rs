@@ -20,6 +20,13 @@ fn sidebar_routes_only_supported_hardware_and_keeps_theme_available_when_collaps
             .expect(label);
         control.mock_single_click(PointerEventButton::Left);
     };
+    let settings_btn = ElementHandle::find_by_accessible_label(&window, "设置与诊断")
+        .find(|element| element.size().width > 0.0)
+        .expect("设置与诊断");
+    let collapse_btn = ElementHandle::find_by_accessible_label(&window, "收起侧栏")
+        .find(|element| element.size().width > 0.0)
+        .expect("收起侧栏");
+    assert!(collapse_btn.absolute_position().y > settings_btn.absolute_position().y);
     click("收起侧栏");
     assert!(
         ElementHandle::find_by_accessible_label(&window, "展开侧栏")
@@ -52,13 +59,35 @@ fn dashboard_shows_gpu_and_two_aligned_fan_readouts_without_a_toggle() {
         "mock": false,
         "performance_mode": null,
         "conflicts": [],
-        "telemetry": { "gpu_celsius": 61, "fan1_rpm": 0, "fan2_rpm": 1950 }
+        "telemetry": {
+            "gpu_celsius": 61,
+            "memory_percent": 48,
+            "memory_used_mb": 15770,
+            "memory_total_mb": 32768,
+            "memory_mhz": 5200,
+            "fan1_rpm": 0,
+            "fan2_rpm": 1950
+        }
     }))
     .unwrap();
     state.update(&window, snapshot.clone());
 
     let device = window.global::<Device>();
     assert_eq!(device.get_gpu_metric().value, "61 °C");
+    let mem = device.get_memory_metric();
+    assert_eq!(mem.value, "48 %");
+    let mem_rows: Vec<_> = mem
+        .rows
+        .iter()
+        .map(|row| (row.label.to_string(), row.value.to_string()))
+        .collect();
+    assert_eq!(
+        mem_rows,
+        [
+            ("已用容量".into(), "15.4 / 32.0 GB".into()),
+            ("运行频率".into(), "5200 MHz".into()),
+        ]
+    );
     let readout = |label| {
         ElementHandle::find_by_accessible_label(&window, label)
             .next()
@@ -70,6 +99,12 @@ fn dashboard_shows_gpu_and_two_aligned_fan_readouts_without_a_toggle() {
     assert!((first.size().width - second.size().width).abs() <= 1.0);
     assert!(first.absolute_position().x + first.size().width <= second.absolute_position().x);
     assert!(second.absolute_position().x + second.size().width <= 720.0);
+    let cpu_title = readout("CPU");
+    let gpu_title = readout("GPU");
+    let mem_title = readout("内存");
+    let fan_title = readout("风扇转速");
+    assert!((cpu_title.absolute_position().x - mem_title.absolute_position().x).abs() <= 1.0);
+    assert!((gpu_title.absolute_position().x - fan_title.absolute_position().x).abs() <= 1.0);
 
     snapshot.telemetry.fan1_rpm = None;
     state.update(&window, snapshot);
@@ -97,6 +132,7 @@ fn battery_health_shows_only_available_metrics_without_enabling_charge_controls(
     assert_eq!(device.get_always_on_usb(), -1);
     assert!(!device.get_night_charge_supported());
     assert!(!device.get_flip_to_start_supported());
+    assert_eq!(device.get_instant_boot(), -1);
     let readouts = device
         .get_battery_readings()
         .iter()
@@ -277,6 +313,7 @@ fn battery_settings_are_independent_and_dates_are_optional() {
         "advanced": {
             "always_on_usb": "on_when_sleeping",
             "battery_night_charge": false,
+            "instant_boot": "ac_adapter_and_usb_power_delivery",
             "battery_health": { "temp_deci_c": 238, "manufacture_date": "2023-12-11" }
         }
     }))
@@ -286,6 +323,7 @@ fn battery_settings_are_independent_and_dates_are_optional() {
     assert!(device.get_night_charge_supported());
     assert!(!device.get_night_charge());
     assert!(!device.get_flip_to_start_supported());
+    assert_eq!(device.get_instant_boot(), 3);
     let values: Vec<_> = device
         .get_battery_readings()
         .iter()
@@ -338,6 +376,12 @@ fn gpu_controls_respect_monitor_connection_and_hybrid_capabilities() {
         }
     })).unwrap();
     view.update(&window, snapshot.clone());
+    device.set_page(Page::Gpu);
+    assert!(
+        ElementHandle::find_by_accessible_label(&window, "独显状态")
+            .next()
+            .is_none()
+    );
     assert_eq!(device.get_graphics_modes().row_count(), 2);
     assert!(device.get_hdr_supported());
     assert!(!device.get_overdrive_supported());

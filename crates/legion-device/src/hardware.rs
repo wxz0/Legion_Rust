@@ -38,6 +38,7 @@ pub struct WindowsHardware {
     wmi: WmiHandle,
     battery: Option<CompositeFeature<bool>>,
     flip_to_start: Option<CompositeFeature<bool>>,
+    instant_boot: bool,
     flip_last_read: Instant,
     overdrive: Option<CompositeFeature<bool>>,
     last_display_wmi: Instant,
@@ -65,8 +66,9 @@ impl WindowsHardware {
             battery = CompositeFeature::detect([candidate]).await;
         }
         let energy_power_settings = lenovo && energy_drv == DriverStatus::Ready;
-        let (pack, flip_to_start) =
-            tokio::join!(read_power_settings(energy_power_settings), async {
+        let (pack, flip_to_start, instant_boot) = tokio::join!(
+            read_power_settings(energy_power_settings),
+            async {
                 if !lenovo {
                     return None;
                 }
@@ -75,12 +77,20 @@ impl WindowsHardware {
                     Box::new(UefiFlipToStart),
                 ];
                 CompositeFeature::detect(candidates).await
-            },);
+            },
+            async {
+                if !lenovo {
+                    return None;
+                }
+                wmi.instant_boot().await.ok()
+            },
+        );
         let display = display::readings();
         let mut advanced = AdvancedState {
             always_on_usb: pack.usb,
             battery_night_charge: pack.night_charge,
             flip_to_start: flip_to_start.as_ref().map(|(_, state)| *state),
+            instant_boot,
             custom_power_conflicts: if lenovo {
                 wmi.tuning_conflicts().await.ok()
             } else {
@@ -193,6 +203,7 @@ impl WindowsHardware {
             wmi,
             battery: battery.map(|(feature, _)| feature),
             flip_to_start: flip_to_start.map(|(feature, _)| feature),
+            instant_boot: instant_boot.is_some(),
             flip_last_read: Instant::now(),
             overdrive,
             last_display_wmi: Instant::now(),
@@ -264,6 +275,7 @@ impl Hardware for WindowsHardware {
                 Feature::CustomFanCurve => {
                     if let Some(mode) = state.advanced.custom_power.as_mut() {
                         mode.firmware_fans.clear();
+                Feature::InstantBoot => state.advanced.instant_boot = None,
                         mode.fan_table = None;
                         mode.fan_full_speed = None;
                     }
@@ -325,7 +337,6 @@ impl Hardware for WindowsHardware {
         self.snapshot.advanced.screen_brightness = self.wmi.screen_brightness().await.ok();
         if self.last_display_wmi.elapsed() >= Duration::from_secs(30) {
             self.last_display_wmi = Instant::now();
-            self.refresh_peripheral_locks().await;
             if let Some(control) = &self.overdrive {
                 self.snapshot.advanced.overdrive = control.get_state().await.ok();
             }
@@ -343,13 +354,19 @@ impl Hardware for WindowsHardware {
         let pack = read_power_settings(self.energy_power_settings).await;
         self.snapshot.advanced.battery_health = pack.health;
         self.snapshot.advanced.always_on_usb = pack.usb;
+        self.refresh_peripheral_locks().await;
         self.snapshot.advanced.battery_night_charge = pack.night_charge;
         // Firmware policy is slow-changing and doesn't need to be queried on every telemetry refresh.
-        if let Some(flip) = &self.flip_to_start
+        if (self.flip_to_start.is_some() || self.instant_boot)
             && self.flip_last_read.elapsed() >= Duration::from_secs(30)
         {
             self.flip_last_read = Instant::now();
-            self.snapshot.advanced.flip_to_start = flip.get_state().await.ok();
+            if let Some(flip) = &self.flip_to_start {
+                self.snapshot.advanced.flip_to_start = flip.get_state().await.ok();
+            }
+            if self.instant_boot {
+                self.snapshot.advanced.instant_boot = self.wmi.instant_boot().await.ok();
+            }
         }
         if self.snapshot.advanced.custom_power.is_some() {
             self.snapshot.advanced.custom_power_conflicts = self.wmi.tuning_conflicts().await.ok();
@@ -515,6 +532,7 @@ impl Hardware for WindowsHardware {
             AdvancedAction::FnLock { .. } => Feature::FnLock,
             AdvancedAction::WinKeyLock { .. } => Feature::WinKeyLock,
             AdvancedAction::TouchpadLock { .. } => Feature::TouchpadLock,
+            AdvancedAction::InstantBoot { .. } => Feature::InstantBoot,
             AdvancedAction::Hdr { .. } => Feature::Hdr,
             AdvancedAction::Overdrive { .. } => Feature::Overdrive,
             AdvancedAction::RestartDiscreteGpu => Feature::RestartDiscreteGpu,
@@ -621,6 +639,18 @@ impl Hardware for WindowsHardware {
                 if self.snapshot.advanced.hdr.is_none() {
                     return Err(HalError::Unsupported);
                 }
+            AdvancedAction::InstantBoot { mode } => {
+                if !self.instant_boot {
+                    return Err(HalError::Unsupported);
+                }
+                self.check_power_setting_write().await?;
+                let result = self.wmi.set_instant_boot(mode).await;
+                self.snapshot.advanced.instant_boot = match &result {
+                    Ok(value) => Some(*value),
+                    Err(_) => self.wmi.instant_boot().await.ok(),
+                };
+                result.map(|_| ())
+            }
                 self.check_power_setting_write().await?;
                 let result = run_blocking(move || display::set_hdr(enabled)).await;
                 self.update_display();

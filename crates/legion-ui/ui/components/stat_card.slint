@@ -6,6 +6,8 @@ export component StatCard inherits Panel {
     in property <Metric> metric;
     in property <color> tint: Theme.accent;
     horizontal-stretch: 1;
+    min-width: 0px;
+    preferred-width: 0px;
     VerticalLayout {
         padding: 15px; spacing: 7px;
         Detail { text: root.metric.name; }

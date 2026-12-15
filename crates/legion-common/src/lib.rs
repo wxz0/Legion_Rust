@@ -83,6 +83,14 @@ pub struct Telemetry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub motherboard_celsius: Option<i32>,
     pub fan2_rpm: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_percent: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_used_mb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_total_mb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mhz: Option<u32>,
     pub battery_percent: Option<u8>,
 }
 
@@ -116,6 +124,8 @@ pub struct AdvancedState {
     pub logo_light: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fn_lock: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instant_boot: Option<InstantBootMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub win_key_lock: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -189,6 +199,15 @@ pub enum AlwaysOnUsbMode {
 pub struct DisplayState {
     pub refresh_hz: u32,
     pub rates_hz: Vec<u32>,
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstantBootMode {
+    Off,
+    AcAdapter,
+    UsbPowerDelivery,
+    AcAdapterAndUsbPowerDelivery,
+}
+
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -389,6 +408,7 @@ pub enum AdvancedAction {
     FnLock { enabled: bool },
     WinKeyLock { enabled: bool },
     TouchpadLock { enabled: bool },
+    InstantBoot { mode: InstantBootMode },
     Hdr { enabled: bool },
     Overdrive { enabled: bool },
     RestartDiscreteGpu,
@@ -407,6 +427,7 @@ pub enum HardwareEvent {
 }
 
 impl AdvancedAction {
+    UtilityHotkey,
     pub const fn is_display_extension(&self) -> bool {
         match self {
             Self::GraphicsMode { mode } => mode.is_extended(),
@@ -428,7 +449,10 @@ impl AdvancedAction {
     pub const fn is_power_setting(&self) -> bool {
         matches!(
             self,
-            Self::AlwaysOnUsb { .. } | Self::BatteryNightCharge { .. } | Self::FlipToStart { .. }
+            Self::AlwaysOnUsb { .. }
+                | Self::BatteryNightCharge { .. }
+                | Self::FlipToStart { .. }
+                | Self::InstantBoot { .. }
         )
     }
     pub const fn is_legacy(&self) -> bool {
@@ -447,6 +471,7 @@ impl AdvancedAction {
             _ => true,
         }
     }
+            | Self::InstantBoot { .. }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

@@ -1,6 +1,7 @@
 #[cfg(windows)]
 use legion_common::{
-    AdvancedAction, AlwaysOnUsbMode, Color, ConflictSuite, GraphicsMode, PowerLimit, Snapshot,
+    AdvancedAction, AlwaysOnUsbMode, Color, ConflictSuite, GraphicsMode, InstantBootMode,
+    PowerLimit, Snapshot,
 };
 
 #[cfg(windows)]
@@ -80,6 +81,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 _ => return Err("expected off, sleep or always".into()),
             };
             print_state(&client.apply(AdvancedAction::AlwaysOnUsb { mode }).await?)?;
+        }
+        [command, value] if command == "instant-boot" => {
+            let mode = match value.as_str() {
+                "off" => InstantBootMode::Off,
+                "ac" => InstantBootMode::AcAdapter,
+                "usb-pd" => InstantBootMode::UsbPowerDelivery,
+                "both" => InstantBootMode::AcAdapterAndUsbPowerDelivery,
+                _ => return Err("expected off, ac, usb-pd or both".into()),
+            };
+            print_state(&client.apply(AdvancedAction::InstantBoot { mode }).await?)?;
         }
         [command, value] if matches!(command.as_str(), "night-charge" | "flip-to-start" | "logo-light") => {
             let enabled = match value.as_str() {
@@ -200,7 +211,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         },
-        _ => return Err("usage: LegionCLI [--mock] <status | diagnose | host-settings | lenovo-startup pause|resume | agent-autostart on|off | conflict-suite vantage|zone|space pause|resume | automation-replace JSON_FILE | watch | set-mode MODE | battery-conservation on|off | always-on-usb off|sleep|always | night-charge on|off | flip-to-start on|off | logo-light on|off | fn-lock on|off | win-lock on|off | touchpad-lock on|off | custom-mode | power-limit pl1|pl2|peak|cross|cpu-temp|tgp|gpu-boost|gpu-temp|gpu-tpp|gpu-to-cpu VALUE | fan-full-speed on|off | fan-table RESET_OR_10_LEVELS | refresh-rate HZ | screen-brightness PERCENT | hdr on|off | overdrive on|off | graphics-mode hybrid|hybrid-igpu|hybrid-auto|discrete | gpu-restart | keyboard-color RRGGBB | keyboard-brightness LEVEL | plugins-reload | plugin ID enable|disable>".into()),
+        _ => return Err("usage: LegionCLI [--mock] <status | diagnose | host-settings | lenovo-startup pause|resume | agent-autostart on|off | conflict-suite vantage|zone|space pause|resume | automation-replace JSON_FILE | watch | set-mode MODE | battery-conservation on|off | always-on-usb off|sleep|always | instant-boot off|ac|usb-pd|both | night-charge on|off | flip-to-start on|off | logo-light on|off | fn-lock on|off | win-lock on|off | touchpad-lock on|off | custom-mode | power-limit pl1|pl2|peak|cross|cpu-temp|tgp|gpu-boost|gpu-temp|gpu-tpp|gpu-to-cpu VALUE | fan-full-speed on|off | fan-table RESET_OR_10_LEVELS | refresh-rate HZ | screen-brightness PERCENT | hdr on|off | overdrive on|off | graphics-mode hybrid|hybrid-igpu|hybrid-auto|discrete | gpu-restart | keyboard-color RRGGBB | keyboard-brightness LEVEL | plugins-reload | plugin ID enable|disable>".into()),
     }
     Ok(())
 }
