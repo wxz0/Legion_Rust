@@ -1,0 +1,11 @@
+[package]
+name = "legion-app"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+legion-common.workspace = true
+legion-ipc.workspace = true
+legion-protocol.workspace = true
+tokio.workspace = true

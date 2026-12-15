@@ -1,0 +1,8 @@
+[package]
+name = "legion-ui"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+legion-app.workspace = true

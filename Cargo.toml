@@ -1,0 +1,24 @@
+[workspace]
+members = ["apps/*", "crates/*"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+legion-app = { path = "crates/legion-app" }
+legion-common = { path = "crates/legion-common" }
+legion-hal = { path = "crates/legion-hal" }
+legion-ipc = { path = "crates/legion-ipc" }
+legion-protocol = { path = "crates/legion-protocol" }
+legion-service = { path = "crates/legion-service" }
+legion-ui = { path = "crates/legion-ui" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "signal", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+windows-sys = "0.61"

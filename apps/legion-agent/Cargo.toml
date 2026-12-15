@@ -1,0 +1,19 @@
+[package]
+name = "legion-agent"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "LegionAgent"
+path = "src/main.rs"
+
+[target.'cfg(windows)'.dependencies]
+legion-common.workspace = true
+legion-hal.workspace = true
+legion-ipc.workspace = true
+legion-protocol.workspace = true
+legion-service.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

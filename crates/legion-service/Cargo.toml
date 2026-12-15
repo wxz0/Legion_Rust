@@ -1,0 +1,10 @@
+[package]
+name = "legion-service"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+legion-common.workspace = true
+legion-hal.workspace = true
+tokio.workspace = true
