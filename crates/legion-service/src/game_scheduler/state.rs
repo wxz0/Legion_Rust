@@ -43,6 +43,8 @@ pub trait ActionExecutor: Sync {
     fn clean_memory(
         &self,
         mode: MemoryCleanupMode,
+        min_percent: u8,
+        protected_pids: &BTreeSet<u32>,
     ) -> impl Future<Output = Result<Option<u32>, HalError>> + Send;
     /// Explicit user consent to return the performance lease to the scheduler.
     fn resume_thermal_control(&self) -> impl Future<Output = ()> + Send {
@@ -67,9 +69,32 @@ impl<H: legion_hal::Hardware> ActionExecutor for LegionService<H> {
             .map(|_| ())
     }
 
-    async fn clean_memory(&self, _: MemoryCleanupMode) -> Result<Option<u32>, HalError> {
-        // Platform cleanup is supplied in WP-G2.
-        Ok(None)
+    async fn clean_memory(
+        &self,
+        mode: MemoryCleanupMode,
+        min_percent: u8,
+        protected_pids: &BTreeSet<u32>,
+    ) -> Result<Option<u32>, HalError> {
+        #[cfg(windows)]
+        {
+            use legion_hal::backends::memory;
+            let report = if self.snapshot().mock {
+                memory::mock_cleanup(mode, min_percent)
+            } else {
+                memory::clean_memory(mode, min_percent, protected_pids)
+                    .await
+                    .map_err(|error| HalError::Backend(error.to_string()))?
+            };
+            if let Some(error) = report.standby_error.as_deref() {
+                tracing::warn!(error, "game memory cleanup did not purge standby");
+            }
+            Ok(report.skipped.is_none().then_some(report.reclaimed_mb))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (mode, min_percent, protected_pids);
+            Ok(None)
+        }
     }
 
     async fn resume_thermal_control(&self) {
@@ -110,6 +135,7 @@ pub struct GameScheduler<S> {
     recovering: bool,
     policy_dirty: bool,
     last_ac: Option<bool>,
+    last_cleanup: Option<Instant>,
 }
 
 impl<S: SessionStore> GameScheduler<S> {
@@ -138,6 +164,7 @@ impl<S: SessionStore> GameScheduler<S> {
             suspended: false,
             policy_dirty: false,
             last_ac: None,
+            last_cleanup: None,
         })
     }
 
@@ -308,16 +335,32 @@ impl<S: SessionStore> GameScheduler<S> {
                     popup.entering(&summary, self.popup_duration(), blocked);
                 }
                 if spec.memory_cleanup != MemoryCleanupMode::Disabled
-                    && (spec.memory_cleanup_min_percent == 0
-                        || executor
-                            .snapshot()
-                            .telemetry
-                            .memory_percent
-                            .is_some_and(|percent| percent >= spec.memory_cleanup_min_percent))
+                    && self.last_cleanup.is_none_or(|last| {
+                        now.saturating_duration_since(last) >= Duration::from_secs(60)
+                    })
                 {
-                    match executor.clean_memory(spec.memory_cleanup).await {
-                        Ok(amount) => self.status.last_memory_reclaimed_mb = amount,
-                        Err(error) => self.log(format!("Memory cleanup skipped: {error}")),
+                    let protected = self
+                        .active
+                        .values()
+                        .flat_map(|game| game.pids.iter().copied())
+                        .collect();
+                    match executor
+                        .clean_memory(
+                            spec.memory_cleanup,
+                            spec.memory_cleanup_min_percent,
+                            &protected,
+                        )
+                        .await
+                    {
+                        Ok(Some(amount)) => {
+                            self.last_cleanup = Some(now);
+                            self.status.last_memory_reclaimed_mb = Some(amount);
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            self.last_cleanup = Some(now);
+                            self.log(format!("Memory cleanup incomplete: {error}"));
+                        }
                     }
                 }
             }

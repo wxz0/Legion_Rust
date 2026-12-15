@@ -1,5 +1,6 @@
 use std::{
     cell::Cell,
+    collections::BTreeSet,
     fs, io,
     path::PathBuf,
     sync::{
@@ -115,7 +116,16 @@ impl ActionExecutor for Executor {
     async fn apply_limits(&self, limits: Vec<PowerSetting>) -> Result<(), HalError> {
         ActionExecutor::apply_limits(&self.service, limits).await
     }
-    async fn clean_memory(&self, mode: MemoryCleanupMode) -> Result<Option<u32>, HalError> {
+    async fn clean_memory(
+        &self,
+        mode: MemoryCleanupMode,
+        min_percent: u8,
+        protected_pids: &BTreeSet<u32>,
+    ) -> Result<Option<u32>, HalError> {
+        assert!(!protected_pids.is_empty());
+        if min_percent > 58 {
+            return Ok(None);
+        }
         assert_eq!(mode, MemoryCleanupMode::WorkingSetOnly);
         self.cleanups.fetch_add(1, Ordering::Relaxed);
         Ok(Some(42))
@@ -709,4 +719,30 @@ async fn service_status_survives_subsequent_hardware_publications() {
         service.snapshot().extensions.unwrap().game_scheduler,
         Some(status)
     );
+}
+
+#[tokio::test]
+async fn memory_cleans_once_per_session_with_a_global_cooldown() {
+    let mut rig = TestRig::new(config());
+    rig.tick(&[game(1, "a"), game(2, "b")], None).await;
+    assert_eq!(rig.executor.cleanups.load(Ordering::Relaxed), 1);
+    rig.exit().await;
+    rig.tick(&[game(3, "c")], None).await;
+    assert_eq!(rig.executor.cleanups.load(Ordering::Relaxed), 1);
+    assert_eq!(rig.scheduler.status().last_memory_reclaimed_mb, None);
+    rig.exit().await;
+    rig.advance(44);
+    rig.tick(&[game(4, "d")], None).await;
+    assert_eq!(rig.executor.cleanups.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn memory_threshold_is_delegated_to_the_executor() {
+    let mut config = config();
+    config.default_profile.memory_cleanup_min_percent = 90;
+    let mut rig = TestRig::new(config);
+    rig.tick(&[game(1, "a")], None).await;
+    assert_eq!(rig.executor.cleanups.load(Ordering::Relaxed), 0);
+    assert_eq!(rig.scheduler.status().last_memory_reclaimed_mb, None);
+    assert_eq!(rig.mode(), PERFORMANCE);
 }

@@ -2,6 +2,7 @@ use std::{
     collections::BTreeSet,
     io,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    path::PathBuf,
 };
 
 use windows_sys::Win32::{
@@ -11,6 +12,138 @@ use windows_sys::Win32::{
         TH32CS_SNAPPROCESS,
     },
 };
+
+/// Candidate names are lowercased once by the detector and only these processes are opened.
+#[derive(Default)]
+pub struct MatchIndex {
+    pub executables: BTreeSet<String>,
+    pub pids: BTreeSet<u32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProcessInfo {
+    pub pid: u32,
+    pub exe_name: String,
+    pub full_path: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct ProcessEntry {
+    pub pid: u32,
+    pub parent_pid: u32,
+    pub exe_name: String,
+}
+
+pub(super) fn snapshot_entries() -> io::Result<Vec<ProcessEntry>> {
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut entries = Vec::new();
+    let mut more = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) } != 0;
+    while more {
+        let end = entry
+            .szExeFile
+            .iter()
+            .position(|&ch| ch == 0)
+            .unwrap_or(entry.szExeFile.len());
+        entries.push(ProcessEntry {
+            pid: entry.th32ProcessID,
+            parent_pid: entry.th32ParentProcessID,
+            exe_name: String::from_utf16_lossy(&entry.szExeFile[..end]).to_lowercase(),
+        });
+        more = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) } != 0;
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() != Some(ERROR_NO_MORE_FILES as i32) {
+        return Err(error);
+    }
+    Ok(entries)
+}
+
+pub(super) fn query_image(handle: &OwnedHandle) -> io::Result<PathBuf> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    use windows_sys::Win32::{
+        Foundation::ERROR_INSUFFICIENT_BUFFER, System::Threading::QueryFullProcessImageNameW,
+    };
+    let mut image = vec![0u16; 512];
+    loop {
+        let mut used = image.len() as u32;
+        if unsafe {
+            QueryFullProcessImageNameW(handle.as_raw_handle(), 0, image.as_mut_ptr(), &mut used)
+        } != 0
+        {
+            return Ok(PathBuf::from(OsString::from_wide(&image[..used as usize])));
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) || image.len() >= 32_768 {
+            return Err(error);
+        }
+        image.resize(image.len() * 2, 0);
+    }
+}
+
+pub(super) fn session_id(pid: u32) -> Option<u32> {
+    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    let mut id = 0;
+    (unsafe { ProcessIdToSessionId(pid, &mut id) } != 0).then_some(id)
+}
+
+pub fn enumerate_matching(index: &MatchIndex) -> io::Result<Vec<ProcessInfo>> {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    if index.executables.is_empty() && index.pids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let own_session =
+        session_id(unsafe { GetCurrentProcessId() }).ok_or_else(io::Error::last_os_error)?;
+    let mut result = Vec::new();
+    for entry in snapshot_entries()? {
+        if !(index.executables.contains(&entry.exe_name) || index.pids.contains(&entry.pid))
+            || session_id(entry.pid) != Some(own_session)
+        {
+            continue;
+        }
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.pid) };
+        let full_path = if handle.is_null() {
+            None
+        } else {
+            let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+            query_image(&handle).ok()
+        };
+        if full_path
+            .as_ref()
+            .and_then(|path| path.file_name())
+            .is_some_and(|name| name.to_string_lossy().to_lowercase() != entry.exe_name)
+        {
+            continue; // The PID may have been recycled between the snapshot and OpenProcess.
+        }
+        result.push(ProcessInfo {
+            pid: entry.pid,
+            exe_name: entry.exe_name,
+            full_path,
+        });
+    }
+    Ok(result)
+}
+
+pub fn foreground_pid() -> Option<u32> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
+    };
+    let window = unsafe { GetForegroundWindow() };
+    let mut pid = 0;
+    if !window.is_null() {
+        unsafe { GetWindowThreadProcessId(window, &mut pid) };
+    }
+    (pid != 0).then_some(pid)
+}
 
 pub fn running(games: &[String]) -> io::Result<BTreeSet<String>> {
     // A local read-only snapshot supplies executable basenames without command lines.
@@ -280,5 +413,34 @@ mod startup_process_tests {
             );
             thread::sleep(Duration::from_millis(30));
         }
+    }
+}
+
+#[cfg(test)]
+mod matching_tests {
+    use super::*;
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+
+    #[test]
+    fn reads_image_only_as_a_matching_candidate() {
+        let own = unsafe { GetCurrentProcessId() };
+        assert!(
+            enumerate_matching(&MatchIndex::default())
+                .unwrap()
+                .is_empty()
+        );
+        let candidates = enumerate_matching(&MatchIndex {
+            pids: [own].into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].pid, own);
+        assert!(
+            candidates[0]
+                .full_path
+                .as_ref()
+                .is_some_and(|path| path.extension().is_some_and(|ext| ext == "exe"))
+        );
     }
 }

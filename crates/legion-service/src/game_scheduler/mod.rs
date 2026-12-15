@@ -2,6 +2,8 @@
 //! game detection, platform popup and memory cleanup implementations are separate work packages.
 
 mod config;
+#[cfg(windows)]
+pub mod detection;
 mod session;
 mod state;
 

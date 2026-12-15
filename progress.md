@@ -110,3 +110,10 @@
 - 新增 19 项调度器测试：游戏进退、多前台/PID、倒计时、配置、Custom 回读恢复、手动接管、休眠、重启续档及电源策略等。
 - 首次离线解析缺索引，改用现有用户 Cargo 缓存，无联网、无新增第三方包；复用了锁文件中已有的 `serde_json`。基线 `telemetry.rs` 格式差异由 `cargo fmt` 修正。初次编译发现恢复方法遗漏返回值及配置辅助函数可见性，已修复。
 - 最终 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --offline --locked -- -D warnings`、`cargo test --workspace --offline --locked` 通过：85 通过、2 个既有用例按原标记忽略。未启动或替换正在运行的 Legion 程序，未做真机写入。
+
+## 游戏自动调度 · WP-G2
+
+- Git 本地保存：`6a10dea` 保存进入 WP-G1 前已有设备/界面改动，`7ba05ba` 修正零上下文补丁位置，`520156b` 保存 WP-G1。没有推送。WP-G2 尚未提交。
+- 完成 Toolhelp 候选过滤、HKCU GameConfigStore 30 秒缓存、可选 dGPU 进程辅证和前台 PID，仅多游戏时读前台。
+- 实现会话进入触发的内存清理、60 秒运行间隔、真实内存压力门槛、3 秒预算及确定性 Mock；默认仅裁剪进程工作集。
+- 最终独立离线验证：fmt、严格 Clippy、97 通过、6 默认忽略；另运行四项本阶段 Windows smoke：82WM GameConfigStore 0 条、独显 D0、系统内存可读、仅对隔离测试进程裁剪成功（本次全局可用内存计数变化 +1 MiB，不代表普遍收益）。未裁剪真实后台应用、未清理 Standby、未更改当前 dGPU 电源状态。

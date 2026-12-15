@@ -3,7 +3,7 @@ use super::{
     nvapi::{Gpu, GpuReadings, NvApi, PowerState},
     power::power_status,
 };
-use legion_common::{DiscreteGpu, GpuRuntimeState as State, HalError};
+use legion_common::{DiscreteGpu, GpuProcess, GpuRuntimeState as State, HalError};
 use std::{os::windows::process::CommandExt, process::Command, thread, time::Duration};
 use windows_sys::{
     Win32::{
@@ -72,6 +72,40 @@ pub(super) fn sample(api: &mut Option<Option<NvApi>>) -> (DiscreteGpu, GpuReadin
     status.processes = api.processes(gpu);
     status.state = state_for(&device, power, api.connected_displays(gpu), &status);
     (status, metrics)
+}
+
+/// Optional game-detection hint. Never initialize the vendor API without confirmed AC/D0.
+/// A second gate avoids querying a device after a power-state change during initialization.
+pub fn active_processes_without_wake() -> Option<Vec<GpuProcess>> {
+    let ids = card_ids().ok()?;
+    let [id] = ids.as_slice() else { return None };
+    let ready = || {
+        let ac = power_status().ok().map(|status| status.ACLineStatus);
+        ac == Some(1) && can_query_processes(ac, device_power(id).ok())
+    };
+    active_processes_if_ready(ready, NvApi::open, |api| {
+        let gpu = api.single_gpu()?;
+        ready().then(|| api.processes(gpu)).flatten()
+    })
+}
+
+fn can_query_processes(ac: Option<u8>, power: Option<i32>) -> bool {
+    ac == Some(1) && power == Some(PowerDeviceD0)
+}
+
+fn active_processes_if_ready<T, R>(
+    ready: impl Fn() -> bool,
+    open: impl FnOnce() -> Option<T>,
+    query: impl FnOnce(T) -> Option<R>,
+) -> Option<R> {
+    if !ready() {
+        return None;
+    }
+    let api = open()?;
+    if !ready() {
+        return None;
+    }
+    query(api)
 }
 
 fn state_for(
@@ -286,6 +320,83 @@ mod tests {
             r#"PCI\VEN_10DE&DEV_ABCD\x" & util"#,
         ] {
             assert!(!nvidia_pnp_id(id));
+        }
+    }
+}
+
+#[cfg(test)]
+mod game_detection_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn no_vendor_initialization_for_battery_d3_or_unknown() {
+        for input in [
+            (Some(1), Some(PowerDeviceD3)),
+            (Some(0), Some(PowerDeviceD0)),
+            (None, Some(PowerDeviceD0)),
+            (Some(1), None),
+        ] {
+            assert_eq!(
+                active_processes_if_ready(
+                    || can_query_processes(input.0, input.1),
+                    || -> Option<()> { panic!("must not initialize NVAPI") },
+                    |()| Some(1)
+                ),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn rechecks_after_driver_open_and_queries_only_while_ready() {
+        let ready = Cell::new(true);
+        assert_eq!(
+            active_processes_if_ready(
+                || ready.get(),
+                || {
+                    ready.set(false);
+                    Some(())
+                },
+                |()| -> Option<u32> { panic!("power was lost") }
+            ),
+            None
+        );
+        assert_eq!(
+            active_processes_if_ready(|| true, || Some(()), |()| Some(1)),
+            Some(1)
+        );
+    }
+
+    #[test]
+    #[ignore = "read-only check of actual AC/dGPU PnP state; never initializes NVAPI"]
+    fn read_native_power_gate() {
+        let ids = card_ids().unwrap_or_default();
+        let [id] = ids.as_slice() else {
+            println!("No unique NVIDIA dGPU; would not initialize NVAPI");
+            return;
+        };
+        let ac = power_status().ok().map(|status| status.ACLineStatus);
+        let power = device_power(id).ok();
+        let permits_read = can_query_processes(ac, power);
+        if !permits_read {
+            assert_eq!(
+                active_processes_if_ready(
+                    || can_query_processes(ac, power),
+                    || -> Option<()> { panic!("unsafe power state") },
+                    |()| Some(1)
+                ),
+                None
+            );
+        }
+        if power == Some(PowerDeviceD3) {
+            assert!(active_processes_without_wake().is_none());
+            assert_eq!(device_power(id).ok(), Some(PowerDeviceD3));
+            println!("Actual dGPU stayed in D3 before/after the guarded query");
+        } else {
+            println!(
+                "AC={ac:?}, cached dGPU power={power:?}, process query permitted={permits_read}; no D3 check on this run"
+            );
         }
     }
 }
