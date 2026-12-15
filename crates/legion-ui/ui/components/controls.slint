@@ -2,6 +2,7 @@ import { Theme } from "../theme/tokens.slint";
 
 export component Panel inherits Rectangle {
     background: Theme.card; border-radius: Theme.radius; border-width: 1px; border-color: Theme.border;
+    vertical-stretch: 0;
     @children
 }
 export component Heading inherits Text {
@@ -20,7 +21,7 @@ export component Action inherits Rectangle {
     in property <bool> flat;
     out property <bool> hovered: touch.has-hover;
     callback activated();
-    min-height: 36px; preferred-height: 36px;
+    height: 36px; vertical-stretch: 0;
     min-width: root.icon-only ? 36px : contents.min-width + 22px;
     border-radius: 6px;
     border-width: focus.has-focus || !root.flat ? 1px : 0px;
@@ -64,10 +65,13 @@ export component Badge inherits Rectangle {
     in property <color> tint: Theme.muted;
     in property <bool> dot: false;
     border-radius: 5px; border-width: 1px; border-color: Theme.border; background: Theme.card;
-    min-height: 26px; horizontal-stretch: 0;
+    height: 26px; horizontal-stretch: 0;
     HorizontalLayout {
         padding-left: 9px; padding-right: 9px; spacing: 6px; alignment: center;
-        if root.dot: Rectangle { width: 6px; height: 6px; border-radius: 3px; background: root.tint; }
+        if root.dot: Rectangle {
+            width: 6px;
+            Rectangle { y: (parent.height - 6px) / 2; width: 6px; height: 6px; border-radius: 3px; background: root.tint; }
+        }
         Text { text: root.label; color: root.tint; font-size: 12px; vertical-alignment: center; }
     }
 }

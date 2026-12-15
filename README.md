@@ -24,7 +24,7 @@ cargo run -p legion-desktop -- --mock
 在同一个 Windows 登录会话内，以管理员身份运行 `cargo run -p legion-agent`，再从普通终端运行 `cargo run -p legion-cli -- status`。
 真机写入根据运行时能力、供电和联想控制服务状态放行。
 
-普通用户可运行 `cargo run -p legion-desktop` 打开性能总览。总览显示 CPU 使用率、NVIDIA GPU 温度、电池电量和驱动状态。Agent 在有订阅客户端时启动采样，最后一个订阅断开后停止。没有有效读数的项目显示短横线。
+普通用户可运行 `cargo run -p legion-desktop` 打开性能总览。侧栏根据设备能力显示硬件页面，可在底部切换明暗主题和打开设置。首页支持趋势图、数据表、暂停及 CSV 导出。离开首页、暂停、最小化或关闭界面都会释放桌面采样订阅。需要查看 NVIDIA GPU 温度时，在「显卡与显示」中开启独显温度采样。
 
 WMI 方法与 EnergyDrv 电池协议的参考版本为 [Lenovo Legion Toolkit ab16eb1](https://github.com/LenovoLegionToolkit-Team/LenovoLegionToolkit/tree/ab16eb1b7972eee998cd845a7ca0b2c5c5e67997)。[上游采用 GPLv3 并附带插件链接例外](https://github.com/LenovoLegionToolkit-Team/LenovoLegionToolkit/blob/ab16eb1b7972eee998cd845a7ca0b2c5c5e67997/LICENSE)。
 
@@ -51,9 +51,11 @@ Agent 可通过 `--automation config/automation.example.toml` 加载规则。规
 
 通过 `--plugins DIR` 加载 Lua 插件目录。插件需要显式授权读取状态或请求写入。使用 `LegionCLI plugins-reload` 重读目录，或用 `LegionCLI plugin ID disable` 热停用一个插件。手动控制优先，所有硬件写入继续经过驱动、供电和范围检查。
 
+桌面「自动化调度」支持编辑触发条件、调整规则与动作顺序并将草稿应用到当前 Agent。需要在重启后保留规则时，导出 TOML，并在下次启动 Agent 时通过 `--automation FILE` 加载。在「插件与扩展」可以查看权限、生效的 BIOS 规则和最近运行日志，并热重载或停用插件。
+
 ## 诊断与兼容性
 
-`cargo run -p legion-cli -- diagnose` 通过已运行的 Agent 输出脱敏 JSON，包含型号、结构化 BIOS 版本、驱动健康、可用能力、兼容规则和控制冲突。模拟设备使用 `cargo run -p legion-cli -- --mock diagnose`。Agent 未启动时，可用 `cargo run -p legion-agent -- --probe` 直接做只读探测。
+桌面「设置与诊断」及 `cargo run -p legion-cli -- diagnose` 均能导出脱敏 JSON，包含型号、结构化 BIOS 版本、驱动健康、可用能力、兼容规则和控制冲突。模拟设备使用 `cargo run -p legion-cli -- --mock diagnose`。Agent 未启动时，可用 `cargo run -p legion-agent -- --probe` 直接做只读探测。
 
 固件能力掩码缓存以机型和 BIOS 版本为键，版本变更会触发重探测。写入权限、功能状态和功耗边界仍来自当前设备。规则和脚本的用法见 [BIOS 兼容规则](docs/hardware/quirks.md) 和 [Lua 插件 SDK](docs/plugin-sdk/README.md)。
 

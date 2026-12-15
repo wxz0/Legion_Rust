@@ -20,6 +20,7 @@ const HISTORY_LENGTH: usize = 60;
 #[derive(Default)]
 pub struct ViewState {
     pub latest: Option<Snapshot>,
+    pub editor: crate::editor::Editor,
     history: VecDeque<Reading>,
     next_sample: Option<Instant>,
 }
@@ -195,14 +196,48 @@ impl ViewState {
                     .into(),
             );
         }
-        if previous.is_none_or(|old| old.active_plugins != snapshot.active_plugins) {
-            device.set_plugins_configured(!snapshot.active_plugins.is_empty());
-            device.set_plugins(model(snapshot.active_plugins.iter().map(|id| PluginRow {
-                id: id.as_str().into(),
-                enabled: true,
-                can_enable: false,
-                permissions: "已加载".into(),
-            })));
+        if previous.is_none_or(|old| {
+            old.extensions != snapshot.extensions || old.active_plugins != snapshot.active_plugins
+        }) {
+            if let Some(extensions) = &snapshot.extensions {
+                device.set_plugins_configured(extensions.plugins.is_some());
+                device.set_plugins(model(extensions.plugins.iter().flatten().map(|plugin| {
+                    PluginRow {
+                        id: plugin.id.as_str().into(),
+                        enabled: plugin.enabled,
+                        can_enable: plugin.can_enable,
+                        permissions: if !plugin.can_enable {
+                            "清单未授权执行".into()
+                        } else if plugin.permissions.is_empty() {
+                            "未申请设备权限".into()
+                        } else {
+                            plugin.permissions.join("、").into()
+                        },
+                    }
+                })));
+                device.set_plugin_log(model(
+                    extensions
+                        .plugin_log
+                        .iter()
+                        .map(|entry| entry.as_str().into()),
+                ));
+            } else {
+                device.set_plugins_configured(!snapshot.active_plugins.is_empty());
+                device.set_plugins(model(snapshot.active_plugins.iter().map(|id| PluginRow {
+                    id: id.as_str().into(),
+                    enabled: true,
+                    can_enable: false,
+                    permissions: "已加载".into(),
+                })));
+                device.set_plugin_log(model([]));
+            }
+            self.editor.sync(window, &snapshot);
+        } else if previous.is_none_or(|old| {
+            old.advanced != snapshot.advanced
+                || old.performance_modes != snapshot.performance_modes
+                || old.battery_conservation != snapshot.battery_conservation
+        }) {
+            self.editor.sync(window, &snapshot);
         }
         match device.get_page() {
             Page::Performance if !device.get_custom_mode() => device.set_page(Page::Dashboard),

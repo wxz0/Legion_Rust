@@ -2294,6 +2294,7 @@ dependencies = [
 name = "legion-ui"
 version = "0.1.0"
 dependencies = [
+ "i-slint-backend-testing",
  "legion-app",
  "legion-common",
  "raw-window-handle",
@@ -2301,6 +2302,7 @@ dependencies = [
  "slint",
  "slint-build",
  "tokio",
+ "toml 0.9.12+spec-1.1.0",
  "windows-sys 0.61.2",
 ]
 

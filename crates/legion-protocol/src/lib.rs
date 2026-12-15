@@ -1,4 +1,4 @@
-use legion_common::{AdvancedAction, HalError, PerformanceMode, Snapshot};
+use legion_common::{AdvancedAction, AutomationRule, HalError, PerformanceMode, Snapshot};
 use serde::{Deserialize, Serialize};
 
 pub const VERSION: u16 = 1;
@@ -31,6 +31,11 @@ pub enum Call {
     ReloadPlugins,
     #[serde(rename = "plugins.set_enabled")]
     SetPluginEnabled { id: String, enabled: bool },
+    #[serde(rename = "automation.replace")]
+    ReplaceAutomation {
+        revision: u32,
+        rules: Vec<AutomationRule>,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -86,6 +91,8 @@ pub enum ApiError {
     InvalidValue,
     #[error("a higher-priority control source currently holds this resource")]
     ControlLease,
+    #[error("automation rules changed in another client")]
+    AutomationChanged,
     #[error("hardware operation failed; see agent logs")]
     Backend,
 }

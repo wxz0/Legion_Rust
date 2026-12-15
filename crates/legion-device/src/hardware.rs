@@ -136,6 +136,7 @@ impl WindowsHardware {
             telemetry: Default::default(),
             advanced,
             active_plugins: Vec::new(),
+            extensions: None,
         };
         Ok(Self {
             wmi,

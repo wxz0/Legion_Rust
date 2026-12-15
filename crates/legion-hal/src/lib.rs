@@ -107,6 +107,7 @@ impl Hardware for MockHardware {
             telemetry: Default::default(),
             advanced: self.advanced.clone(),
             active_plugins: Vec::new(),
+            extensions: None,
         }
     }
 

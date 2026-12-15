@@ -14,7 +14,8 @@ mod windows {
     struct Agent<H> {
         service: Arc<LegionService<H>>,
         plugins: Arc<Mutex<Manager>>,
-        temperature_pipelines: bool,
+        pipelines: Arc<Mutex<Pipelines>>,
+        games: watch::Sender<Vec<String>>,
     }
 
     impl<H: Hardware> Handler for Agent<H> {
@@ -32,6 +33,27 @@ mod windows {
                     self.service.set_battery_conservation(enabled).await
                 }
                 Call::Apply(action) => self.service.apply_advanced(action).await,
+                Call::ReplaceAutomation { revision, rules } => {
+                    let next = Pipelines::from_rules(rules).map_err(|error| {
+                        tracing::warn!(%error, "invalid automation update");
+                        ApiError::InvalidValue
+                    })?;
+                    let plugins = self.plugins.lock().await;
+                    let mut pipelines = self.pipelines.lock().await;
+                    if self
+                        .service
+                        .snapshot()
+                        .extensions
+                        .is_none_or(|current| current.automation_revision != revision)
+                    {
+                        return Err(ApiError::AutomationChanged);
+                    }
+                    self.games.send_replace(next.games());
+                    self.service.update_automation(next.rules());
+                    publish_plugins(&self.service, &plugins, next.samples_temperature());
+                    *pipelines = next;
+                    return Ok(self.service.snapshot());
+                }
                 call @ (Call::ReloadPlugins | Call::SetPluginEnabled { .. }) => {
                     let mut plugins = self.plugins.lock().await;
                     let released = match call {
@@ -40,7 +62,11 @@ mod windows {
                     }
                     .map_err(plugin_error)?;
                     self.service.release_plugins(&released).await;
-                    publish_plugins(&self.service, &plugins, self.temperature_pipelines);
+                    publish_plugins(
+                        &self.service,
+                        &plugins,
+                        self.pipelines.lock().await.samples_temperature(),
+                    );
                     return Ok(self.service.snapshot());
                 }
             };
@@ -91,7 +117,9 @@ mod windows {
             .transpose()?
             .unwrap_or_default();
         let samples = pipelines.samples_temperature();
-        let games = pipelines.games();
+        let (games, watched_games) = watch::channel(pipelines.games());
+        service.update_automation(pipelines.rules());
+        let pipelines = Arc::new(Mutex::new(pipelines));
         let manager = Manager::new(options.plugins)?;
         publish_plugins(&service, &manager, samples);
         let plugins = Arc::new(Mutex::new(manager));
@@ -99,10 +127,10 @@ mod windows {
         let server = Server::bind(Endpoint::current(mock)?)?;
         service.emit(Trigger::Startup.into());
         tokio::select! {
-            result = server.run(Agent { service: service.clone(), plugins: plugins.clone(), temperature_pipelines: samples }) => result?,
+            result = server.run(Agent { service: service.clone(), plugins: plugins.clone(), pipelines: pipelines.clone(), games }) => result?,
             () = service.monitor(mock) => {},
             () = service.listen() => {},
-            () = service.watch_games(games) => {},
+            () = service.watch_games(watched_games) => {},
             () = service.expire_leases() => {},
             () = automate(&service, plugins, pipelines, events) => {},
             result = tokio::signal::ctrl_c() => result?,
@@ -113,7 +141,7 @@ mod windows {
     async fn automate<H: Hardware>(
         service: &LegionService<H>,
         plugins: Arc<Mutex<Manager>>,
-        mut pipelines: Pipelines,
+        pipelines: Arc<Mutex<Pipelines>>,
         mut events: broadcast::Receiver<AutomationEvent>,
     ) {
         loop {
@@ -125,7 +153,8 @@ mod windows {
                 }
                 Err(broadcast::error::RecvError::Closed) => return,
             };
-            for chain in pipelines.actions(&event, &service.snapshot()) {
+            let chains = pipelines.lock().await.actions(&event, &service.snapshot());
+            for chain in chains {
                 for action in chain {
                     if let Err(error) = service.apply(ControlOrigin::Pipeline, action).await {
                         tracing::debug!(%error, "pipeline action was rejected");
@@ -137,8 +166,12 @@ mod windows {
             let result = plugins.run(event.trigger, &service.snapshot());
             if !result.disabled.is_empty() {
                 service.release_plugins(&result.disabled).await;
-                publish_plugins(service, &plugins, pipelines.samples_temperature());
             }
+            publish_plugins(
+                service,
+                &plugins,
+                pipelines.lock().await.samples_temperature(),
+            );
             for (plugin, action) in result.actions {
                 if let Err(error) = service.apply(ControlOrigin::Plugin(plugin), action).await {
                     tracing::debug!(%error, "plugin action was rejected");
@@ -152,7 +185,7 @@ mod windows {
         plugins: &Manager,
         temperature_pipelines: bool,
     ) {
-        service.update_plugins(plugins.enabled());
+        service.update_plugins(plugins.enabled(), plugins.inventory(), plugins.log());
         service.set_background_sampling(temperature_pipelines || plugins.wants_temperature());
     }
 

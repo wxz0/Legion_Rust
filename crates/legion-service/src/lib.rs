@@ -1,7 +1,9 @@
 mod arbitration;
 mod automation;
 
-use legion_common::{AdvancedAction, ControlAction, HalError, PerformanceMode, Snapshot};
+use legion_common::{
+    AdvancedAction, AutomationRule, ControlAction, HalError, PerformanceMode, PluginInfo, Snapshot,
+};
 use legion_hal::Hardware;
 use tokio::{
     sync::{Mutex, Notify, broadcast, watch},
@@ -135,12 +137,35 @@ impl<H: Hardware> LegionService<H> {
         }
     }
 
-    pub fn update_plugins(&self, plugins: Vec<String>) {
+    pub fn update_automation(&self, rules: Vec<AutomationRule>) {
         self.state.send_if_modified(|state| {
-            if state.active_plugins == plugins {
+            let extensions = state.extensions.get_or_insert_with(Default::default);
+            if extensions.automation == rules {
                 return false;
             }
-            state.active_plugins = plugins;
+            extensions.automation = rules;
+            extensions.automation_revision = extensions.automation_revision.wrapping_add(1);
+            true
+        });
+    }
+
+    pub fn update_plugins(
+        &self,
+        active: Vec<String>,
+        plugins: Option<Vec<PluginInfo>>,
+        log: Vec<String>,
+    ) {
+        self.state.send_if_modified(|state| {
+            let extensions = state.extensions.get_or_insert_with(Default::default);
+            if state.active_plugins == active
+                && extensions.plugins == plugins
+                && extensions.plugin_log == log
+            {
+                return false;
+            }
+            state.active_plugins = active;
+            extensions.plugins = plugins;
+            extensions.plugin_log = log;
             true
         });
     }
@@ -149,6 +174,7 @@ impl<H: Hardware> LegionService<H> {
         self.state.send_if_modified(|current| {
             snapshot.telemetry = current.telemetry;
             snapshot.active_plugins.clone_from(&current.active_plugins);
+            snapshot.extensions.clone_from(&current.extensions);
             if *current == snapshot {
                 return false;
             }
@@ -304,20 +330,26 @@ impl<H: Hardware> LegionService<H> {
         }
     }
 
-    pub async fn watch_games(&self, games: Vec<String>) {
+    pub async fn watch_games(&self, mut games: watch::Receiver<Vec<String>>) {
         use legion_common::Trigger;
         use std::collections::BTreeSet;
         use tokio::time::{Duration, MissedTickBehavior, interval};
 
-        if games.is_empty() {
-            std::future::pending::<()>().await;
-        }
         let mut previous = BTreeSet::new();
         let mut ticks = interval(Duration::from_secs(2));
         ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
-            ticks.tick().await;
-            match legion_hal::backends::processes::running(&games) {
+            let current_games = games.borrow_and_update().clone();
+            tokio::select! {
+                biased;
+                result = games.changed() => {
+                    if result.is_err() { return; }
+                    previous.retain(|name| games.borrow().contains(name));
+                    continue;
+                }
+                _ = ticks.tick(), if !current_games.is_empty() => {}
+            }
+            match legion_hal::backends::processes::running(&current_games) {
                 Ok(current) => {
                     for (trigger, names) in [
                         (Trigger::GameStarted, current.difference(&previous)),

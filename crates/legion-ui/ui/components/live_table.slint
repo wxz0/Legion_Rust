@@ -8,8 +8,11 @@ component Cell inherits Text {
 component Series inherits HorizontalLayout {
     in property <string> name;
     in property <color> tint;
-    spacing: 6px; alignment: start;
-    Rectangle { width: 8px; height: 8px; border-radius: 2px; background: root.tint; }
+    spacing: 6px; alignment: start; horizontal-stretch: 0;
+    Rectangle {
+        width: 8px;
+        Rectangle { y: (parent.height - 8px) / 2; width: 8px; height: 8px; border-radius: 2px; background: root.tint; }
+    }
     Detail { text: root.name; font-size: 12px; }
 }
 export component LiveTable inherits Panel {

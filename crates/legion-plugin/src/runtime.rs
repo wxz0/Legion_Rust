@@ -152,6 +152,7 @@ mod tests {
             telemetry: Default::default(),
             advanced: Default::default(),
             active_plugins: Vec::new(),
+            extensions: None,
         }
     }
 }

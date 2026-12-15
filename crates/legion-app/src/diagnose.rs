@@ -61,6 +61,7 @@ mod tests {
             telemetry: Default::default(),
             advanced: Default::default(),
             active_plugins: vec!["local-only-plugin".into()],
+            extensions: None,
         };
         let result = report(&state);
         assert_eq!(result["schema_version"], 1);

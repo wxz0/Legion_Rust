@@ -11,12 +11,14 @@ use std::{
 };
 
 use legion_app::{Client, config, diagnose};
-use legion_common::{AdvancedAction, Color, GraphicsMode, PerformanceMode, PowerLimit, Snapshot};
+use legion_common::{
+    AdvancedAction, AutomationRule, Color, GraphicsMode, PerformanceMode, PowerLimit, Snapshot,
+};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::{CloseRequestResponse, ComponentHandle, Timer, TimerMode, Weak};
 use tokio::sync::{mpsc, oneshot, watch};
 use windows_sys::Win32::{
-    Foundation::HWND,
+    Foundation::{HWND, LPARAM, LRESULT, WPARAM},
     Graphics::Dwm::{
         DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
     },
@@ -25,7 +27,8 @@ use windows_sys::Win32::{
             CommDlgExtendedError, GetSaveFileNameW, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
             OFN_PATHMUSTEXIST, OPENFILENAMEW,
         },
-        WindowsAndMessaging::IsIconic,
+        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+        WindowsAndMessaging::{IsIconic, SIZE_MINIMIZED, WM_NCDESTROY, WM_SIZE},
     },
 };
 
@@ -37,11 +40,15 @@ enum Command {
     Advanced(AdvancedAction),
     ReloadPlugins,
     Plugin(String, bool),
+    Automation(u32, Vec<AutomationRule>),
 }
 
 enum Event {
     Snapshot(Box<Snapshot>),
-    CommandFinished(Result<Box<Snapshot>, String>),
+    CommandFinished {
+        result: Result<Box<Snapshot>, String>,
+        automation: bool,
+    },
     Disconnected,
 }
 
@@ -83,13 +90,17 @@ pub fn run(mock: bool) -> Result<(), Box<dyn std::error::Error>> {
             });
         })?;
 
-    bind_commands(&window, commands);
+    bind_commands(&window, commands, &state);
     bind_preferences(&window, &state);
+    crate::editor::bind(&window, &state);
     let close_demand = demand.clone();
     window.window().on_close_requested(move || {
         close_demand.send_replace(Demand::Dormant);
         CloseRequestResponse::HideWindow
     });
+    window.show()?;
+    let native_events =
+        hwnd(&window).and_then(|handle| NativeEvents::install(handle, demand.clone()));
 
     let view = window.as_weak();
     let timer = Timer::default();
@@ -119,10 +130,16 @@ pub fn run(mock: bool) -> Result<(), Box<dyn std::error::Error>> {
         for update in updates.try_iter() {
             match update {
                 Event::Snapshot(snapshot) => state.update(&window, *snapshot),
-                Event::CommandFinished(result) => {
+                Event::CommandFinished { result, automation } => {
                     device.set_busy(false);
                     match result {
-                        Ok(snapshot) => state.update(&window, *snapshot),
+                        Ok(snapshot) => {
+                            if automation && let Some(extensions) = &snapshot.extensions {
+                                state.editor.accept(&window, extensions);
+                                device.set_notice("规则已应用到 Agent。".into());
+                            }
+                            state.update(&window, *snapshot);
+                        }
                         Err(error) => device.set_error(error.into()),
                     }
                 }
@@ -146,6 +163,7 @@ pub fn run(mock: bool) -> Result<(), Box<dyn std::error::Error>> {
 
     let result = window.run();
     timer.stop();
+    drop(native_events);
     let _ = shutdown.send(());
     worker
         .join()
@@ -154,7 +172,7 @@ pub fn run(mock: bool) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn bind_commands(window: &AppWindow, queue: mpsc::Sender<Command>) {
+fn bind_commands(window: &AppWindow, queue: mpsc::Sender<Command>, state: &Rc<RefCell<ViewState>>) {
     let device = window.global::<Device>();
     let send = submitter(window, queue.clone());
     device.on_set_mode(move |index| match index {
@@ -227,8 +245,19 @@ fn bind_commands(window: &AppWindow, queue: mpsc::Sender<Command>) {
     });
     let send = submitter(window, queue.clone());
     device.on_reload_plugins(move || send(Command::ReloadPlugins));
-    let send = submitter(window, queue);
+    let send = submitter(window, queue.clone());
     device.on_toggle_plugin(move |id, enabled| send(Command::Plugin(id.into(), enabled)));
+    let send = submitter(window, queue);
+    let view = window.as_weak();
+    let data = state.clone();
+    device.on_apply_automation(move || match data.borrow().editor.command() {
+        Ok((revision, rules)) => send(Command::Automation(revision, rules)),
+        Err(error) => {
+            if let Some(window) = view.upgrade() {
+                window.global::<Device>().set_error(error.into());
+            }
+        }
+    });
 }
 
 fn submitter(window: &AppWindow, queue: mpsc::Sender<Command>) -> impl Fn(Command) + 'static {
@@ -321,6 +350,19 @@ fn bind_preferences(window: &AppWindow, state: &Rc<RefCell<ViewState>>) {
             None => {}
         }
     });
+    let data = state.clone();
+    let view = window.as_weak();
+    device.on_export_automation(move || {
+        let content = data.borrow().editor.export();
+        match content {
+            Ok(toml) => export(&view, "legion-automation.toml", "toml", toml.as_bytes()),
+            Err(error) => {
+                if let Some(window) = view.upgrade() {
+                    window.global::<Device>().set_error(error.into());
+                }
+            }
+        }
+    });
 }
 
 async fn observe(
@@ -379,16 +421,21 @@ async fn apply_commands(
     mut queue: mpsc::Receiver<Command>,
 ) {
     while let Some(command) = queue.recv().await {
+        let automation = matches!(command, Command::Automation(..));
         let result = match command {
             Command::Mode(mode) => client.set_performance(mode).await,
             Command::Conservation(enabled) => client.set_battery_conservation(enabled).await,
             Command::Advanced(action) => client.apply(action).await,
             Command::ReloadPlugins => client.reload_plugins().await,
             Command::Plugin(id, enabled) => client.set_plugin_enabled(id, enabled).await,
+            Command::Automation(revision, rules) => {
+                client.replace_automation(revision, rules).await
+            }
         };
-        let _ = events.send(Event::CommandFinished(
-            result.map(Box::new).map_err(|error| error.to_string()),
-        ));
+        let _ = events.send(Event::CommandFinished {
+            result: result.map(Box::new).map_err(|error| error.to_string()),
+            automation,
+        });
     }
 }
 
@@ -398,6 +445,50 @@ fn hwnd(window: &AppWindow) -> Option<HWND> {
         RawWindowHandle::Win32(handle) => Some(handle.hwnd.get() as HWND),
         _ => None,
     }
+}
+
+struct NativeEvents {
+    handle: HWND,
+    _demand: Box<watch::Sender<Demand>>,
+}
+
+impl NativeEvents {
+    fn install(handle: HWND, demand: watch::Sender<Demand>) -> Option<Self> {
+        let demand = Box::new(demand);
+        let address = (&*demand as *const watch::Sender<Demand>) as usize;
+        // The subclass runs on Slint's window thread and borrows the boxed sender until removal.
+        let installed = unsafe { SetWindowSubclass(handle, Some(window_event), 1, address) };
+        (installed != 0).then_some(Self {
+            handle,
+            _demand: demand,
+        })
+    }
+}
+
+impl Drop for NativeEvents {
+    fn drop(&mut self) {
+        // Unregister before releasing the callback data. A destroyed HWND was already unregistered.
+        unsafe { RemoveWindowSubclass(self.handle, Some(window_event), 1) };
+    }
+}
+
+unsafe extern "system" fn window_event(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    data: usize,
+) -> LRESULT {
+    if message == WM_SIZE && wparam == SIZE_MINIMIZED as usize {
+        // The reference remains valid for the lifetime of the installed subclass.
+        let demand = unsafe { &*(data as *const watch::Sender<Demand>) };
+        demand.send_replace(Demand::Dormant);
+    }
+    if message == WM_NCDESTROY {
+        unsafe { RemoveWindowSubclass(hwnd, Some(window_event), id) };
+    }
+    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
 }
 
 fn refresh_theme(window: &AppWindow, applied: Option<bool>) -> Option<bool> {

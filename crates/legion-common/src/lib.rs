@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
 
+mod automation;
+pub use automation::{AutomationConfig, AutomationRule};
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PerformanceMode {
@@ -40,6 +43,25 @@ pub struct Snapshot {
     pub advanced: AdvancedState,
     #[serde(default)]
     pub active_plugins: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extensions: Option<Extensions>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Extensions {
+    #[serde(default)]
+    pub automation_revision: u32,
+    pub automation: Vec<AutomationRule>,
+    pub plugins: Option<Vec<PluginInfo>>,
+    pub plugin_log: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PluginInfo {
+    pub id: String,
+    pub enabled: bool,
+    pub can_enable: bool,
+    pub permissions: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]

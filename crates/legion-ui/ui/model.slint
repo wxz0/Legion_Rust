@@ -7,6 +7,8 @@ export struct PowerControl { name: string, id: int, watts: int, low: int, high: 
 export struct Curve { label: string, plot: string, points: string }
 export struct PluginRow { id: string, enabled: bool, can-enable: bool, permissions: string }
 export struct Info { label: string, value: string }
+export struct RuleRow { label: string, enabled: bool }
+export struct RuleFields { trigger: int, executable: string, celsius: int, cooldown: int }
 
 export global Device {
     in-out property <Page> page: Page.dashboard;
@@ -44,6 +46,13 @@ export global Device {
     in property <bool> plugins-configured;
     in-out property <int> theme-mode;
     in property <bool> autostart;
+    in property <bool> automation-supported;
+    in property <bool> automation-dirty;
+    in property <[RuleRow]> rules;
+    in property <int> rule-index: -1;
+    in property <RuleFields> rule-fields;
+    in property <[string]> rule-actions;
+    in property <[string]> action-options;
     callback set-mode(int);
     callback set-conservation(bool);
     callback set-refresh(int);
@@ -60,4 +69,16 @@ export global Device {
     callback toggle-plugin(string, bool);
     callback open-services();
     callback set-autostart(bool);
+    callback select-rule(int);
+    callback new-rule();
+    callback toggle-rule(int);
+    callback move-rule(int, int);
+    callback delete-rule(int);
+    callback update-trigger(int, string, int, int);
+    callback add-rule-action(int);
+    callback move-rule-action(int, int);
+    callback delete-rule-action(int);
+    callback apply-automation();
+    callback discard-automation();
+    callback export-automation();
 }

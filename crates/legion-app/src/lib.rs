@@ -5,7 +5,7 @@ pub mod diagnose;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use legion_common::{AdvancedAction, PerformanceMode, Snapshot};
+use legion_common::{AdvancedAction, AutomationRule, PerformanceMode, Snapshot};
 use legion_ipc::{Endpoint, IpcError, Subscription};
 use legion_protocol::Call;
 
@@ -40,6 +40,15 @@ impl Client {
 
     pub async fn reload_plugins(&self) -> Result<Snapshot, IpcError> {
         self.request(Call::ReloadPlugins).await
+    }
+
+    pub async fn replace_automation(
+        &self,
+        revision: u32,
+        rules: Vec<AutomationRule>,
+    ) -> Result<Snapshot, IpcError> {
+        self.request(Call::ReplaceAutomation { revision, rules })
+            .await
     }
 
     pub async fn set_plugin_enabled(

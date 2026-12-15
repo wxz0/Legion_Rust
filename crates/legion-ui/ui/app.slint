@@ -66,6 +66,7 @@ export component AppWindow inherits Window {
                     if Device.page == Page.automation: AutomationPage {}
                     if Device.page == Page.plugins: PluginsPage {}
                     if Device.page == Page.settings: SettingsPage {}
+                    Rectangle { min-height: 0px; vertical-stretch: 1; }
                 }
             }
         }
