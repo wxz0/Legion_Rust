@@ -14,6 +14,8 @@ pub const BASIC_MODES: [PerformanceMode; 3] = [
 pub trait Hardware: Send + 'static {
     fn snapshot(&self) -> Snapshot;
 
+    fn refresh(&mut self) -> impl Future<Output = ()> + Send;
+
     fn set_performance(
         &mut self,
         mode: PerformanceMode,
@@ -40,8 +42,11 @@ impl Hardware for MockHardware {
             battery_conservation: Some(self.conservation),
             machine: None,
             conflicts: Some(Vec::new()),
+            telemetry: Default::default(),
         }
     }
+
+    async fn refresh(&mut self) {}
 
     async fn set_performance(&mut self, mode: PerformanceMode) -> Result<(), HalError> {
         self.mode = mode;

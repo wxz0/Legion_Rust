@@ -10,4 +10,3 @@ path = "src/main.rs"
 
 [target.'cfg(windows)'.dependencies]
 legion-ui.workspace = true
-tokio.workspace = true

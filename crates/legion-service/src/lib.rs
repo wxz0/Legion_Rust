@@ -1,10 +1,12 @@
 use legion_common::{HalError, PerformanceMode, Snapshot};
 use legion_hal::Hardware;
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, Notify, watch};
 
 pub struct LegionService<H> {
     hardware: Mutex<H>,
     state: watch::Sender<Snapshot>,
+    #[cfg(windows)]
+    monitor_requested: Notify,
 }
 
 impl<H: Hardware> LegionService<H> {
@@ -13,11 +15,20 @@ impl<H: Hardware> LegionService<H> {
         Self {
             hardware: Mutex::new(hardware),
             state,
+            #[cfg(windows)]
+            monitor_requested: Notify::new(),
         }
     }
 
     pub fn subscribe(&self) -> watch::Receiver<Snapshot> {
-        self.state.subscribe()
+        let receiver = self.state.subscribe();
+        #[cfg(windows)]
+        self.monitor_requested.notify_one();
+        receiver
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        self.state.borrow().clone()
     }
 
     pub async fn set_performance(&self, mode: PerformanceMode) -> Result<Snapshot, HalError> {
@@ -37,8 +48,9 @@ impl<H: Hardware> LegionService<H> {
         result.map(|()| snapshot)
     }
 
-    fn publish(&self, snapshot: Snapshot) -> Snapshot {
+    fn publish(&self, mut snapshot: Snapshot) -> Snapshot {
         self.state.send_if_modified(|current| {
+            snapshot.telemetry = current.telemetry;
             if *current == snapshot {
                 return false;
             }
@@ -46,5 +58,59 @@ impl<H: Hardware> LegionService<H> {
             true
         });
         snapshot
+    }
+}
+
+#[cfg(windows)]
+impl<H: Hardware> LegionService<H> {
+    pub async fn monitor(&self, mock: bool) {
+        use legion_common::Telemetry;
+        use legion_hal::backends::telemetry::SystemTelemetry;
+        use tokio::time::{Duration, MissedTickBehavior, interval};
+
+        loop {
+            while self.state.receiver_count() == 0 {
+                self.monitor_requested.notified().await;
+            }
+            let mut source = (!mock).then(SystemTelemetry::open);
+            let mut ticks = interval(Duration::from_secs(1));
+            ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            let mut sample_number = 0u8;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = self.state.closed() => break,
+                    _ = ticks.tick() => {
+                        let sample = if let Some(source) = source.as_mut() {
+                            source.sample()
+                        } else {
+                            Telemetry {
+                                cpu_percent: Some(21 + sample_number % 12),
+                                gpu_celsius: Some(43 + i32::from(sample_number % 5)),
+                                battery_percent: Some(72),
+                            }
+                        };
+                        self.update_telemetry(sample);
+                        if sample_number.is_multiple_of(8) {
+                            let mut hardware = self.hardware.lock().await;
+                            hardware.refresh().await;
+                            self.publish(hardware.snapshot());
+                        }
+                        sample_number = sample_number.wrapping_add(1);
+                    }
+                }
+            }
+            self.update_telemetry(Telemetry::default());
+        }
+    }
+
+    fn update_telemetry(&self, sample: legion_common::Telemetry) {
+        self.state.send_if_modified(|state| {
+            if state.telemetry == sample {
+                return false;
+            }
+            state.telemetry = sample;
+            true
+        });
     }
 }

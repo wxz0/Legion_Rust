@@ -19,6 +19,8 @@ legion-service = { path = "crates/legion-service" }
 legion-ui = { path = "crates/legion-ui" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+slint = { version = "=1.15.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "compat-1-2"] }
+slint-build = "=1.15.1"
 thiserror = "2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "signal", "sync", "time"] }
 tracing = "0.1"

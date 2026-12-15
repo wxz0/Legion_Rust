@@ -1,0 +1,127 @@
+import { Button } from "std-widgets.slint";
+
+component Reading inherits Rectangle {
+    in property <string> label;
+    in property <string> reading;
+    in property <float> fill: 0;
+    background: #172238;
+    border-radius: 7px;
+    VerticalLayout {
+        padding: 17px;
+        spacing: 10px;
+        Text { text: root.label; color: #afc0dd; font-size: 13px; }
+        Text { text: root.reading; color: #eef5ff; font-size: 25px; font-weight: 600; }
+        Rectangle {
+            height: 3px;
+            border-radius: 2px;
+            background: #344661;
+            Rectangle {
+                horizontal-stretch: 0;
+                x: 0;
+                width: parent.width * root.fill;
+                height: 3px;
+                border-radius: 2px;
+                background: #8bc7ff;
+            }
+        }
+    }
+}
+
+export component Dashboard inherits Window {
+    title: "Legion Rust";
+    preferred-width: 790px;
+    min-width: 610px;
+    min-height: 535px;
+    background: #101929;
+    default-font-family: "Segoe UI";
+
+    in property <string> model-name: "Legion Rust";
+    in property <string> connection-status: "正在连接 Agent";
+    in property <bool> connected;
+    in property <bool> busy;
+    in property <bool> controls-enabled;
+    in property <string> active-mode: "等待设备状态";
+    in property <int> mode-index: -1;
+    in property <bool> quiet-supported;
+    in property <bool> balanced-supported;
+    in property <bool> performance-supported;
+    in property <bool> battery-supported;
+    in property <bool> battery-conservation;
+    in property <string> cpu: "—";
+    in property <float> cpu-fill;
+    in property <string> gpu: "—";
+    in property <float> gpu-fill;
+    in property <string> battery: "—";
+    in property <float> battery-fill;
+    in property <string> drivers;
+    in property <string> warning;
+    in property <string> command-error;
+    callback set-mode(int);
+    callback set-conservation(bool);
+
+    VerticalLayout {
+        padding: 30px;
+        spacing: 18px;
+        HorizontalLayout {
+            spacing: 16px;
+            Text { text: root.model-name; color: #eef5ff; font-size: 26px; font-weight: 650; horizontal-stretch: 1; }
+            Text {
+                text: root.connection-status;
+                color: root.connected ? #94daad : #f3cc82;
+                font-size: 13px;
+                vertical-alignment: center;
+            }
+        }
+        Rectangle {
+            background: #203551;
+            border-radius: 9px;
+            VerticalLayout {
+                padding: 21px;
+                spacing: 11px;
+                Text { text: "性能模式"; color: #b9cee9; font-size: 13px; }
+                Text { text: root.active-mode; color: #eef5ff; font-size: 32px; font-weight: 650; }
+                if root.quiet-supported || root.balanced-supported || root.performance-supported: HorizontalLayout {
+                    spacing: 8px;
+                    if root.quiet-supported: Button {
+                        text: "安静";
+                        enabled: root.controls-enabled && !root.busy && root.mode-index != 0;
+                        clicked => { root.set-mode(0); }
+                    }
+                    if root.balanced-supported: Button {
+                        text: "均衡";
+                        enabled: root.controls-enabled && !root.busy && root.mode-index != 1;
+                        clicked => { root.set-mode(1); }
+                    }
+                    if root.performance-supported: Button {
+                        text: "性能";
+                        enabled: root.controls-enabled && !root.busy && root.mode-index != 2;
+                        clicked => { root.set-mode(2); }
+                    }
+                }
+            }
+        }
+        HorizontalLayout {
+            spacing: 9px;
+            Reading { label: "CPU 使用率"; reading: root.cpu; fill: root.cpu-fill; }
+            Reading { label: "NVIDIA GPU 温度"; reading: root.gpu; fill: root.gpu-fill; }
+            Reading { label: "电池电量"; reading: root.battery; fill: root.battery-fill; }
+        }
+        if root.battery-supported: HorizontalLayout {
+            Text {
+                text: root.battery-conservation ? "电池养护已开启" : "电池养护已关闭";
+                horizontal-stretch: 1;
+                color: #eef5ff;
+                vertical-alignment: center;
+            }
+            Button {
+                text: root.battery-conservation ? "关闭养护" : "开启养护";
+                enabled: root.controls-enabled && !root.busy;
+                clicked => { root.set-conservation(!root.battery-conservation); }
+            }
+        }
+        if root.drivers != "": Text { text: root.drivers; color: #afc0dd; font-size: 13px; wrap: word-wrap; }
+        if root.warning != "": Text { text: root.warning; color: #f3cc82; font-size: 13px; wrap: word-wrap; }
+        if root.command-error != "": Text { text: root.command-error; color: #ffb4aa; font-size: 13px; wrap: word-wrap; }
+        Rectangle { min-height: 0px; vertical-stretch: 1; }
+    }
+}

@@ -34,6 +34,15 @@ pub struct Snapshot {
     pub machine: Option<MachineInformation>,
     #[serde(default)]
     pub conflicts: Option<Vec<String>>,
+    #[serde(default)]
+    pub telemetry: Telemetry,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Telemetry {
+    pub cpu_percent: Option<u8>,
+    pub gpu_celsius: Option<i32>,
+    pub battery_percent: Option<u8>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

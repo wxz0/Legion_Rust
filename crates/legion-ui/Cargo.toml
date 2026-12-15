@@ -6,3 +6,9 @@ publish.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 legion-app.workspace = true
+legion-common.workspace = true
+slint.workspace = true
+tokio.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+slint-build.workspace = true

@@ -222,6 +222,7 @@ mod tests {
             battery_conservation: None,
             machine: None,
             conflicts: None,
+            telemetry: Default::default(),
         };
         let (state, _) = watch::channel(initial.clone());
         let server = tokio::spawn(serve(endpoint.clone(), TestHandler(state)));

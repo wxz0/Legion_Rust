@@ -1,5 +1,7 @@
 #[cfg(windows)]
 mod windows {
+    use std::sync::Arc;
+
     use legion_common::Snapshot;
     use legion_device::WindowsHardware;
     use legion_hal::{Hardware, MockHardware};
@@ -8,7 +10,7 @@ mod windows {
     use legion_service::LegionService;
     use tokio::sync::watch;
 
-    struct Agent<H>(LegionService<H>);
+    struct Agent<H>(Arc<LegionService<H>>);
 
     impl<H: Hardware> Handler for Agent<H> {
         fn subscribe(&self) -> watch::Receiver<Snapshot> {
@@ -17,7 +19,7 @@ mod windows {
 
         async fn dispatch(&self, call: Call) -> Result<Snapshot, ApiError> {
             let result = match call {
-                Call::GetState | Call::Subscribe => return Ok(self.subscribe().borrow().clone()),
+                Call::GetState | Call::Subscribe => return Ok(self.0.snapshot()),
                 Call::SetPerformance { mode } => self.0.set_performance(mode).await,
                 Call::SetBatteryConservation { enabled } => {
                     self.0.set_battery_conservation(enabled).await
@@ -53,9 +55,10 @@ mod windows {
 
     async fn serve(mock: bool, hardware: impl Hardware) -> Result<(), Box<dyn std::error::Error>> {
         tracing::info!(mock, "starting legion agent");
-        let agent = Agent(LegionService::new(hardware));
+        let service = Arc::new(LegionService::new(hardware));
         tokio::select! {
-            result = legion_ipc::serve(Endpoint::current(mock)?, agent) => result?,
+            result = legion_ipc::serve(Endpoint::current(mock)?, Agent(service.clone())) => result?,
+            () = service.monitor(mock) => {},
             result = tokio::signal::ctrl_c() => result?,
         }
         Ok(())

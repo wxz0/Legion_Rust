@@ -71,6 +71,7 @@ impl WindowsHardware {
             battery_conservation: battery.as_ref().map(|(_, state)| *state),
             machine: Some(machine),
             conflicts: wmi.conflicts().await.ok(),
+            telemetry: Default::default(),
         };
         Ok(Self {
             wmi,
@@ -92,6 +93,16 @@ impl WindowsHardware {
 impl Hardware for WindowsHardware {
     fn snapshot(&self) -> Snapshot {
         self.snapshot.clone()
+    }
+
+    async fn refresh(&mut self) {
+        self.snapshot.conflicts = self.wmi.conflicts().await.ok();
+        if !self.snapshot.performance_modes.is_empty() || self.snapshot.performance_mode.is_some() {
+            self.snapshot.performance_mode = self.wmi.performance().await.ok().flatten();
+        }
+        if let Some(battery) = &self.battery {
+            self.snapshot.battery_conservation = battery.get_state().await.ok();
+        }
     }
 
     async fn set_performance(&mut self, mode: PerformanceMode) -> Result<(), HalError> {
