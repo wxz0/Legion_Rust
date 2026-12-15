@@ -11,7 +11,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use windows_sys::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
@@ -41,6 +41,7 @@ pub enum TrayAction {
     Open,
     Mode(PerformanceMode),
     ToggleConservation,
+    ToggleGameSchedulerPause,
     Exit,
 }
 
@@ -50,17 +51,23 @@ pub struct Tray {
 }
 struct Context {
     sender: mpsc::Sender<TrayAction>,
+    scheduler_paused: Option<watch::Receiver<bool>>,
     taskbar_created: u32,
 }
 
 impl Tray {
-    pub fn start(sender: mpsc::Sender<TrayAction>) -> io::Result<Self> {
+    // Without a scheduler status source the action is shown but disabled.
+    pub fn start(
+        sender: mpsc::Sender<TrayAction>,
+        scheduler_paused: Option<watch::Receiver<bool>>,
+    ) -> io::Result<Self> {
         let (ready, result) = std::sync::mpsc::sync_channel(1);
         let worker = thread::Builder::new()
             .name("legion-tray".into())
             .spawn(move || {
                 let mut data = Box::new(Context {
                     sender,
+                    scheduler_paused,
                     taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
                 });
                 let hwnd = window(&mut data);
@@ -225,7 +232,16 @@ unsafe extern "system" fn window_proc(
             let sender = unsafe { (*context).sender.clone() };
             let action = match lparam as u32 {
                 WM_LBUTTONUP | WM_LBUTTONDBLCLK => Some(TrayAction::Open),
-                WM_RBUTTONUP | WM_CONTEXTMENU => menu(hwnd),
+                WM_RBUTTONUP | WM_CONTEXTMENU => {
+                    // Copy the status before TrackPopupMenu can dispatch nested messages.
+                    let paused = unsafe {
+                        (*context)
+                            .scheduler_paused
+                            .as_ref()
+                            .map(|state| *state.borrow())
+                    };
+                    menu(hwnd, paused)
+                }
                 _ => None,
             };
             if let Some(action) = action {
@@ -237,7 +253,7 @@ unsafe extern "system" fn window_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-fn menu(hwnd: HWND) -> Option<TrayAction> {
+fn menu(hwnd: HWND, scheduler_paused: Option<bool>) -> Option<TrayAction> {
     unsafe {
         let menu = CreatePopupMenu();
         if menu.is_null() {
@@ -249,6 +265,12 @@ fn menu(hwnd: HWND) -> Option<TrayAction> {
         AppendMenuW(menu, MF_STRING, 3, w!("均衡模式"));
         AppendMenuW(menu, MF_STRING, 4, w!("野兽模式"));
         AppendMenuW(menu, MF_STRING, 5, w!("切换电池养护"));
+        let (flags, label) = match scheduler_paused {
+            Some(true) => (MF_STRING, w!("游戏调度：恢复")),
+            Some(false) => (MF_STRING, w!("游戏调度：暂停")),
+            None => (MF_STRING | MF_GRAYED, w!("游戏调度：尚未接入")),
+        };
+        AppendMenuW(menu, flags, 7, label);
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, 6, w!("退出后台 Agent"));
         let mut point = POINT::default();
@@ -272,6 +294,7 @@ fn menu(hwnd: HWND) -> Option<TrayAction> {
             4 => Some(TrayAction::Mode(PerformanceMode::Performance)),
             5 => Some(TrayAction::ToggleConservation),
             6 => Some(TrayAction::Exit),
+            7 if scheduler_paused.is_some() => Some(TrayAction::ToggleGameSchedulerPause),
             _ => None,
         }
     }

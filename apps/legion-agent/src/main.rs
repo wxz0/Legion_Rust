@@ -221,7 +221,7 @@ mod windows {
         let tray = if mock {
             None
         } else {
-            Tray::start(tray_sender)
+            Tray::start(tray_sender, None)
                 .inspect_err(|error| tracing::warn!(%error, "tray unavailable"))
                 .ok()
         };
@@ -250,6 +250,8 @@ mod windows {
         while let Some(action) = events.recv().await {
             let result = match action {
                 TrayAction::Exit => return,
+                // The menu is disabled until WP-G4 supplies a live scheduler status source.
+                TrayAction::ToggleGameSchedulerPause => Err(legion_common::HalError::Unsupported),
                 TrayAction::Open => {
                     let desktop = desktop.clone();
                     match tokio::task::spawn_blocking(move || {
