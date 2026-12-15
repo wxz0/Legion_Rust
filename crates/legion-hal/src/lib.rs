@@ -17,6 +17,11 @@ pub const BASIC_MODES: [PerformanceMode; 3] = [
 pub trait Hardware: Send + 'static {
     fn snapshot(&self) -> Snapshot;
 
+    #[cfg(windows)]
+    fn thermal_monitor(&self) -> Option<backends::wmi::WmiHandle> {
+        None
+    }
+
     fn refresh(&mut self) -> impl Future<Output = ()> + Send;
     fn resume(&mut self) -> impl Future<Output = ()> + Send;
 

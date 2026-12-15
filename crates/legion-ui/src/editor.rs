@@ -56,7 +56,12 @@ impl Editor {
             .iter()
             .map(|&mode| ControlAction::Performance { mode })
             .collect::<Vec<_>>();
-        if snapshot.advanced.custom_power.is_some() {
+        if snapshot
+            .advanced
+            .custom_power
+            .as_ref()
+            .is_some_and(|power| !power.limits.is_empty())
+        {
             options.push(ControlAction::Device {
                 command: AdvancedAction::ActivateCustomMode,
             });

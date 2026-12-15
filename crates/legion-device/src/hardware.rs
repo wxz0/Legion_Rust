@@ -165,6 +165,14 @@ impl WindowsHardware {
 }
 
 impl Hardware for WindowsHardware {
+    fn thermal_monitor(&self) -> Option<WmiHandle> {
+        self.snapshot
+            .machine
+            .as_ref()
+            .filter(|machine| machine.drivers.lenovo_wmi == DriverStatus::Ready)
+            .map(|_| self.wmi.clone())
+    }
+
     fn snapshot(&self) -> Snapshot {
         let mut state = self.snapshot.clone();
         for feature in &self.policy.disabled {

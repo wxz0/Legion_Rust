@@ -360,6 +360,11 @@ impl<H: Hardware> LegionService<H> {
             let always_sample = *background.borrow_and_update();
             tracing::debug!(always_sample, "telemetry sampling started");
             let mut source = (!mock).then(SystemTelemetry::open);
+            let thermal = if mock {
+                None
+            } else {
+                self.hardware.lock().await.0.thermal_monitor()
+            };
             let mut ticks = interval(Duration::from_secs(1));
             ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
             let mut sample_number = 0u8;
@@ -372,15 +377,28 @@ impl<H: Hardware> LegionService<H> {
                         if !always_sample && self.state.receiver_count() == 0 {
                             break;
                         }
-                        let sample = if let Some(source) = source.as_mut() {
+                        let mut sample = if let Some(source) = source.as_mut() {
                             source.sample(always_sample || *self.gpu_clients.borrow() > 0)
                         } else {
                             Telemetry {
                                 cpu_percent: Some(21 + sample_number % 12),
+                                cpu_celsius: Some(52 + i32::from(sample_number % 7)),
+                                cpu_mhz: Some(3100 + u32::from(sample_number % 8) * 120),
                                 gpu_celsius: Some(43 + i32::from(sample_number % 5)),
+                                gpu_percent: Some(15 + sample_number % 10),
+                                gpu_mhz: Some(1440 + u32::from(sample_number % 5) * 45),
+                                fan1_rpm: Some(1700 + u32::from(sample_number % 4) * 100),
+                                fan2_rpm: Some(1600 + u32::from(sample_number % 4) * 100),
                                 battery_percent: Some(72),
                             }
                         };
+                        if let Some(thermal) = &thermal
+                            && let Ok(readings) = tokio::time::timeout(Duration::from_millis(400), thermal.thermal_readings()).await
+                        {
+                            sample.cpu_celsius = readings.cpu_celsius;
+                            sample.fan1_rpm = readings.fan1_rpm;
+                            sample.fan2_rpm = readings.fan2_rpm;
+                        }
                         self.update_telemetry(sample);
                         if always_sample && sample_number.is_multiple_of(2) {
                             self.emit(Trigger::Temperature.into());

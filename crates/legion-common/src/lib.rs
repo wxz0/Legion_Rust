@@ -65,9 +65,16 @@ pub struct PluginInfo {
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
 pub struct Telemetry {
     pub cpu_percent: Option<u8>,
+    pub cpu_celsius: Option<i32>,
+    pub cpu_mhz: Option<u32>,
     pub gpu_celsius: Option<i32>,
+    pub gpu_percent: Option<u8>,
+    pub gpu_mhz: Option<u32>,
+    pub fan1_rpm: Option<u32>,
+    pub fan2_rpm: Option<u32>,
     pub battery_percent: Option<u8>,
 }
 

@@ -52,6 +52,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn accepts_telemetry_from_an_older_agent() {
+        let reading: legion_common::Telemetry =
+            serde_json::from_str(r#"{"cpu_percent":23,"gpu_celsius":45,"battery_percent":72}"#)
+                .unwrap();
+        assert_eq!(reading.cpu_percent, Some(23));
+        assert_eq!(reading.gpu_celsius, Some(45));
+        assert_eq!(reading.cpu_mhz, None);
+        assert_eq!(reading.fan1_rpm, None);
+    }
+
+    #[test]
     fn excludes_plugin_identifiers_and_contains_report_version() {
         let state = Snapshot {
             mock: true,

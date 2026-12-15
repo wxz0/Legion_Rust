@@ -1,6 +1,6 @@
 import { Device } from "../model.slint";
 import { Theme } from "../theme/tokens.slint";
-import { Badge, Detail } from "../components/controls.slint";
+import { Action, Badge } from "../components/controls.slint";
 import { ModeSelector } from "../components/mode_selector.slint";
 import { StatCard } from "../components/stat_card.slint";
 import { LiveTable } from "../components/live_table.slint";
@@ -19,10 +19,19 @@ export component DashboardPage inherits VerticalLayout {
         if Device.rapid: Badge { label: "快充开启"; tint: Theme.positive; dot: true; }
     }
     if Device.modes.length > 0: ModeSelector {}
+    if Device.nvidia-sensors-visible && !Device.mock: HorizontalLayout {
+        alignment: start;
+        Action {
+            label: Device.gpu-poll ? "关闭独显采样" : "采样 NVIDIA 独显";
+            selected: Device.gpu-poll;
+            enabled: Device.connected;
+            activated => { Device.toggle-gpu-poll(); }
+        }
+    }
     HorizontalLayout {
         spacing: 9px;
         for entry[index] in Device.metrics: StatCard {
-            metric: entry; tint: index == 0 ? Theme.accent : entry.name == "GPU 温度" ? Theme.custom : Theme.positive;
+            metric: entry; tint: index == 0 ? Theme.accent : entry.name == "GPU" ? Theme.custom : Theme.positive;
         }
     }
     LiveTable {}

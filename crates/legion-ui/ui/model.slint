@@ -1,12 +1,12 @@
 export enum Page { dashboard, performance, gpu, battery, keyboard, automation, plugins, settings }
-export struct Metric { name: string, value: string, detail: string, fill: float }
-export struct Sample { timestamp: string, cpu: string, gpu: string, battery: string }
+export struct Info { label: string, value: string }
+export struct Metric { name: string, value: string, detail: string, fill: float, rows: [Info] }
+export struct Sample { timestamp: string, cpu: string, gpu: string, fans: string, battery: string }
 export struct Plot { cpu: string, gpu: string, battery: string }
 export struct Choice { label: string, value: int }
 export struct PowerControl { name: string, id: int, watts: int, low: int, high: int, step: int }
 export struct Curve { label: string, plot: string, points: string }
 export struct PluginRow { id: string, enabled: bool, can-enable: bool, permissions: string }
-export struct Info { label: string, value: string }
 export struct RuleRow { label: string, enabled: bool }
 export struct RuleFields { trigger: int, executable: string, celsius: int, cooldown: int }
 
@@ -39,6 +39,7 @@ export global Device {
     in property <int> brightness: -1;
     in property <[string]> keyboard-zones: ["", "", "", ""];
     in property <[Metric]> metrics;
+    in property <bool> nvidia-sensors-visible;
     in property <[Sample]> samples;
     in property <Plot> plot;
     in-out property <bool> paused;

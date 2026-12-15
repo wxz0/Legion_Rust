@@ -6,7 +6,7 @@ import { FanCurve } from "../components/fan_curve.slint";
 
 export component PerformancePage inherits VerticalLayout {
     spacing: Theme.gap;
-    Panel {
+    if Device.limits.length > 0: Panel {
         VerticalLayout {
             padding: 16px; spacing: 11px;
             HorizontalLayout {

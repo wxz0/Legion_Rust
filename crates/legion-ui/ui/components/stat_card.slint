@@ -1,6 +1,6 @@
 import { Metric } from "../model.slint";
 import { Theme } from "../theme/tokens.slint";
-import { Panel, Detail } from "controls.slint";
+import { Panel, Detail, InfoRow } from "controls.slint";
 
 export component StatCard inherits Panel {
     in property <Metric> metric;
@@ -10,10 +10,13 @@ export component StatCard inherits Panel {
         padding: 15px; spacing: 7px;
         Detail { text: root.metric.name; }
         Text { text: root.metric.value; color: Theme.primary; font-size: 25px; font-weight: 650; }
-        Rectangle {
+        if root.metric.fill >= 0: Rectangle {
             height: 3px; border-radius: 1px; background: Theme.border;
             Rectangle { x: 0; width: parent.width * root.metric.fill; height: 3px; border-radius: 1px; background: root.tint; }
         }
         Detail { text: root.metric.detail; font-size: 11px; }
+        for row in root.metric.rows: InfoRow {
+            label: row.label; value: row.value;
+        }
     }
 }

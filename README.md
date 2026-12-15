@@ -24,7 +24,7 @@ cargo run -p legion-desktop -- --mock
 在同一个 Windows 登录会话内，以管理员身份运行 `cargo run -p legion-agent`，再从普通终端运行 `cargo run -p legion-cli -- status`。
 真机写入根据运行时能力、供电和联想控制服务状态放行。
 
-普通用户可运行 `cargo run -p legion-desktop` 打开性能总览。侧栏根据设备能力显示硬件页面，可在底部切换明暗主题和打开设置。首页支持趋势图、数据表、暂停及 CSV 导出。离开首页、暂停、最小化或关闭界面都会释放桌面采样订阅。需要查看 NVIDIA GPU 温度时，在「显卡与显示」中开启独显温度采样。
+普通用户可运行 `cargo run -p legion-desktop` 打开性能总览。侧栏根据设备能力显示硬件页面，可在底部切换明暗主题和打开设置。首页支持 CPU 温度、利用率和 Windows 报告的平均频率、双风扇转速，以及 NVIDIA 独显核心温度、利用率和频率。独显遥测可在首页或「显卡与显示」手动开启。实时数据支持趋势图、数据表、暂停和 CSV 导出。离开首页、暂停、最小化或关闭界面都会释放桌面采样订阅。
 
 WMI 方法与 EnergyDrv 电池协议的参考版本为 [Lenovo Legion Toolkit ab16eb1](https://github.com/LenovoLegionToolkit-Team/LenovoLegionToolkit/tree/ab16eb1b7972eee998cd845a7ca0b2c5c5e67997)。[上游采用 GPLv3 并附带插件链接例外](https://github.com/LenovoLegionToolkit-Team/LenovoLegionToolkit/blob/ab16eb1b7972eee998cd845a7ca0b2c5c5e67997/LICENSE)。
 

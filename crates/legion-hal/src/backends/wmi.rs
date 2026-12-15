@@ -1,4 +1,4 @@
-use std::{future::pending, pin::Pin, thread, time::Duration};
+use std::{cell::OnceCell, future::pending, pin::Pin, thread, time::Duration};
 
 use futures_util::{Stream, StreamExt};
 use legion_common::{DriverStatus, HalError, HardwareEvent, PerformanceMode};
@@ -11,6 +11,9 @@ mod tuning;
 
 const GAME_ZONE: &str = "LENOVO_GAMEZONE_DATA";
 const OTHER_METHOD: &str = "LENOVO_OTHER_METHOD";
+const CPU_TEMPERATURE: u32 = 0x0504_0000;
+const FAN_1_RPM: u32 = 0x0403_0001;
+const FAN_2_RPM: u32 = 0x0403_0002;
 const SUPPORTED_POWER_MODES: u32 = 0x0007_0000;
 const CONFLICT_QUERY: &str = "SELECT Name FROM Win32_Service WHERE State <> 'Stopped' AND (Name = 'LenovoVantageService' OR Name = 'LegionZoneService' OR Name = 'LZService')";
 
@@ -20,6 +23,13 @@ type Job = Box<dyn FnOnce(&Context) + Send>;
 pub struct WmiHandle {
     jobs: mpsc::Sender<Job>,
     events: broadcast::Sender<HardwareEvent>,
+}
+
+#[derive(Default)]
+pub struct ThermalReadings {
+    pub cpu_celsius: Option<i32>,
+    pub fan1_rpm: Option<u32>,
+    pub fan2_rpm: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -74,6 +84,7 @@ impl WmiHandle {
                 let context = Context {
                     cim: WMIConnection::new().map_err(wmi_error),
                     lenovo: WMIConnection::with_namespace_path(r"ROOT\WMI").map_err(wmi_error),
+                    sensor_path: OnceCell::new(),
                 };
                 pump(context, &mut jobs, emit);
             })
@@ -91,6 +102,27 @@ impl WmiHandle {
 
     pub fn event_sender(&self) -> broadcast::Sender<HardwareEvent> {
         self.events.clone()
+    }
+
+    pub async fn thermal_readings(&self) -> ThermalReadings {
+        self.run(|context| {
+            let wmi = context.lenovo.as_ref().map_err(Clone::clone)?;
+            let path = context
+                .sensor_path
+                .get_or_init(|| path::<OtherMethod>(wmi, OTHER_METHOD).ok())
+                .as_deref()
+                .ok_or(HalError::Unsupported)?;
+            let read = |id| read_capability(wmi, path, id).ok();
+            Ok(ThermalReadings {
+                cpu_celsius: read(CPU_TEMPERATURE)
+                    .filter(|temp| (1..=125).contains(temp))
+                    .map(|temp| temp as i32),
+                fan1_rpm: read(FAN_1_RPM).filter(|rpm| *rpm <= 20_000),
+                fan2_rpm: read(FAN_2_RPM).filter(|rpm| *rpm <= 20_000),
+            })
+        })
+        .await
+        .unwrap_or_default()
     }
 
     pub async fn identify(&self) -> Result<ComputerIdentity, HalError> {
@@ -235,6 +267,7 @@ impl WmiHandle {
 struct Context {
     cim: Result<WMIConnection, HalError>,
     lenovo: Result<WMIConnection, HalError>,
+    sensor_path: OnceCell<Option<String>>,
 }
 
 #[derive(Deserialize)]

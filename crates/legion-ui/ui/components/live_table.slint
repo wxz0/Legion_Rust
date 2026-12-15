@@ -4,6 +4,7 @@ import { Panel, Detail, Heading, Action } from "controls.slint";
 
 component Cell inherits Text {
     color: Theme.muted; font-size: 12px; horizontal-stretch: 1; vertical-alignment: center;
+    wrap: word-wrap;
 }
 component Series inherits HorizontalLayout {
     in property <string> name;
@@ -66,15 +67,15 @@ export component LiveTable inherits Panel {
         }
         if root.show-table: HorizontalLayout {
             height: 25px;
-            Cell { text: "时间"; } Cell { text: "CPU 使用率"; } Cell { text: "GPU 温度"; } Cell { text: "电量"; }
+            Cell { text: "时间"; } Cell { text: "CPU"; } Cell { text: "GPU"; } Cell { text: "风扇"; } Cell { text: "电量"; }
         }
         if root.show-table && Device.samples.length == 0: Detail { text: "暂无采样记录"; }
         for sample[index] in (root.show-table ? Device.samples : []): Rectangle {
-            height: 27px;
+            height: 44px;
             background: mod(index, 2) == 0 ? Theme.window : transparent;
             HorizontalLayout {
                 Cell { text: sample.timestamp; } Cell { text: sample.cpu; }
-                Cell { text: sample.gpu; } Cell { text: sample.battery; }
+                Cell { text: sample.gpu; } Cell { text: sample.fans; } Cell { text: sample.battery; }
             }
         }
     }

@@ -38,6 +38,7 @@ impl ViewState {
         let device = window.global::<Device>();
         device.set_connected(true);
         device.set_mock(snapshot.mock);
+        device.set_nvidia_sensors_visible(snapshot.mock || snapshot.advanced.graphics.is_some());
         device.set_writable(snapshot.conflicts.as_ref().is_some_and(Vec::is_empty));
         if previous.is_none_or(|old| old.conflicts != snapshot.conflicts) {
             let warning = match &snapshot.conflicts {
@@ -95,6 +96,7 @@ impl ViewState {
         }
 
         let custom = snapshot.advanced.custom_power.as_ref();
+        let adjustable = custom.filter(|power| !power.limits.is_empty());
         let active = snapshot
             .performance_mode
             .map(mode_index)
@@ -102,7 +104,12 @@ impl ViewState {
         device.set_mode(active.unwrap_or(-1));
         if previous.is_none_or(|old| {
             old.performance_modes != snapshot.performance_modes
-                || old.advanced.custom_power.is_some() != custom.is_some()
+                || old
+                    .advanced
+                    .custom_power
+                    .as_ref()
+                    .is_some_and(|power| !power.limits.is_empty())
+                    != adjustable.is_some()
         }) {
             device.set_modes(model(
                 snapshot
@@ -110,7 +117,7 @@ impl ViewState {
                     .iter()
                     .copied()
                     .map(mode_index)
-                    .chain(custom.map(|_| 3)),
+                    .chain(adjustable.map(|_| 3)),
             ));
         }
         device.set_custom_mode(custom.is_some());
@@ -289,12 +296,18 @@ impl ViewState {
         let mut sample = state.telemetry;
         if !state.mock && !device.get_gpu_poll() {
             sample.gpu_celsius = None;
+            sample.gpu_percent = None;
+            sample.gpu_mhz = None;
         }
         let mut metrics = vec![metric(
-            "CPU 使用率",
-            "%",
-            sample.cpu_percent.map(i32::from),
-            "处理器负载",
+            "CPU",
+            reading(sample.cpu_celsius, "°C"),
+            sample.cpu_percent,
+            "温度 · Lenovo 传感器",
+            [
+                info("利用率", sample.cpu_percent, "%"),
+                info("平均频率", sample.cpu_mhz, "MHz"),
+            ],
         )];
         if state.mock
             || device.get_gpu_poll()
@@ -303,14 +316,39 @@ impl ViewState {
                 .iter()
                 .any(|row| row.sample.gpu_celsius.is_some())
         {
-            metrics.push(metric("GPU 温度", "°C", sample.gpu_celsius, "NVIDIA 独显"));
+            metrics.push(metric(
+                "GPU",
+                reading(sample.gpu_celsius, "°C"),
+                sample.gpu_percent,
+                "核心温度 · NVIDIA",
+                [
+                    info("利用率", sample.gpu_percent, "%"),
+                    info("核心频率", sample.gpu_mhz, "MHz"),
+                ],
+            ));
+        }
+        if sample.fan1_rpm.is_some()
+            || sample.fan2_rpm.is_some()
+            || self
+                .history
+                .iter()
+                .any(|row| row.sample.fan1_rpm.is_some() || row.sample.fan2_rpm.is_some())
+        {
+            metrics.push(metric(
+                "风扇",
+                reading(sample.fan1_rpm, "RPM"),
+                None,
+                "风扇 1",
+                [info("风扇 2", sample.fan2_rpm, "RPM")],
+            ));
         }
         if sample.battery_percent.is_some() || state.battery_conservation.is_some() {
             metrics.push(metric(
                 "电池电量",
-                "%",
-                sample.battery_percent.map(i32::from),
+                reading(sample.battery_percent, "%"),
+                sample.battery_percent,
                 "剩余电量",
+                [],
             ));
         }
         device.set_metrics(model(metrics));
@@ -337,8 +375,26 @@ impl ViewState {
         device.set_samples(model(self.history.iter().rev().take(12).map(|row| {
             Sample {
                 timestamp: row.time.as_str().into(),
-                cpu: reading(row.sample.cpu_percent, "%"),
-                gpu: reading(row.sample.gpu_celsius, "°C"),
+                cpu: format!(
+                    "{} · {}\n{}",
+                    reading(row.sample.cpu_celsius, "°C"),
+                    reading(row.sample.cpu_percent, "%"),
+                    reading(row.sample.cpu_mhz, "MHz")
+                )
+                .into(),
+                gpu: format!(
+                    "{} · {}\n{}",
+                    reading(row.sample.gpu_celsius, "°C"),
+                    reading(row.sample.gpu_percent, "%"),
+                    reading(row.sample.gpu_mhz, "MHz")
+                )
+                .into(),
+                fans: format!(
+                    "{}\n{}",
+                    reading(row.sample.fan1_rpm, "RPM"),
+                    reading(row.sample.fan2_rpm, "RPM")
+                )
+                .into(),
                 battery: reading(row.sample.battery_percent, "%"),
             }
         })));
@@ -350,18 +406,24 @@ impl ViewState {
     }
 
     pub fn csv(&self) -> String {
-        let mut csv = "local_timestamp,cpu_percent,gpu_celsius,battery_percent\r\n".to_owned();
+        let mut csv = "local_timestamp,cpu_percent,gpu_celsius,battery_percent,cpu_celsius,cpu_mhz,gpu_percent,gpu_mhz,fan1_rpm,fan2_rpm\r\n".to_owned();
         for row in &self.history {
             let value =
-                |number: Option<i32>| number.map_or_else(String::new, |value| value.to_string());
+                |number: Option<i64>| number.map_or_else(String::new, |value| value.to_string());
             let _ = write!(
                 csv,
-                "{}T{},{},{},{}\r\n",
+                "{}T{},{},{},{},{},{},{},{},{},{}\r\n",
                 row.date,
                 row.time,
-                value(row.sample.cpu_percent.map(i32::from)),
-                value(row.sample.gpu_celsius),
-                value(row.sample.battery_percent.map(i32::from))
+                value(row.sample.cpu_percent.map(i64::from)),
+                value(row.sample.gpu_celsius.map(i64::from)),
+                value(row.sample.battery_percent.map(i64::from)),
+                value(row.sample.cpu_celsius.map(i64::from)),
+                value(row.sample.cpu_mhz.map(i64::from)),
+                value(row.sample.gpu_percent.map(i64::from)),
+                value(row.sample.gpu_mhz.map(i64::from)),
+                value(row.sample.fan1_rpm.map(i64::from)),
+                value(row.sample.fan2_rpm.map(i64::from)),
             );
         }
         csv
@@ -396,12 +458,26 @@ pub fn model<T: Clone + 'static>(items: impl IntoIterator<Item = T>) -> ModelRc<
     ModelRc::from(Rc::new(VecModel::from_iter(items)))
 }
 
-fn metric(name: &str, unit: &str, value: Option<i32>, detail: &str) -> Metric {
+fn metric(
+    name: &str,
+    value: SharedString,
+    percent: Option<u8>,
+    detail: &str,
+    rows: impl IntoIterator<Item = Info>,
+) -> Metric {
     Metric {
         name: name.into(),
-        value: reading(value, unit),
+        value,
         detail: detail.into(),
-        fill: value.unwrap_or(0).clamp(0, 100) as f32 / 100.0,
+        fill: percent.map_or(-1.0, |value| f32::from(value.min(100)) / 100.0),
+        rows: model(rows),
+    }
+}
+
+fn info(label: &str, value: Option<impl std::fmt::Display>, unit: &str) -> Info {
+    Info {
+        label: label.into(),
+        value: reading(value, unit),
     }
 }
 
