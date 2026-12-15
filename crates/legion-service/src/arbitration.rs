@@ -6,6 +6,7 @@ use tokio::time::Instant;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ControlOrigin {
     User,
+    GameScheduler,
     Pipeline,
     Plugin(String),
 }
@@ -14,14 +15,16 @@ impl ControlOrigin {
     fn priority(&self) -> u8 {
         match self {
             Self::User => 1,
-            Self::Pipeline => 2,
-            Self::Plugin(_) => 3,
+            Self::GameScheduler => 2,
+            Self::Pipeline => 3,
+            Self::Plugin(_) => 4,
         }
     }
 
     fn duration(&self) -> Duration {
         Duration::from_secs(match self {
             Self::User => 60,
+            Self::GameScheduler => 30,
             Self::Pipeline => 12,
             Self::Plugin(_) => 30,
         })
@@ -40,6 +43,9 @@ enum Resource {
     ScreenBrightness,
     Graphics,
     Keyboard,
+    FnLock,
+    WinKeyLock,
+    TouchpadLock,
 }
 
 impl From<&ControlAction> for Resource {
@@ -69,10 +75,10 @@ impl From<&ControlAction> for Resource {
                 | AdvancedAction::ResetFanTable => Self::Performance,
                 AdvancedAction::KeyboardColor { .. }
                 | AdvancedAction::KeyboardZones { .. }
-                | AdvancedAction::KeyboardBrightness { .. }
-                | AdvancedAction::FnLock { .. }
-                | AdvancedAction::WinKeyLock { .. }
-                | AdvancedAction::TouchpadLock { .. } => Self::Keyboard,
+                | AdvancedAction::KeyboardBrightness { .. } => Self::Keyboard,
+                AdvancedAction::FnLock { .. } => Self::FnLock,
+                AdvancedAction::WinKeyLock { .. } => Self::WinKeyLock,
+                AdvancedAction::TouchpadLock { .. } => Self::TouchpadLock,
             },
         }
     }
@@ -134,6 +140,16 @@ impl Arbiter {
                 previous,
             },
         );
+    }
+
+    pub(crate) fn release_user_thermal(&mut self) {
+        if self
+            .leases
+            .get(&Resource::Performance)
+            .is_some_and(|lease| lease.origin == ControlOrigin::User)
+        {
+            self.leases.remove(&Resource::Performance);
+        }
     }
 
     pub fn next_expiry(&self) -> Option<Instant> {

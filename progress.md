@@ -102,3 +102,11 @@
 - 新增兼容 IPC v1 的可选启用受阻原因，开发版提示先安装到 Program Files 并禁用启用按钮；实际注册仍复检受保护路径和权限。旧 Agent 交互保持兼容。
 - 独立产物 `target/dev-wp5-autostart/debug`；格式检查、严格离线 Clippy、离线工作区测试与构建均通过。新增路径拒绝、协议兼容和 UI 按钮测试通过。
 - 新版 Mock 通过 IPC 回读开关 `关 → 开 → 关`。真机只读确认 `\LegionRust\LegionAgent` 未注册，`\Lenovo\LenovoNowTask` 仍为本应用已暂停。未安装或替换运行中的 Agent，未更改计划任务或硬件配置；未进入 WP6。记录：`target/dev-wp5-autostart/autostart-acceptance.txt`。
+
+## 游戏自动调度 · WP-G1
+
+- 基线：fmt 仅发现已有 telemetry.rs 格式差异；仓库离线缓存缺 i-slint-backend-testing 索引，准备检查本机缓存。
+- 已交付 WP-G1：可选兼容状态字段、来源仲裁、1500 ms 软件回声去重、外设锁取消 AC 硬限制；野兽和自定义写入仍需 AC。
+- 新增 19 项调度器测试：游戏进退、多前台/PID、倒计时、配置、Custom 回读恢复、手动接管、休眠、重启续档及电源策略等。
+- 首次离线解析缺索引，改用现有用户 Cargo 缓存，无联网、无新增第三方包；复用了锁文件中已有的 `serde_json`。基线 `telemetry.rs` 格式差异由 `cargo fmt` 修正。初次编译发现恢复方法遗漏返回值及配置辅助函数可见性，已修复。
+- 最终 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --offline --locked -- -D warnings`、`cargo test --workspace --offline --locked` 通过：85 通过、2 个既有用例按原标记忽略。未启动或替换正在运行的 Legion 程序，未做真机写入。

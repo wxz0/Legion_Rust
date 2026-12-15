@@ -1,10 +1,11 @@
 mod arbitration;
 mod automation;
+pub mod game_scheduler;
 mod presets;
 
 use legion_common::{
     AdvancedAction, AutomationRule, ControlAction, HalError, PerformanceMode, PluginInfo,
-    PowerSetting, Snapshot,
+    PowerSetting, Snapshot, game_scheduler::GameSchedulerStatus,
 };
 use legion_hal::Hardware;
 use tokio::{
@@ -15,12 +16,18 @@ use tokio::{
 use arbitration::Arbiter;
 pub use arbitration::ControlOrigin;
 pub use automation::{AutomationEvent, Pipelines};
+use game_scheduler::ManualOverrideEvent;
+#[cfg(any(windows, test))]
+use game_scheduler::SoftwareMode;
 
 pub struct LegionService<H> {
     hardware: Mutex<(H, Arbiter)>,
     state: watch::Sender<Snapshot>,
     events: broadcast::Sender<AutomationEvent>,
     lease_changed: Notify,
+    manual_overrides: broadcast::Sender<ManualOverrideEvent>,
+    #[cfg(any(windows, test))]
+    recent_software_mode: std::sync::Mutex<Option<(SoftwareMode, Instant)>>,
     #[cfg(windows)]
     monitor_requested: Notify,
     #[cfg(windows)]
@@ -46,6 +53,9 @@ impl<H: Hardware> LegionService<H> {
             state,
             events: broadcast::channel(32).0,
             lease_changed: Notify::new(),
+            manual_overrides: broadcast::channel(32).0,
+            #[cfg(any(windows, test))]
+            recent_software_mode: std::sync::Mutex::new(None),
             #[cfg(windows)]
             monitor_requested: Notify::new(),
             #[cfg(windows)]
@@ -99,6 +109,18 @@ impl<H: Hardware> LegionService<H> {
         &self,
         limits: Vec<PowerSetting>,
     ) -> Result<Snapshot, HalError> {
+        self.apply_power_preset_with_origin(ControlOrigin::User, limits)
+            .await
+    }
+
+    pub async fn apply_power_preset_with_origin(
+        &self,
+        origin: ControlOrigin,
+        limits: Vec<PowerSetting>,
+    ) -> Result<Snapshot, HalError> {
+        if !matches!(origin, ControlOrigin::User | ControlOrigin::GameScheduler) {
+            return Err(HalError::Unsupported);
+        }
         let mut controlled = self.hardware.lock().await;
         let (hardware, arbiter) = &mut *controlled;
         let before = hardware.snapshot();
@@ -115,6 +137,15 @@ impl<H: Hardware> LegionService<H> {
         };
         let mut applied = Vec::with_capacity(changes.len());
         let last = changes.last().map(|(requested, _)| *requested);
+        if let Some(requested) = last {
+            arbiter.check(
+                &ControlAction::Device {
+                    command: action(requested),
+                },
+                &origin,
+                Instant::now(),
+            )?;
+        }
         // Validation above covers the entire profile before the first write.
         for (requested, previous) in changes {
             if let Err(error) = hardware.apply_advanced(action(requested)).await {
@@ -146,10 +177,13 @@ impl<H: Hardware> LegionService<H> {
                 ControlAction::Device {
                     command: action(requested),
                 },
-                ControlOrigin::User,
+                origin.clone(),
                 &before,
                 Instant::now(),
             );
+            if origin == ControlOrigin::User {
+                let _ = self.manual_overrides.send(ManualOverrideEvent::ThermalMode);
+            }
             self.lease_changed.notify_one();
         }
         Ok(self.publish(hardware.snapshot()))
@@ -160,9 +194,9 @@ impl<H: Hardware> LegionService<H> {
         origin: ControlOrigin,
         action: ControlAction,
     ) -> Result<Snapshot, HalError> {
-        if origin != ControlOrigin::User
-            && matches!(&action, ControlAction::Device { command }
-                if matches!(command, AdvancedAction::RestartDiscreteGpu) || command.is_peripheral_lock())
+        if matches!(&action, ControlAction::Device { command }
+            if (matches!(command, AdvancedAction::RestartDiscreteGpu) && origin != ControlOrigin::User)
+                || (command.is_peripheral_lock() && !matches!(origin, ControlOrigin::User | ControlOrigin::GameScheduler)))
         {
             return Err(HalError::Unsupported);
         }
@@ -173,6 +207,7 @@ impl<H: Hardware> LegionService<H> {
         let result = write(hardware, action.clone()).await;
         let snapshot = self.publish(hardware.snapshot());
         if result.is_ok() {
+            self.record_write(&action, &origin);
             arbiter.set(action, origin, &before, Instant::now());
             self.lease_changed.notify_one();
         }
@@ -184,8 +219,9 @@ impl<H: Hardware> LegionService<H> {
         let (hardware, arbiter) = &mut *controlled;
         let restore = arbiter.release(&hardware.snapshot(), ids, Instant::now());
         for action in restore {
-            if let Err(error) = write(hardware, action).await {
-                tracing::warn!(%error, "could not restore state after plugin lease");
+            match write(hardware, action.clone()).await {
+                Ok(()) => self.record_software_mode(&action),
+                Err(error) => tracing::warn!(%error, "could not restore state after plugin lease"),
             }
         }
         self.publish(hardware.snapshot());
@@ -208,6 +244,58 @@ impl<H: Hardware> LegionService<H> {
     #[cfg(windows)]
     pub async fn refresh_controls(&self) {
         self.refresh(false).await;
+    }
+
+    pub fn game_manual_overrides(&self) -> broadcast::Receiver<ManualOverrideEvent> {
+        self.manual_overrides.subscribe()
+    }
+
+    pub fn update_game_scheduler_status(&self, status: GameSchedulerStatus) {
+        self.state.send_if_modified(|state| {
+            let extensions = state.extensions.get_or_insert_with(Default::default);
+            if extensions.game_scheduler.as_ref() == Some(&status) {
+                return false;
+            }
+            extensions.game_scheduler = Some(status);
+            true
+        });
+    }
+
+    fn record_write(&self, action: &ControlAction, origin: &ControlOrigin) {
+        self.record_software_mode(action);
+        if *origin == ControlOrigin::User
+            && let Some(event) = ManualOverrideEvent::from_action(action)
+        {
+            let _ = self.manual_overrides.send(event);
+        }
+    }
+
+    fn record_software_mode(&self, action: &ControlAction) {
+        #[cfg(any(windows, test))]
+        if let Some(mode) = SoftwareMode::from_action(action) {
+            *self.recent_software_mode.lock().unwrap() = Some((mode, Instant::now()));
+        }
+        #[cfg(not(any(windows, test)))]
+        let _ = action;
+    }
+
+    #[cfg(any(windows, test))]
+    fn is_external_thermal_change(
+        &self,
+        before: &Snapshot,
+        after: &Snapshot,
+        now: Instant,
+    ) -> bool {
+        let before = SoftwareMode::from_snapshot(before);
+        let after = SoftwareMode::from_snapshot(after);
+        let Some(after) = after.filter(|mode| Some(*mode) != before) else {
+            return false;
+        };
+        let recent = self.recent_software_mode.lock().unwrap().take();
+        !recent.is_some_and(|(target, written)| {
+            target == after
+                && now.saturating_duration_since(written) < std::time::Duration::from_millis(1500)
+        })
     }
 
     pub fn update_host_settings(&self, settings: legion_common::HostSettings) -> Snapshot {
@@ -389,18 +477,14 @@ impl<H: Hardware> LegionService<H> {
         let before = hardware.snapshot();
         hardware.refresh().await;
         let after = hardware.snapshot();
-        let changed = before.performance_mode != after.performance_mode;
-        if from_hotkey && changed {
-            let action = after.performance_mode.map_or(
-                ControlAction::Device {
-                    command: AdvancedAction::ActivateCustomMode,
-                },
-                |mode| ControlAction::Performance { mode },
-            );
-            arbiter.set(action, ControlOrigin::User, &after, Instant::now());
+        let now = Instant::now();
+        let external = from_hotkey && self.is_external_thermal_change(&before, &after, now);
+        if external && let Some(mode) = SoftwareMode::from_snapshot(&after) {
+            arbiter.set(mode.action(), ControlOrigin::User, &after, now);
+            let _ = self.manual_overrides.send(ManualOverrideEvent::ThermalMode);
         }
         self.publish(after);
-        changed
+        external
     }
 
     pub fn set_background_sampling(&self, enabled: bool) {

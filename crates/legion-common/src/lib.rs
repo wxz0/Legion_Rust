@@ -1,3 +1,5 @@
+pub mod game_scheduler;
+
 use serde::{Deserialize, Serialize};
 
 mod automation;
@@ -60,6 +62,8 @@ pub struct Extensions {
     pub plugin_log: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_settings: Option<HostSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_scheduler: Option<game_scheduler::GameSchedulerStatus>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

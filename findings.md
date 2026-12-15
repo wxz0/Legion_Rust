@@ -105,3 +105,9 @@
 
 - 82WM 上 `C:\Program Files\LegionRust\LegionAgent.exe` 不存在，任务计划程序没有 `\LegionRust\LegionAgent`，当前 UI 来自 `target/dev-wp5-startup/debug`。前轮同场景真机日志确认受保护路径检查拒绝开发版；本轮未重发启用写入请求。
 - 原先读取任务状态不检查启用资格，导致开发版可以点击启用但只看到通用操作失败。现在任务状态和启用受阻原因分别返回，共用同一安全检查，写入时仍复检。联想自启是独立操作，本轮只读回 `LenovoNowTask` 仍由本应用暂停。
+
+## 游戏自动调度 · WP-G1
+
+- 当前分支含既有未提交的 Instant Boot/遥测/UI 改动；仅叠加 WP-G1，不回退既有内容。
+- 状态机验收使用 `MockHardware` 与可控时钟/电源；第一阶段不启用 Agent 驱动循环，不调用实际内存清理、弹窗或游戏探测。
+- `game_session.json` 先写入调度目标，再确认回读；恢复时比较当前状态与本会话记录，手动覆盖优先。

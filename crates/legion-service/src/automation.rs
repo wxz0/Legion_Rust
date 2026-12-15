@@ -264,6 +264,14 @@ fn reject_redirected_path(path: &Path) -> io::Result<()> {
 }
 
 fn write_config(path: &Path, contents: &[u8]) -> io::Result<()> {
+    write_atomic_file(path, contents, reject_redirected_path)
+}
+
+pub(crate) fn write_atomic_file(
+    path: &Path,
+    contents: &[u8],
+    check_path: fn(&Path) -> io::Result<()>,
+) -> io::Result<()> {
     use std::fs::{self, OpenOptions};
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -271,11 +279,12 @@ fn write_config(path: &Path, contents: &[u8]) -> io::Result<()> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    reject_redirected_path(path)?;
+    check_path(path)?;
     fs::create_dir_all(dir)?;
+    check_path(path)?;
     let (temp, mut file) = loop {
         let candidate = dir.join(format!(
-            ".legion-automation-{}-{}.tmp",
+            ".legion-config-{}-{}.tmp",
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
@@ -292,7 +301,7 @@ fn write_config(path: &Path, contents: &[u8]) -> io::Result<()> {
     let written = file.write_all(contents).and_then(|()| file.sync_all());
     drop(file);
     let result = written.and_then(|()| {
-        reject_redirected_path(path)?;
+        check_path(path)?;
         fs::rename(&temp, path)
     });
     if result.is_err() {

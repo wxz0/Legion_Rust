@@ -226,6 +226,10 @@ impl WindowsHardware {
         if power_status()?.ACLineStatus != 1 {
             return Err(HalError::RequiresAc);
         }
+        self.check_tuning_conflicts_only().await
+    }
+
+    async fn check_tuning_conflicts_only(&self) -> Result<(), HalError> {
         if !self
             .wmi
             .tuning_conflicts()
@@ -602,7 +606,7 @@ impl Hardware for WindowsHardware {
             AdvancedAction::FnLock { enabled }
             | AdvancedAction::WinKeyLock { enabled }
             | AdvancedAction::TouchpadLock { enabled } => {
-                self.check_power_setting_write().await?;
+                self.check_tuning_conflicts_only().await?;
                 let result = match action {
                     AdvancedAction::FnLock { .. } => self.peripheral_locks.set_fn(enabled).await,
                     AdvancedAction::WinKeyLock { .. } => {

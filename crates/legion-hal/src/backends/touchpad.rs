@@ -71,9 +71,6 @@ pub fn set_locked(target: bool) -> Result<bool, HalError> {
     if locked()? == target {
         return Ok(target);
     }
-    if super::power::power_status()?.ACLineStatus != 1 {
-        return Err(HalError::RequiresAc);
-    }
     verify_desktop()?;
     if [VK_CONTROL, VK_LWIN, VK_RWIN, VK_SHIFT, VK_MENU, VK_F24]
         .into_iter()
