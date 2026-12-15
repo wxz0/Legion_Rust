@@ -1,16 +1,103 @@
 use std::{ffi::OsStr, io, mem::size_of_val, os::windows::ffi::OsStrExt, ptr::null_mut};
 
+use legion_common::PowerPreset;
 use windows_sys::Win32::{
-    Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS},
-    System::Registry::{
-        HKEY_CURRENT_USER, REG_DWORD, REG_SZ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegCloseKey,
-        RegCreateKeyW, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
+    Foundation::{
+        CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0,
+        WAIT_TIMEOUT,
+    },
+    System::{
+        Registry::{
+            HKEY_CURRENT_USER, REG_BINARY, REG_DWORD, REG_SZ, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD,
+            RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyW, RegDeleteKeyValueW, RegGetValueW,
+            RegSetKeyValueW,
+        },
+        Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject},
     },
 };
 
 const PREFS: &str = r"Software\LegionRust";
 const PERSONALIZE: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const PRESET_BYTES: usize = 32 * 1024;
+
+pub fn power_presets() -> io::Result<Vec<PowerPreset>> {
+    let mut data = vec![0u8; PRESET_BYTES];
+    let mut size = data.len() as u32;
+    // RegGetValueW writes at most size bytes to the provided binary buffer.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            wide(PREFS).as_ptr(),
+            wide("PowerPresets").as_ptr(),
+            RRF_RT_REG_BINARY,
+            null_mut(),
+            data.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(Vec::new());
+    }
+    check(status)?;
+    serde_json::from_slice(&data[..size as usize]).map_err(io::Error::other)
+}
+
+pub fn edit_power_presets(
+    edit: impl FnOnce(&mut Vec<PowerPreset>),
+) -> io::Result<Vec<PowerPreset>> {
+    let _guard = PresetLock::acquire()?;
+    let mut presets = power_presets()?;
+    edit(&mut presets);
+    let bytes = serde_json::to_vec(&presets).map_err(io::Error::other)?;
+    if bytes.len() > PRESET_BYTES {
+        return Err(io::Error::other("power preset storage is full"));
+    }
+    set_value(PREFS, "PowerPresets", REG_BINARY, &bytes)?;
+    Ok(presets)
+}
+
+struct PresetLock(HANDLE);
+
+impl PresetLock {
+    fn acquire() -> io::Result<Self> {
+        // A session-local mutex serializes changes from multiple desktop windows.
+        let handle = unsafe {
+            CreateMutexW(
+                std::ptr::null(),
+                0,
+                wide(r"Local\LegionRust.PowerPresets").as_ptr(),
+            )
+        };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let result = unsafe { WaitForSingleObject(handle, 500) };
+        if matches!(result, WAIT_OBJECT_0 | WAIT_ABANDONED) {
+            return Ok(Self(handle));
+        }
+        let error = if result == WAIT_TIMEOUT {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "another window is saving presets",
+            )
+        } else {
+            io::Error::last_os_error()
+        };
+        unsafe { CloseHandle(handle) };
+        Err(error)
+    }
+}
+
+impl Drop for PresetLock {
+    fn drop(&mut self) {
+        // The UI thread owns the mutex and closes its reference after writing.
+        unsafe {
+            ReleaseMutex(self.0);
+            CloseHandle(self.0);
+        }
+    }
+}
 
 pub fn theme() -> i32 {
     dword(PREFS, "Theme")

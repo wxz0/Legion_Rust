@@ -178,23 +178,32 @@ impl ViewState {
         }
         device.set_conservation_supported(snapshot.battery_conservation.is_some());
         device.set_conservation(snapshot.battery_conservation.unwrap_or(false));
+        device.set_rapid_supported(snapshot.advanced.rapid_charge.is_some());
+        device.set_rapid(snapshot.advanced.rapid_charge.unwrap_or(false));
+        let preset_target = crate::presets::target(&snapshot);
+        if previous.and_then(crate::presets::target) != preset_target {
+            crate::presets::refresh(&device, preset_target.as_deref());
+        }
         device.set_keyboard(match snapshot.advanced.keyboard {
             Some(KeyboardKind::FourZone) => 1,
             Some(KeyboardKind::Spectrum) => 2,
             None => 0,
         });
         device.set_brightness(snapshot.advanced.keyboard_brightness.map_or(-1, i32::from));
-        if previous
-            .is_none_or(|old| old.advanced.keyboard_color != snapshot.advanced.keyboard_color)
-        {
-            device.set_keyboard_color(
-                snapshot
-                    .advanced
-                    .keyboard_color
-                    .map(|color| format!("#{:02X}{:02X}{:02X}", color.red, color.green, color.blue))
-                    .unwrap_or_default()
-                    .into(),
-            );
+        if previous.is_none_or(|old| {
+            old.advanced.keyboard_zones != snapshot.advanced.keyboard_zones
+                || old.advanced.keyboard_color != snapshot.advanced.keyboard_color
+        }) {
+            let colors = snapshot
+                .advanced
+                .keyboard_zones
+                .or_else(|| snapshot.advanced.keyboard_color.map(|color| [color; 4]));
+            device.set_keyboard_zones(model((0..4).map(|index| {
+                colors.map_or_else(SharedString::default, |colors| {
+                    let color = colors[index];
+                    format!("#{:02X}{:02X}{:02X}", color.red, color.green, color.blue).into()
+                })
+            })));
         }
         if previous.is_none_or(|old| {
             old.extensions != snapshot.extensions || old.active_plugins != snapshot.active_plugins
@@ -244,7 +253,9 @@ impl ViewState {
             Page::Gpu if device.get_graphics() < 0 && device.get_refresh() == 0 => {
                 device.set_page(Page::Dashboard)
             }
-            Page::Battery if !device.get_conservation_supported() => {
+            Page::Battery
+                if !device.get_conservation_supported() && !device.get_rapid_supported() =>
+            {
                 device.set_page(Page::Dashboard)
             }
             Page::Keyboard if device.get_keyboard() == 0 => device.set_page(Page::Dashboard),

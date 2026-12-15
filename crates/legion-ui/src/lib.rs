@@ -2,6 +2,7 @@
 
 mod bindings;
 mod editor;
+mod presets;
 #[cfg(all(test, debug_assertions))]
 mod tests;
 mod window;

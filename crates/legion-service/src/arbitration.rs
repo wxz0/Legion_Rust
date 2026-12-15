@@ -45,10 +45,12 @@ impl From<&ControlAction> for Resource {
             ControlAction::Device { command } => match command {
                 AdvancedAction::RefreshRate { .. } => Self::Display,
                 AdvancedAction::GraphicsMode { .. } => Self::Graphics,
+                AdvancedAction::RapidCharge { .. } => Self::Battery,
                 AdvancedAction::ActivateCustomMode | AdvancedAction::PowerLimit { .. } => {
                     Self::Performance
                 }
                 AdvancedAction::KeyboardColor { .. }
+                | AdvancedAction::KeyboardZones { .. }
                 | AdvancedAction::KeyboardBrightness { .. } => Self::Keyboard,
             },
         }

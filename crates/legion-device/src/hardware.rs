@@ -90,6 +90,11 @@ impl WindowsHardware {
         }
         let mut advanced = AdvancedState {
             display: display::status().ok(),
+            rapid_charge: if battery.is_some() {
+                rapid_charge().await
+            } else {
+                None
+            },
             ..AdvancedState::default()
         };
         if lenovo {
@@ -168,7 +173,10 @@ impl Hardware for WindowsHardware {
                     state.performance_modes.clear();
                     state.performance_mode = None;
                 }
-                Feature::BatteryConservation => state.battery_conservation = None,
+                Feature::BatteryConservation => {
+                    state.battery_conservation = None;
+                    state.advanced.rapid_charge = None;
+                }
                 Feature::CustomPower => state.advanced.custom_power = None,
                 Feature::CustomFanCurve => {
                     if let Some(mode) = state.advanced.custom_power.as_mut() {
@@ -181,6 +189,7 @@ impl Hardware for WindowsHardware {
                     state.advanced.keyboard = None;
                     state.advanced.keyboard_brightness = None;
                     state.advanced.keyboard_color = None;
+                    state.advanced.keyboard_zones = None;
                 }
             }
         }
@@ -200,6 +209,7 @@ impl Hardware for WindowsHardware {
         }
         if let Some(battery) = &self.battery {
             self.snapshot.battery_conservation = battery.get_state().await.ok();
+            self.snapshot.advanced.rapid_charge = rapid_charge().await;
         }
         self.snapshot.advanced.display = display::status().ok();
         if self.snapshot.advanced.custom_power.is_some()
@@ -297,34 +307,45 @@ impl Hardware for WindowsHardware {
         }
         self.check_conflicts().await?;
         let battery = self.battery.as_ref().ok_or(HalError::Unsupported)?;
-        match battery.set_state(enabled).await {
-            Ok(state) => {
-                self.snapshot.battery_conservation = Some(state);
-                Ok(())
-            }
-            Err(error) => {
-                self.snapshot.battery_conservation = battery.get_state().await.ok();
-                Err(error)
-            }
-        }
+        let result = battery.set_state(enabled).await;
+        self.snapshot.battery_conservation = match &result {
+            Ok(state) => Some(*state),
+            Err(_) => battery.get_state().await.ok(),
+        };
+        self.snapshot.advanced.rapid_charge = rapid_charge().await;
+        result.map(|_| ())
     }
 
     async fn apply_advanced(&mut self, action: AdvancedAction) -> Result<(), HalError> {
         let feature = match &action {
             AdvancedAction::RefreshRate { .. } => Feature::DisplayRefresh,
             AdvancedAction::GraphicsMode { .. } => Feature::GraphicsMode,
+            AdvancedAction::RapidCharge { .. } => Feature::BatteryConservation,
             AdvancedAction::ActivateCustomMode | AdvancedAction::PowerLimit { .. } => {
                 Feature::CustomPower
             }
-            AdvancedAction::KeyboardColor { .. } | AdvancedAction::KeyboardBrightness { .. } => {
-                Feature::KeyboardRgb
-            }
+            AdvancedAction::KeyboardColor { .. }
+            | AdvancedAction::KeyboardZones { .. }
+            | AdvancedAction::KeyboardBrightness { .. } => Feature::KeyboardRgb,
         };
         if self.policy.disabled.contains(&feature) {
             return Err(HalError::Unsupported);
         }
         self.check_conflicts().await?;
         match action {
+            AdvancedAction::RapidCharge { enabled } => {
+                if self.snapshot.advanced.rapid_charge.is_none() {
+                    return Err(HalError::Unsupported);
+                }
+                let result = run_blocking(move || {
+                    EnergyDriver::open()?.set_rapid_charge(enabled).map(|_| ())
+                })
+                .await;
+                let battery = self.battery.as_ref().ok_or(HalError::Unsupported)?;
+                self.snapshot.battery_conservation = battery.get_state().await.ok();
+                self.snapshot.advanced.rapid_charge = rapid_charge().await;
+                result
+            }
             AdvancedAction::RefreshRate { hz } => {
                 let result = display::set_refresh_rate(hz);
                 self.snapshot.advanced.display = display::status().ok();
@@ -361,8 +382,9 @@ impl Hardware for WindowsHardware {
                 }
                 result
             }
-            AdvancedAction::KeyboardColor { color } => {
-                if self.snapshot.advanced.keyboard.is_none() {
+            action @ (AdvancedAction::KeyboardColor { .. }
+            | AdvancedAction::KeyboardZones { .. }) => {
+                if self.snapshot.advanced.keyboard != Some(legion_common::KeyboardKind::FourZone) {
                     return Err(HalError::Unsupported);
                 }
                 let level = self
@@ -371,8 +393,20 @@ impl Hardware for WindowsHardware {
                     .keyboard_brightness
                     .unwrap_or(1)
                     .clamp(1, 2);
-                run_blocking(move || keyboard::set_color(color, level)).await?;
-                self.snapshot.advanced.keyboard_color = Some(color);
+                let (colors, uniform) = match action {
+                    AdvancedAction::KeyboardColor { color } => ([color; 4], Some(color)),
+                    AdvancedAction::KeyboardZones { colors } => (
+                        colors,
+                        colors
+                            .iter()
+                            .all(|color| *color == colors[0])
+                            .then_some(colors[0]),
+                    ),
+                    _ => unreachable!(),
+                };
+                run_blocking(move || keyboard::set_zones(colors, level)).await?;
+                self.snapshot.advanced.keyboard_color = uniform;
+                self.snapshot.advanced.keyboard_zones = Some(colors);
                 self.snapshot.advanced.keyboard_brightness = Some(level);
                 Ok(())
             }
@@ -380,13 +414,26 @@ impl Hardware for WindowsHardware {
                 if self.snapshot.advanced.keyboard.is_none() {
                     return Err(HalError::Unsupported);
                 }
-                let color = self.snapshot.advanced.keyboard_color;
-                run_blocking(move || keyboard::set_brightness(level, color)).await?;
+                let colors = self.snapshot.advanced.keyboard_zones;
+                run_blocking(move || keyboard::set_brightness(level, colors)).await?;
                 self.snapshot.advanced.keyboard_brightness = Some(level);
                 Ok(())
             }
         }
     }
+}
+
+async fn rapid_charge() -> Option<bool> {
+    tokio::task::spawn_blocking(|| {
+        EnergyDriver::open()
+            .ok()?
+            .charge_modes()
+            .ok()
+            .map(|(_, rapid)| rapid)
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 async fn run_blocking(

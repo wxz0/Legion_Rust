@@ -1,4 +1,4 @@
-import { Slider } from "std-widgets.slint";
+import { ComboBox, LineEdit, Slider } from "std-widgets.slint";
 import { Device } from "../model.slint";
 import { Theme } from "../theme/tokens.slint";
 import { Action, Detail, Heading, Panel } from "../components/controls.slint";
@@ -34,6 +34,30 @@ export component PerformancePage inherits VerticalLayout {
                         label: "应用"; enabled: setting.enabled && setting.value != limit.watts;
                         activated => { Device.set-power(limit.id, round(setting.value)); }
                     }
+                }
+            }
+        }
+    }
+    if Device.presets-supported: Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 10px;
+            Heading { text: "功耗预设"; }
+            if Device.power-presets.length > 0: HorizontalLayout {
+                spacing: 8px;
+                preset := ComboBox { model: Device.power-presets; current-index: 0; accessible-label: "功耗预设"; }
+                Action {
+                    label: "应用预设";
+                    enabled: Device.mode == 3 && Device.connected && Device.writable && !Device.busy && preset.current-index >= 0;
+                    activated => { Device.apply-preset(preset.current-value); }
+                }
+                Action { label: "删除预设"; enabled: preset.current-index >= 0; activated => { Device.delete-preset(preset.current-value); } }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                name := LineEdit { placeholder-text: "预设名称"; accessible-label: "预设名称"; }
+                Action {
+                    label: "保存当前功耗"; enabled: Device.connected && !Device.busy && name.text != "";
+                    activated => { Device.save-preset(name.text); }
                 }
             }
         }

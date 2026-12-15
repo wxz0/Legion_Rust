@@ -1,7 +1,19 @@
-import { LineEdit } from "std-widgets.slint";
+import { LineEdit, Slider } from "std-widgets.slint";
 import { Device } from "../model.slint";
 import { Theme } from "../theme/tokens.slint";
 import { Action, Detail, Heading, Panel } from "../components/controls.slint";
+
+component Zone inherits VerticalLayout {
+    in property <string> label;
+    in property <string> color-value;
+    out property <string> text: input.text;
+    spacing: 6px;
+    Detail { text: root.label; }
+    input := LineEdit {
+        text: root.color-value; placeholder-text: "#80C8FF";
+        enabled: Device.writable && !Device.busy; accessible-label: root.label;
+    }
+}
 
 export component KeyboardPage inherits VerticalLayout {
     spacing: Theme.gap;
@@ -9,16 +21,20 @@ export component KeyboardPage inherits VerticalLayout {
         VerticalLayout {
             padding: 16px; spacing: 10px;
             Heading { text: "四区 RGB"; }
-            Detail { text: "将同一静态颜色应用到四个区域。"; }
+            Detail { text: "从左至右输入各区的静态颜色。"; }
             HorizontalLayout {
-                spacing: 8px; alignment: start;
-                field := LineEdit {
-                    text: Device.keyboard-color; placeholder-text: "#80C8FF"; width: 128px;
-                    enabled: Device.writable && !Device.busy; accessible-label: "键盘颜色";
-                }
+                spacing: 8px;
+                zone-a := Zone { label: "区域 1"; color-value: Device.keyboard-zones[0]; }
+                zone-b := Zone { label: "区域 2"; color-value: Device.keyboard-zones[1]; }
+                zone-c := Zone { label: "区域 3"; color-value: Device.keyboard-zones[2]; }
+                zone-d := Zone { label: "区域 4"; color-value: Device.keyboard-zones[3]; }
+            }
+            HorizontalLayout {
+                alignment: start;
                 Action {
-                    label: "应用颜色"; enabled: field.enabled && field.text != "";
-                    activated => { Device.set-color(field.text); }
+                    label: "应用颜色"; enabled: Device.writable && !Device.busy
+                        && zone-a.text != "" && zone-b.text != "" && zone-c.text != "" && zone-d.text != "";
+                    activated => { Device.set-zones(zone-a.text, zone-b.text, zone-c.text, zone-d.text); }
                 }
             }
         }
@@ -27,7 +43,16 @@ export component KeyboardPage inherits VerticalLayout {
         VerticalLayout {
             padding: 16px; spacing: 10px;
             Heading { text: "键盘背光亮度"; }
-            HorizontalLayout {
+            if Device.keyboard == 2: HorizontalLayout {
+                spacing: 8px;
+                level := Slider { minimum: 0; maximum: 9; step: 1; value: Device.brightness; enabled: Device.writable && !Device.busy; }
+                Detail { text: round(level.value) + " / 9"; vertical-alignment: center; }
+                Action {
+                    label: "应用亮度"; enabled: level.enabled && round(level.value) != Device.brightness;
+                    activated => { Device.set-brightness(round(level.value)); }
+                }
+            }
+            if Device.keyboard == 1: HorizontalLayout {
                 spacing: 8px; alignment: start;
                 for level in 3: Action {
                     label: level == 0 ? "关闭" : level == 1 ? "低" : "高";

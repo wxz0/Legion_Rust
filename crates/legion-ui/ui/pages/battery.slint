@@ -1,17 +1,36 @@
 import { Device } from "../model.slint";
+import { Theme } from "../theme/tokens.slint";
 import { Action, Detail, Heading, Panel } from "../components/controls.slint";
 
-export component BatteryPage inherits Panel {
-    VerticalLayout {
-        padding: 16px; spacing: 10px;
-        Heading { text: "电池养护"; }
-        Detail { text: Device.conservation ? "养护已开启，固件限制最高充电量。" : "养护已关闭，电池按常规方式充电。"; }
-        HorizontalLayout {
-            alignment: start;
-            Action {
-                label: Device.conservation ? "关闭养护" : "开启养护";
-                selected: Device.conservation; enabled: Device.writable && !Device.busy;
-                activated => { Device.set-conservation(!Device.conservation); }
+export component BatteryPage inherits VerticalLayout {
+    spacing: Theme.gap;
+    if Device.conservation-supported: Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 10px;
+            Heading { text: "电池养护"; }
+            Detail { text: Device.conservation ? "养护已开启，固件限制最高充电量。" : "养护已关闭，电池按常规方式充电。"; }
+            HorizontalLayout {
+                alignment: start;
+                Action {
+                    label: Device.conservation ? "关闭养护" : "开启养护";
+                    selected: Device.conservation; enabled: Device.writable && !Device.busy;
+                    activated => { Device.set-conservation(!Device.conservation); }
+                }
+            }
+        }
+    }
+    if Device.rapid-supported: Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 10px;
+            Heading { text: "快速充电"; }
+            Detail { text: "开启快充将同时关闭电池养护。"; }
+            HorizontalLayout {
+                alignment: start;
+                Action {
+                    label: Device.rapid ? "关闭快充" : "开启快充";
+                    selected: Device.rapid; enabled: Device.writable && !Device.busy;
+                    activated => { Device.set-rapid(!Device.rapid); }
+                }
             }
         }
     }

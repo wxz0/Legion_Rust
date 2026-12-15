@@ -85,6 +85,8 @@ impl Default for MockHardware {
                 keyboard: Some(KeyboardKind::FourZone),
                 keyboard_color: None,
                 keyboard_brightness: Some(1),
+                keyboard_zones: None,
+                rapid_charge: Some(false),
             },
         }
     }
@@ -125,6 +127,9 @@ impl Hardware for MockHardware {
 
     async fn set_battery_conservation(&mut self, enabled: bool) -> Result<(), HalError> {
         self.conservation = enabled;
+        if enabled {
+            self.advanced.rapid_charge = Some(false);
+        }
         Ok(())
     }
 
@@ -161,11 +166,27 @@ impl Hardware for MockHardware {
                     setting.watts = watts;
                 }
             }
-            AdvancedAction::KeyboardColor { color } => self.advanced.keyboard_color = Some(color),
+            AdvancedAction::KeyboardColor { color } => {
+                self.advanced.keyboard_color = Some(color);
+                self.advanced.keyboard_zones = Some([color; 4]);
+            }
+            AdvancedAction::KeyboardZones { colors } => {
+                self.advanced.keyboard_color = colors
+                    .iter()
+                    .all(|color| *color == colors[0])
+                    .then_some(colors[0]);
+                self.advanced.keyboard_zones = Some(colors);
+            }
             AdvancedAction::KeyboardBrightness { level } if level <= 2 => {
                 self.advanced.keyboard_brightness = Some(level)
             }
             AdvancedAction::KeyboardBrightness { .. } => return Err(HalError::InvalidValue),
+            AdvancedAction::RapidCharge { enabled } => {
+                self.advanced.rapid_charge = Some(enabled);
+                if enabled {
+                    self.conservation = false;
+                }
+            }
         }
         Ok(())
     }

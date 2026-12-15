@@ -30,16 +30,20 @@ pub fn detect() -> Result<(KeyboardKind, Option<u8>), HalError> {
 }
 
 pub fn set_color(color: Color, brightness: u8) -> Result<(), HalError> {
+    set_zones([color; 4], brightness)
+}
+
+pub fn set_zones(colors: [Color; 4], brightness: u8) -> Result<(), HalError> {
     let (device, kind) = open()?;
     if kind != KeyboardKind::FourZone {
         return Err(HalError::Unsupported);
     }
     device
-        .send_feature_report(&four_zone_color([color; 4], brightness)?)
+        .send_feature_report(&four_zone_color(colors, brightness)?)
         .map_err(hid_error)
 }
 
-pub fn set_brightness(level: u8, color: Option<Color>) -> Result<(), HalError> {
+pub fn set_brightness(level: u8, colors: Option<[Color; 4]>) -> Result<(), HalError> {
     let (device, kind) = open()?;
     match kind {
         KeyboardKind::Spectrum if level <= 9 => {
@@ -57,9 +61,9 @@ pub fn set_brightness(level: u8, color: Option<Color>) -> Result<(), HalError> {
             ))
         }
         KeyboardKind::FourZone => {
-            let color = color.ok_or(HalError::Unsupported)?;
+            let colors = colors.ok_or(HalError::Unsupported)?;
             device
-                .send_feature_report(&four_zone_color([color; 4], level)?)
+                .send_feature_report(&four_zone_color(colors, level)?)
                 .map_err(hid_error)
         }
         _ => Err(HalError::InvalidValue),

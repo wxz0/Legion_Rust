@@ -33,6 +33,7 @@ mod windows {
                     self.service.set_battery_conservation(enabled).await
                 }
                 Call::Apply(action) => self.service.apply_advanced(action).await,
+                Call::ApplyPowerPreset { limits } => self.service.apply_power_preset(limits).await,
                 Call::ReplaceAutomation { revision, rules } => {
                     let next = Pipelines::from_rules(rules).map_err(|error| {
                         tracing::warn!(%error, "invalid automation update");

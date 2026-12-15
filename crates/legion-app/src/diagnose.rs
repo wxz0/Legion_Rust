@@ -31,6 +31,7 @@ pub fn report(snapshot: &Snapshot) -> Value {
         "capabilities": {
             "performance_modes": snapshot.performance_modes,
             "battery_conservation": snapshot.battery_conservation.is_some(),
+            "rapid_charge": snapshot.advanced.rapid_charge.is_some(),
             "display": snapshot.advanced.display,
             "graphics_mode": snapshot.advanced.graphics,
             "custom_power": snapshot.advanced.custom_power,
@@ -39,6 +40,7 @@ pub fn report(snapshot: &Snapshot) -> Value {
         "state": {
             "performance_mode": snapshot.performance_mode,
             "battery_conservation": snapshot.battery_conservation,
+            "rapid_charge": snapshot.advanced.rapid_charge,
             "conflicting_services": snapshot.conflicts,
         },
         "findings": findings,

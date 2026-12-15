@@ -1,4 +1,6 @@
-use legion_common::{AdvancedAction, AutomationRule, HalError, PerformanceMode, Snapshot};
+use legion_common::{
+    AdvancedAction, AutomationRule, HalError, PerformanceMode, PowerSetting, Snapshot,
+};
 use serde::{Deserialize, Serialize};
 
 pub const VERSION: u16 = 1;
@@ -36,6 +38,8 @@ pub enum Call {
         revision: u32,
         rules: Vec<AutomationRule>,
     },
+    #[serde(rename = "performance.apply_preset")]
+    ApplyPowerPreset { limits: Vec<PowerSetting> },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

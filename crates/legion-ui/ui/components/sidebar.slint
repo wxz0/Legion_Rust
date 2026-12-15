@@ -67,7 +67,7 @@ export component Sidebar inherits Rectangle {
         overview := Nav { page: Page.dashboard; symbol: "\u{E9D9}"; icon-only: root.collapsed; }
         performance := Nav { page: Page.performance; symbol: "\u{E9E9}"; icon-only: root.collapsed; visible: Device.custom-mode; }
         gpu := Nav { page: Page.gpu; symbol: "\u{E7F4}"; icon-only: root.collapsed; visible: Device.graphics >= 0 || Device.refresh > 0; }
-        battery := Nav { page: Page.battery; symbol: "\u{E8BE}"; icon-only: root.collapsed; visible: Device.conservation-supported; }
+        battery := Nav { page: Page.battery; symbol: "\u{E8BE}"; icon-only: root.collapsed; visible: Device.conservation-supported || Device.rapid-supported; }
         keyboard := Nav { page: Page.keyboard; symbol: "\u{E765}"; icon-only: root.collapsed; visible: Device.keyboard > 0; }
         automation := Nav { page: Page.automation; symbol: "\u{EC7A}"; icon-only: root.collapsed; }
         plugins := Nav { page: Page.plugins; symbol: "\u{E8F1}"; icon-only: root.collapsed; }

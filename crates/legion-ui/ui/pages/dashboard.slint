@@ -7,7 +7,7 @@ import { LiveTable } from "../components/live_table.slint";
 
 export component DashboardPage inherits VerticalLayout {
     spacing: Theme.gap;
-    if Device.conservation-supported || Device.graphics >= 0: HorizontalLayout {
+    if Device.conservation-supported || Device.rapid || Device.graphics >= 0: HorizontalLayout {
         spacing: 7px; alignment: start;
         if Device.conservation-supported: Badge {
             label: Device.conservation ? "电池养护开启" : "电池养护关闭";
@@ -16,6 +16,7 @@ export component DashboardPage inherits VerticalLayout {
         if Device.graphics >= 0: Badge {
             label: Device.graphics == 1 ? "独显直连" : "混合显卡"; dot: true;
         }
+        if Device.rapid: Badge { label: "快充开启"; tint: Theme.positive; dot: true; }
     }
     if Device.modes.length > 0: ModeSelector {}
     HorizontalLayout {

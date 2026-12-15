@@ -326,7 +326,14 @@ fn action_label(action: &ControlAction) -> SharedString {
                 color.red, color.green, color.blue
             )
             .into(),
+            AdvancedAction::KeyboardZones { .. } => "设置四区键盘颜色".into(),
             AdvancedAction::KeyboardBrightness { level } => format!("键盘亮度 {level}").into(),
+            AdvancedAction::RapidCharge { enabled } => if *enabled {
+                "开启快速充电"
+            } else {
+                "关闭快速充电"
+            }
+            .into(),
         },
     }
 }

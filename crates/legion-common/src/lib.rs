@@ -79,6 +79,10 @@ pub struct AdvancedState {
     pub keyboard: Option<KeyboardKind>,
     pub keyboard_color: Option<Color>,
     pub keyboard_brightness: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyboard_zones: Option<[Color; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rapid_charge: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -107,6 +111,19 @@ pub enum PowerLimit {
     CpuPl1,
     CpuPl2,
     GpuTgp,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PowerSetting {
+    pub limit: PowerLimit,
+    pub watts: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PowerPreset {
+    pub device: String,
+    pub name: String,
+    pub limits: Vec<PowerSetting>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -167,7 +184,9 @@ pub enum AdvancedAction {
     ActivateCustomMode,
     PowerLimit { limit: PowerLimit, watts: u32 },
     KeyboardColor { color: Color },
+    KeyboardZones { colors: [Color; 4] },
     KeyboardBrightness { level: u8 },
+    RapidCharge { enabled: bool },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -1,8 +1,10 @@
 mod arbitration;
 mod automation;
+mod presets;
 
 use legion_common::{
-    AdvancedAction, AutomationRule, ControlAction, HalError, PerformanceMode, PluginInfo, Snapshot,
+    AdvancedAction, AutomationRule, ControlAction, HalError, PerformanceMode, PluginInfo,
+    PowerSetting, Snapshot,
 };
 use legion_hal::Hardware;
 use tokio::{
@@ -91,6 +93,66 @@ impl<H: Hardware> LegionService<H> {
             ControlAction::Device { command: action },
         )
         .await
+    }
+
+    pub async fn apply_power_preset(
+        &self,
+        limits: Vec<PowerSetting>,
+    ) -> Result<Snapshot, HalError> {
+        let mut controlled = self.hardware.lock().await;
+        let (hardware, arbiter) = &mut *controlled;
+        let before = hardware.snapshot();
+        let active = before
+            .advanced
+            .custom_power
+            .as_ref()
+            .filter(|power| power.active)
+            .ok_or(HalError::Unsupported)?;
+        let changes = presets::plan(&active.limits, &limits)?;
+        let action = |setting: PowerSetting| AdvancedAction::PowerLimit {
+            limit: setting.limit,
+            watts: setting.watts,
+        };
+        let mut applied = Vec::with_capacity(changes.len());
+        let last = changes.last().map(|(requested, _)| *requested);
+        // Validation above covers the entire profile before the first write.
+        for (requested, previous) in changes {
+            if let Err(error) = hardware.apply_advanced(action(requested)).await {
+                if hardware
+                    .snapshot()
+                    .advanced
+                    .custom_power
+                    .as_ref()
+                    .is_some_and(|power| {
+                        power.limits.iter().any(|entry| {
+                            entry.limit == previous.limit && entry.watts != previous.watts
+                        })
+                    })
+                {
+                    applied.push(previous);
+                }
+                for value in applied.into_iter().rev() {
+                    if let Err(restore) = hardware.apply_advanced(action(value)).await {
+                        tracing::warn!(%restore, "could not restore power limit after applying preset");
+                    }
+                }
+                self.publish(hardware.snapshot());
+                return Err(error);
+            }
+            applied.push(previous);
+        }
+        if let Some(requested) = last {
+            arbiter.set(
+                ControlAction::Device {
+                    command: action(requested),
+                },
+                ControlOrigin::User,
+                &before,
+                Instant::now(),
+            );
+            self.lease_changed.notify_one();
+        }
+        Ok(self.publish(hardware.snapshot()))
     }
 
     pub async fn apply(
@@ -296,6 +358,7 @@ impl<H: Hardware> LegionService<H> {
                 }
             }
             let always_sample = *background.borrow_and_update();
+            tracing::debug!(always_sample, "telemetry sampling started");
             let mut source = (!mock).then(SystemTelemetry::open);
             let mut ticks = interval(Duration::from_secs(1));
             ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -306,6 +369,9 @@ impl<H: Hardware> LegionService<H> {
                     _ = background.changed() => break,
                     _ = self.state.closed(), if !always_sample => break,
                     _ = ticks.tick() => {
+                        if !always_sample && self.state.receiver_count() == 0 {
+                            break;
+                        }
                         let sample = if let Some(source) = source.as_mut() {
                             source.sample(always_sample || *self.gpu_clients.borrow() > 0)
                         } else {
@@ -327,6 +393,7 @@ impl<H: Hardware> LegionService<H> {
                 }
             }
             self.update_telemetry(Telemetry::default());
+            tracing::debug!("telemetry sampling stopped");
         }
     }
 

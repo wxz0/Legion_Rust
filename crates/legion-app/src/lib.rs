@@ -5,8 +5,10 @@ pub mod diagnose;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use legion_common::{AdvancedAction, AutomationRule, PerformanceMode, Snapshot};
-use legion_ipc::{Endpoint, IpcError, Subscription};
+use legion_common::{AdvancedAction, AutomationRule, PerformanceMode, PowerSetting, Snapshot};
+pub use legion_ipc::IpcError;
+use legion_ipc::{Endpoint, Subscription};
+pub use legion_protocol::ApiError;
 use legion_protocol::Call;
 
 pub struct Client {
@@ -49,6 +51,13 @@ impl Client {
     ) -> Result<Snapshot, IpcError> {
         self.request(Call::ReplaceAutomation { revision, rules })
             .await
+    }
+
+    pub async fn apply_power_preset(
+        &self,
+        limits: Vec<PowerSetting>,
+    ) -> Result<Snapshot, IpcError> {
+        self.request(Call::ApplyPowerPreset { limits }).await
     }
 
     pub async fn set_plugin_enabled(

@@ -1,5 +1,5 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     ffi::OsString,
     io,
     os::windows::{ffi::OsStringExt, process::CommandExt},
@@ -10,9 +10,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use legion_app::{Client, config, diagnose};
+use legion_app::{ApiError, Client, IpcError, config, diagnose};
 use legion_common::{
-    AdvancedAction, AutomationRule, Color, GraphicsMode, PerformanceMode, PowerLimit, Snapshot,
+    AdvancedAction, AutomationRule, Color, GraphicsMode, PerformanceMode, PowerLimit, PowerSetting,
+    Snapshot,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::{CloseRequestResponse, ComponentHandle, Timer, TimerMode, Weak};
@@ -41,6 +42,7 @@ enum Command {
     ReloadPlugins,
     Plugin(String, bool),
     Automation(u32, Vec<AutomationRule>),
+    PowerPreset(Vec<PowerSetting>),
 }
 
 enum Event {
@@ -93,14 +95,15 @@ pub fn run(mock: bool) -> Result<(), Box<dyn std::error::Error>> {
     bind_commands(&window, commands, &state);
     bind_preferences(&window, &state);
     crate::editor::bind(&window, &state);
+    crate::presets::bind(&window, &state);
     let close_demand = demand.clone();
     window.window().on_close_requested(move || {
         close_demand.send_replace(Demand::Dormant);
         CloseRequestResponse::HideWindow
     });
     window.show()?;
-    let native_events =
-        hwnd(&window).and_then(|handle| NativeEvents::install(handle, demand.clone()));
+    let minimized = Rc::new(Cell::new(false));
+    let mut native_events = None;
 
     let view = window.as_weak();
     let timer = Timer::default();
@@ -112,7 +115,16 @@ pub fn run(mock: bool) -> Result<(), Box<dyn std::error::Error>> {
     timer.start(TimerMode::Repeated, Duration::from_millis(100), move || {
         let Some(window) = view.upgrade() else { return };
         let device = window.global::<Device>();
-        let active = if hwnd(&window).is_some_and(|handle| unsafe { IsIconic(handle) } != 0) {
+        let native_handle = hwnd(&window);
+        // Winit may create the native window after entering its event loop.
+        if native_events.is_none()
+            && let Some(handle) = native_handle
+        {
+            native_events = NativeEvents::install(handle, demand.clone(), minimized.clone());
+        }
+        let active = if minimized.get()
+            || native_handle.is_some_and(|handle| unsafe { IsIconic(handle) } != 0)
+        {
             Demand::Dormant
         } else if device.get_page() != Page::Dashboard || device.get_paused() {
             Demand::State
@@ -163,7 +175,7 @@ pub fn run(mock: bool) -> Result<(), Box<dyn std::error::Error>> {
 
     let result = window.run();
     timer.stop();
-    drop(native_events);
+    drop(timer);
     let _ = shutdown.send(());
     worker
         .join()
@@ -184,6 +196,10 @@ fn bind_commands(window: &AppWindow, queue: mpsc::Sender<Command>, state: &Rc<Re
     });
     let send = submitter(window, queue.clone());
     device.on_set_conservation(move |value| send(Command::Conservation(value)));
+    let send = submitter(window, queue.clone());
+    device.on_set_rapid(move |enabled| {
+        send(Command::Advanced(AdvancedAction::RapidCharge { enabled }))
+    });
     let send = submitter(window, queue.clone());
     device.on_set_refresh(move |value| {
         if let Ok(hz) = u32::try_from(value) {
@@ -224,18 +240,11 @@ fn bind_commands(window: &AppWindow, queue: mpsc::Sender<Command>, state: &Rc<Re
     });
     let send = submitter(window, queue.clone());
     let view = window.as_weak();
-    device.on_set_color(move |color| {
-        let hex = color.trim().trim_start_matches('#');
-        if hex.len() == 6
-            && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
-            && let Ok(rgb) = u32::from_str_radix(hex, 16)
+    device.on_set_zones(move |a, b, c, d| {
+        if let [Some(a), Some(b), Some(c), Some(d)] = [a, b, c, d].map(|color| parse_color(&color))
         {
-            send(Command::Advanced(AdvancedAction::KeyboardColor {
-                color: Color {
-                    red: (rgb >> 16) as u8,
-                    green: (rgb >> 8) as u8,
-                    blue: rgb as u8,
-                },
+            send(Command::Advanced(AdvancedAction::KeyboardZones {
+                colors: [a, b, c, d],
             }));
         } else if let Some(window) = view.upgrade() {
             window
@@ -247,7 +256,7 @@ fn bind_commands(window: &AppWindow, queue: mpsc::Sender<Command>, state: &Rc<Re
     device.on_reload_plugins(move || send(Command::ReloadPlugins));
     let send = submitter(window, queue.clone());
     device.on_toggle_plugin(move |id, enabled| send(Command::Plugin(id.into(), enabled)));
-    let send = submitter(window, queue);
+    let send = submitter(window, queue.clone());
     let view = window.as_weak();
     let data = state.clone();
     device.on_apply_automation(move || match data.borrow().editor.command() {
@@ -258,6 +267,29 @@ fn bind_commands(window: &AppWindow, queue: mpsc::Sender<Command>, state: &Rc<Re
             }
         }
     });
+    let send = submitter(window, queue);
+    let view = window.as_weak();
+    let data = state.clone();
+    device.on_apply_preset(
+        move |name| match crate::presets::find(&data.borrow(), &name) {
+            Ok(limits) => send(Command::PowerPreset(limits)),
+            Err(error) => {
+                if let Some(window) = view.upgrade() {
+                    window.global::<Device>().set_error(error.into());
+                }
+            }
+        },
+    );
+}
+
+fn parse_color(input: &str) -> Option<Color> {
+    let input = input.trim();
+    let hex = input.strip_prefix('#').unwrap_or(input);
+    if hex.len() != 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let [_, red, green, blue] = u32::from_str_radix(hex, 16).ok()?.to_be_bytes();
+    Some(Color { red, green, blue })
 }
 
 fn submitter(window: &AppWindow, queue: mpsc::Sender<Command>) -> impl Fn(Command) + 'static {
@@ -431,12 +463,33 @@ async fn apply_commands(
             Command::Automation(revision, rules) => {
                 client.replace_automation(revision, rules).await
             }
+            Command::PowerPreset(limits) => client.apply_power_preset(limits).await,
         };
         let _ = events.send(Event::CommandFinished {
-            result: result.map(Box::new).map_err(|error| error.to_string()),
+            result: result.map(Box::new).map_err(command_error),
             automation,
         });
     }
+}
+
+fn command_error(error: IpcError) -> String {
+    match error {
+        IpcError::Api(ApiError::IncompatibleVersion) => "Agent 和界面的版本不兼容。",
+        IpcError::Api(ApiError::Unsupported) => "当前设备或模式不支持此操作。",
+        IpcError::Api(ApiError::AccessDenied) => "驱动拒绝访问，请检查 Agent 的运行权限。",
+        IpcError::Api(ApiError::RequiresAc) => "请接通交流电源后重试。",
+        IpcError::Api(ApiError::Conflict) => "联想后台服务正在控制设备，请查看设置与诊断。",
+        IpcError::Api(ApiError::InvalidValue) => "请求的数值或配置超出设备允许的范围。",
+        IpcError::Api(ApiError::ControlLease) => "有更高优先级的操作正在使用此功能。",
+        IpcError::Api(ApiError::Backend) => "设备操作失败，请查看 Agent 日志。",
+        IpcError::Api(ApiError::AutomationChanged) => {
+            "规则已在其他窗口更改，请放弃当前草稿后重试。"
+        }
+        IpcError::Timeout => "等待 Agent 响应超时。",
+        IpcError::UnexpectedResponse => "Agent 返回了无法识别的响应。",
+        IpcError::Io(error) => return format!("无法连接 Agent（{error}）"),
+    }
+    .into()
 }
 
 fn hwnd(window: &AppWindow) -> Option<HWND> {
@@ -449,18 +502,27 @@ fn hwnd(window: &AppWindow) -> Option<HWND> {
 
 struct NativeEvents {
     handle: HWND,
-    _demand: Box<watch::Sender<Demand>>,
+    _event_data: Box<NativeEventData>,
+}
+
+struct NativeEventData {
+    demand: watch::Sender<Demand>,
+    minimized: Rc<Cell<bool>>,
 }
 
 impl NativeEvents {
-    fn install(handle: HWND, demand: watch::Sender<Demand>) -> Option<Self> {
-        let demand = Box::new(demand);
-        let address = (&*demand as *const watch::Sender<Demand>) as usize;
-        // The subclass runs on Slint's window thread and borrows the boxed sender until removal.
+    fn install(
+        handle: HWND,
+        demand: watch::Sender<Demand>,
+        minimized: Rc<Cell<bool>>,
+    ) -> Option<Self> {
+        let data = Box::new(NativeEventData { demand, minimized });
+        let address = (&*data as *const NativeEventData) as usize;
+        // The subclass runs on Slint's window thread and borrows these fields until removal.
         let installed = unsafe { SetWindowSubclass(handle, Some(window_event), 1, address) };
         (installed != 0).then_some(Self {
             handle,
-            _demand: demand,
+            _event_data: data,
         })
     }
 }
@@ -480,10 +542,14 @@ unsafe extern "system" fn window_event(
     id: usize,
     data: usize,
 ) -> LRESULT {
-    if message == WM_SIZE && wparam == SIZE_MINIMIZED as usize {
+    if message == WM_SIZE {
         // The reference remains valid for the lifetime of the installed subclass.
-        let demand = unsafe { &*(data as *const watch::Sender<Demand>) };
-        demand.send_replace(Demand::Dormant);
+        let data = unsafe { &*(data as *const NativeEventData) };
+        let minimized = wparam == SIZE_MINIMIZED as usize;
+        data.minimized.set(minimized);
+        if minimized {
+            data.demand.send_replace(Demand::Dormant);
+        }
     }
     if message == WM_NCDESTROY {
         unsafe { RemoveWindowSubclass(hwnd, Some(window_event), id) };

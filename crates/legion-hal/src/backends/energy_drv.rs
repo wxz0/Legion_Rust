@@ -47,24 +47,36 @@ impl EnergyDriver {
     }
 
     pub fn conservation(&self) -> Result<bool, HalError> {
+        Ok(self.battery_mode()? == ChargeMode::Conservation)
+    }
+
+    pub fn charge_modes(&self) -> Result<(bool, bool), HalError> {
+        let mode = self.battery_mode()?;
+        Ok((mode == ChargeMode::Conservation, mode == ChargeMode::Rapid))
+    }
+
+    fn battery_mode(&self) -> Result<ChargeMode, HalError> {
         let power = power_status()?;
         if power.BatteryFlag == u8::MAX || power.BatteryFlag & 0x80 != 0 {
             return Err(HalError::Unsupported);
         }
         self.charge_mode()
-            .map(|mode| mode == ChargeMode::Conservation)
     }
 
     pub fn set_conservation(&self, enabled: bool) -> Result<bool, HalError> {
-        if self.conservation()? == enabled {
+        self.set_preference(ChargeMode::Conservation, enabled)
+    }
+
+    pub fn set_rapid_charge(&self, enabled: bool) -> Result<bool, HalError> {
+        self.set_preference(ChargeMode::Rapid, enabled)
+    }
+
+    fn set_preference(&self, mode: ChargeMode, enabled: bool) -> Result<bool, HalError> {
+        let previous = self.battery_mode()?;
+        if (previous == mode) == enabled {
             return Ok(enabled);
         }
-        let previous = self.charge_mode()?;
-        let target = if enabled {
-            ChargeMode::Conservation
-        } else {
-            ChargeMode::Normal
-        };
+        let target = if enabled { mode } else { ChargeMode::Normal };
         if let Err(error) = self.apply(target) {
             if self.charge_mode().ok() != Some(previous)
                 && let Err(restore) = self.apply(previous)
