@@ -11,13 +11,17 @@ export component Heading inherits Text {
 export component Detail inherits Text {
     color: Theme.muted; font-size: 13px; wrap: word-wrap;
 }
+export component Divider inherits Rectangle {
+    height: 1px; background: Theme.border;
+}
 export component Action inherits Rectangle {
     in property <string> label;
     in property <string> symbol;
     in property <bool> icon-only;
     in property <bool> enabled: true;
     in property <bool> selected;
-    in property <color> tint: Theme.accent;
+    in property <bool> danger;
+    in property <color> tint: danger ? Theme.performance : Theme.accent;
     in property <bool> flat;
     out property <bool> hovered: touch.has-hover;
     callback activated();
@@ -25,7 +29,7 @@ export component Action inherits Rectangle {
     min-width: root.icon-only ? 36px : contents.min-width + 22px;
     border-radius: 6px;
     border-width: focus.has-focus || !root.flat ? 1px : 0px;
-    border-color: focus.has-focus || root.selected ? root.tint : Theme.border;
+    border-color: focus.has-focus || root.selected || root.danger ? root.tint : Theme.border;
     background: root.selected ? Theme.selected : touch.has-hover && root.enabled ? Theme.hover : root.flat ? transparent : Theme.card;
     opacity: root.enabled ? 1 : 0.56;
     accessible-role: button; accessible-label: root.label; accessible-enabled: root.enabled;
@@ -36,12 +40,12 @@ export component Action inherits Rectangle {
         spacing: 9px; alignment: root.icon-only ? center : start;
         if root.symbol != "": Text {
             width: 20px; font-size: 15px; font-family: "Segoe Fluent Icons";
-            color: root.selected ? root.tint : Theme.muted;
+            color: root.selected || root.danger ? root.tint : Theme.muted;
             horizontal-alignment: center; vertical-alignment: center; text: root.symbol;
         }
         if !root.icon-only: Text {
-            text: root.label; color: root.selected ? root.tint : Theme.primary; font-size: 13px;
-            font-weight: root.selected ? 650 : 450; vertical-alignment: center;
+            text: root.label; color: root.selected || root.danger ? root.tint : Theme.primary; font-size: 13px;
+            font-weight: root.selected || root.danger ? 650 : 450; vertical-alignment: center;
         }
     }
     focus := FocusScope {
@@ -57,6 +61,81 @@ export component Action inherits Rectangle {
     touch := TouchArea {
         enabled: root.enabled; mouse-cursor: pointer;
         clicked => { focus.focus(); root.activated(); }
+    }
+}
+
+export component ToggleSwitch inherits Rectangle {
+    in property <string> label;
+    in property <bool> checked;
+    in property <bool> enabled: true;
+    in property <color> tint: Theme.accent;
+    callback toggled(bool);
+    width: 44px; height: 36px;
+    horizontal-stretch: 0; vertical-stretch: 0;
+    background: transparent;
+    opacity: root.enabled ? 1 : 0.48;
+    accessible-role: switch;
+    accessible-label: root.label;
+    accessible-checked: root.checked;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if (root.enabled) { root.toggled(!root.checked); } }
+    forward-focus: focus;
+    Rectangle {
+        x: 0px; y: (parent.height - self.height) / 2;
+        width: 44px; height: 24px;
+        border-radius: 12px;
+        border-width: focus.has-focus ? 2px : 1px;
+        border-color: focus.has-focus ? root.tint : root.checked ? root.tint : Theme.switch-border;
+        background: root.checked ? root.tint : touch.has-hover && root.enabled ? Theme.hover : Theme.switch-track;
+        animate background { duration: 130ms; easing: ease-out; }
+        Rectangle {
+            x: root.checked ? 24px : 4px;
+            y: (parent.height - self.height) / 2;
+            width: 16px; height: 16px; border-radius: 8px;
+            background: root.checked ? Theme.switch-thumb-on : Theme.switch-thumb;
+            animate x { duration: 130ms; easing: ease-out; }
+        }
+    }
+    focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") {
+                root.toggled(!root.checked);
+                return accept;
+            }
+            return reject;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled; mouse-cursor: pointer;
+        clicked => { focus.focus(); root.toggled(!root.checked); }
+    }
+}
+
+export component SettingRow inherits HorizontalLayout {
+    in property <string> title;
+    spacing: 12px; min-height: 36px; alignment: space-between;
+    Text {
+        text: root.title; color: Theme.primary; font-size: 14px;
+        vertical-alignment: center; horizontal-stretch: 1; overflow: elide;
+    }
+    HorizontalLayout {
+        spacing: 8px; alignment: end;
+        @children
+    }
+}
+
+export component ToggleRow inherits SettingRow {
+    in property <bool> checked;
+    in property <bool> enabled: true;
+    in property <color> tint: Theme.accent;
+    callback toggled(bool);
+    ToggleSwitch {
+        label: root.title;
+        checked: root.checked;
+        enabled: root.enabled;
+        tint: root.tint;
+        toggled(value) => { root.toggled(value); }
     }
 }
 

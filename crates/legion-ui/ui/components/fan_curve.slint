@@ -1,11 +1,11 @@
-import { Curve } from "../model.slint";
+import { Curve, Device } from "../model.slint";
 import { Theme } from "../theme/tokens.slint";
-import { Detail } from "controls.slint";
+import { Action, Detail, Divider, Heading, ToggleRow } from "controls.slint";
 
 export component FanCurve inherits VerticalLayout {
     in property <Curve> curve;
     spacing: 7px;
-    Detail { text: root.curve.label; }
+    if root.curve.label != "": Detail { text: root.curve.label; }
     Rectangle {
         height: 105px; background: Theme.window; border-radius: 5px;
         for line in 4: Rectangle { y: (parent.height - 1px) * line / 3; height: 1px; background: Theme.border; }
@@ -15,5 +15,37 @@ export component FanCurve inherits VerticalLayout {
             stroke: Theme.custom; stroke-width: 1.5px;
         }
     }
-    Detail { text: root.curve.points; font-size: 11px; }
+    if root.curve.points != "": Detail { text: root.curve.points; font-size: 11px; }
+}
+
+export component FanEditor inherits VerticalLayout {
+    property <bool> writable: Device.connected && Device.writable && Device.custom-warning == "" && Device.mode == 3 && !Device.busy;
+    padding: 16px; spacing: 10px;
+    Heading { text: "自定义风扇"; }
+    if Device.fan-draft.length == 10: FanCurve {
+        curve: { label: "", plot: Device.fan-plot, points: "" };
+    }
+    if Device.fan-draft.length == 10: HorizontalLayout {
+        spacing: 4px;
+        for level[i] in Device.fan-draft: VerticalLayout {
+            spacing: 4px;
+            property <int> floor: i == 9 ? 5 : i == 8 ? 3 : 1;
+            Detail { text: "#" + (i + 1); horizontal-alignment: center; }
+            Action { label: "+"; enabled: root.writable && level < 10 && (i == 9 || level < Device.fan-draft[i + 1]); activated => { Device.edit-fan-point(i, 1); } }
+            Detail { text: level; horizontal-alignment: center; }
+            Action { label: "−"; enabled: root.writable && level > parent.floor && (i == 0 || level > Device.fan-draft[i - 1]); activated => { Device.edit-fan-point(i, -1); } }
+        }
+    }
+    if Device.fan-draft.length == 10: HorizontalLayout {
+        spacing: 8px; alignment: start;
+        Action { label: "应用曲线"; enabled: root.writable && Device.fan-dirty; activated => { Device.apply-fan-table(); } }
+        Action { label: "恢复默认"; enabled: root.writable; activated => { Device.reset-fan-table(); } }
+    }
+    if Device.fan-draft.length == 10 && Device.fan-full-speed >= 0: Divider {}
+    if Device.fan-full-speed >= 0: ToggleRow {
+        title: "风扇全速";
+        checked: Device.fan-full-speed == 1;
+        enabled: root.writable;
+        toggled(value) => { Device.toggle-fan-full-speed(value); }
+    }
 }

@@ -1,6 +1,6 @@
 import { Device } from "../model.slint";
 import { Theme } from "../theme/tokens.slint";
-import { Action, Detail, Heading, InfoRow, Panel } from "../components/controls.slint";
+import { Action, Detail, Divider, Heading, InfoRow, Panel, SettingRow, ToggleRow } from "../components/controls.slint";
 
 export component SettingsPage inherits VerticalLayout {
     spacing: Theme.gap;
@@ -22,6 +22,7 @@ export component SettingsPage inherits VerticalLayout {
         VerticalLayout {
             padding: 16px; spacing: 10px;
             HorizontalLayout {
+                spacing: 8px;
                 Heading { text: "驱动与服务"; horizontal-stretch: 1; vertical-alignment: center; }
                 Action { label: "打开服务"; activated => { Device.open-services(); } }
                 Action {
@@ -30,17 +31,90 @@ export component SettingsPage inherits VerticalLayout {
                 }
             }
             if Device.identity != "": Detail { text: Device.identity; }
-            if Device.drivers.length == 0: Detail { text: Device.mock ? "模拟设备不访问驱动。" : "等待设备诊断。"; }
+            if Device.drivers.length == 0: Detail { text: Device.mock ? "模拟模式" : "正在检测..."; }
             for row in Device.drivers: InfoRow { label: row.label; value: row.value; }
         }
     }
-    Panel {
-        HorizontalLayout {
+    if Device.host-supported: Panel {
+        VerticalLayout {
             padding: 16px; spacing: 10px;
-            Heading { text: "登录时启动界面"; horizontal-stretch: 1; vertical-alignment: center; }
-            Action {
-                label: Device.autostart ? "关闭自启" : "开启自启"; selected: Device.autostart;
-                activated => { Device.set-autostart(!Device.autostart); }
+            HorizontalLayout {
+                spacing: 8px;
+                Heading { text: "联想官方软件"; horizontal-stretch: 1; vertical-alignment: center; }
+                if Device.can-stop-all-conflicts: Action {
+                    label: "全部终止"; danger: true;
+                    enabled: Device.connected && !Device.busy;
+                    activated => { Device.stop-all-conflicts(); }
+                }
+                Action {
+                    label: "刷新"; enabled: Device.connected && !Device.busy;
+                    activated => { Device.refresh-host-settings(); }
+                }
+            }
+            Detail { text: "官方软件运行期间会占用控制权，可在此直接结束其程序与服务。"; }
+            if Device.conflict-suites.length == 0: Detail { text: "未检测到已安装的联想官方软件。"; }
+            for row[index] in Device.conflict-suites: VerticalLayout {
+                spacing: 8px;
+                if index > 0: Divider {}
+                SettingRow {
+                    title: row.name;
+                    Detail {
+                        text: row.status;
+                        color: row.can-stop ? Theme.warning : Theme.muted;
+                        vertical-alignment: center;
+                    }
+                    if row.can-stop: Action {
+                        label: "终止"; danger: true;
+                        enabled: Device.connected && !Device.busy;
+                        activated => { Device.stop-conflict-suite(row.id); }
+                    }
+                }
+            }
+        }
+    }
+    if Device.host-supported: Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 10px;
+            HorizontalLayout {
+                spacing: 8px;
+                Heading { text: "联想开机自启"; horizontal-stretch: 1; vertical-alignment: center; }
+                if Device.lenovo-startup-can-pause: Action {
+                    label: "禁用自启"; danger: true;
+                    enabled: Device.connected && !Device.busy;
+                    activated => { Device.manage-lenovo-startup(true); }
+                }
+                if Device.lenovo-startup-can-resume: Action {
+                    label: "恢复自启";
+                    enabled: Device.connected && !Device.busy;
+                    activated => { Device.manage-lenovo-startup(false); }
+                }
+            }
+            Detail { text: "禁用联想软件开机自启，避免重启后再次冲突。"; }
+            if !Device.lenovo-startup-known: Detail { text: "暂时无法读取开机自启项。"; }
+            if Device.lenovo-startup-known && Device.lenovo-startup-items.length == 0: Detail { text: "未发现联想开机自启项。"; }
+            for item in Device.lenovo-startup-items: InfoRow { label: item.label; value: item.value; }
+        }
+    }
+    Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 10px;
+            Heading { text: "启动设置"; }
+            if Device.host-supported: VerticalLayout {
+                spacing: 8px;
+                if Device.agent-autostart >= 0: ToggleRow {
+                    title: "开机启动后台服务";
+                    checked: Device.agent-autostart == 1;
+                    enabled: Device.connected && !Device.busy && Device.agent-autostart-can-toggle;
+                    toggled(value) => { Device.set-agent-autostart(value); }
+                }
+                if Device.agent-autostart < 0: Detail { text: "无法读取后台自启状态。"; }
+                if Device.agent-autostart != 1 && Device.agent-autostart-blocker != "": Detail { text: Device.agent-autostart-blocker; }
+                Divider {}
+            }
+            ToggleRow {
+                title: "开机自动打开界面";
+                checked: Device.autostart;
+                toggled(value) => { Device.set-autostart(value); }
             }
         }
     }

@@ -75,8 +75,12 @@ impl Server {
 
 async fn serve_connection(pipe: NamedPipeServer, handler: &impl Handler) -> Result<(), IpcError> {
     let mut pipe = BufStream::new(pipe);
-    let request: Request = receive(&mut pipe).await?;
+    let request: Request = receive(&mut pipe, IO_TIMEOUT).await?;
     let mut subscription = None;
+    let godmode_v2 = request.godmode_v2;
+    let power_settings = request.power_settings;
+    let display_controls = request.display_controls;
+    let peripheral_locks = request.peripheral_locks;
     let result = if request.version != VERSION {
         Err(ApiError::IncompatibleVersion)
     } else if matches!(request.call, Call::Subscribe | Call::SubscribePassive) {
@@ -85,10 +89,41 @@ async fn serve_connection(pipe: NamedPipeServer, handler: &impl Handler) -> Resu
         subscription = Some((stream, interest));
         Ok(initial)
     } else {
-        handler.dispatch(request.call).await
+        if (!godmode_v2 || !power_settings || !display_controls || !peripheral_locks)
+            && matches!(request.call, Call::ReplaceAutomation { .. })
+        {
+            // A legacy editor receives a filtered view; it must not erase unsupported rules.
+            match handler.dispatch(Call::GetState).await {
+                Ok(state)
+                    if state.extensions.as_ref().is_some_and(|ext| {
+                        ext.automation.iter().any(|rule| {
+                            !legion_protocol::supports_rule(
+                                rule,
+                                godmode_v2,
+                                power_settings,
+                                display_controls,
+                                peripheral_locks,
+                            )
+                        })
+                    }) =>
+                {
+                    Err(ApiError::IncompatibleVersion)
+                }
+                Ok(_) => handler.dispatch(request.call).await,
+                Err(error) => Err(error),
+            }
+        } else {
+            handler.dispatch(request.call).await
+        }
     };
     let outcome = match result {
-        Ok(snapshot) => Outcome::Result(Box::new(snapshot)),
+        Ok(snapshot) => Outcome::Result(Box::new(legion_protocol::adapt_state(
+            snapshot,
+            godmode_v2,
+            power_settings,
+            display_controls,
+            peripheral_locks,
+        ))),
         Err(error) => Outcome::Error(error),
     };
     let response = Message::Response(Response {
@@ -107,7 +142,7 @@ async fn serve_connection(pipe: NamedPipeServer, handler: &impl Handler) -> Resu
                         break;
                     }
                     let state = stream.borrow_and_update().clone();
-                    let message = Message::Event(Event { version: VERSION, update: Update::StateChanged(Box::new(state)) });
+                    let message = Message::Event(Event { version: VERSION, update: Update::StateChanged(Box::new(legion_protocol::adapt_state(state, godmode_v2, power_settings, display_controls, peripheral_locks))) });
                     send(&mut pipe, &message).await?;
                 }
             }
@@ -175,16 +210,29 @@ async fn connect(
     .await
     .map_err(|_| IpcError::Timeout)??;
     let mut pipe = BufStream::new(pipe);
+    // Only Windows management requests may wait for multiple system transitions.
+    let response_timeout = if matches!(
+        call,
+        Call::ManageConflictSuite { .. } | Call::ManageLenovoStartup { .. }
+    ) {
+        Duration::from_secs(35)
+    } else {
+        IO_TIMEOUT
+    };
     send(
         &mut pipe,
         &Request {
             version: VERSION,
             id,
+            godmode_v2: true,
+            power_settings: true,
+            display_controls: true,
+            peripheral_locks: true,
             call,
         },
     )
     .await?;
-    match receive(&mut pipe).await? {
+    match receive(&mut pipe, response_timeout).await? {
         Message::Response(Response {
             version: VERSION,
             id: reply,
@@ -199,8 +247,9 @@ async fn connect(
 
 async fn receive<T: serde::de::DeserializeOwned>(
     pipe: &mut (impl tokio::io::AsyncRead + Unpin),
+    limit: Duration,
 ) -> Result<T, IpcError> {
-    Ok(timeout(IO_TIMEOUT, frame::read(pipe))
+    Ok(timeout(limit, frame::read(pipe))
         .await
         .map_err(|_| IpcError::Timeout)??)
 }
@@ -274,5 +323,54 @@ mod tests {
         let (reconnected, _) = subscribe(&endpoint, 3).await.unwrap();
         assert_eq!(reconnected, updated);
         server.abort();
+    }
+}
+
+#[cfg(test)]
+mod godmode_compatibility {
+    use super::*;
+
+    #[test]
+    fn legacy_request_and_state_without_new_fields_still_decode() {
+        let request: Request =
+            serde_json::from_str(r#"{"version":1,"id":42,"method":"state.get"}"#).unwrap();
+        assert!(!request.godmode_v2);
+        assert!(!request.power_settings);
+        assert!(!request.peripheral_locks);
+        let legacy: Snapshot = serde_json::from_value(serde_json::json!({
+            "mock": true, "advanced": { "custom_power": {
+                "version": "v2", "active": false, "limits": [], "firmware_fans": []
+            } }
+        }))
+        .unwrap();
+        assert_eq!(legacy.advanced.fn_lock, None);
+        assert_eq!(legacy.advanced.win_key_lock, None);
+        assert_eq!(legacy.advanced.touchpad_lock, None);
+        assert_eq!(legacy.advanced.custom_power.unwrap().fan_table, None);
+    }
+
+    #[test]
+    fn unsolicited_new_limit_ids_are_not_sent_to_old_clients() {
+        let state: Snapshot = serde_json::from_value(serde_json::json!({
+            "mock": true, "advanced": { "custom_power": {
+                "version": "v2", "active": false, "firmware_fans": [], "fan_full_speed": false,
+                "limits": [
+                    { "limit":"cpu_pl1", "watts":70, "min_watts":50, "max_watts":115, "step_watts":1, "default_watts":70 },
+                    { "limit":"cpu_temp_limit", "watts":100, "min_watts":85, "max_watts":100, "step_watts":1, "default_watts":100 }
+                ]
+            } }
+        })).unwrap();
+        let old = legion_protocol::adapt_state(state.clone(), false, false, false, false)
+            .advanced
+            .custom_power
+            .unwrap();
+        assert_eq!(old.limits.len(), 1);
+        assert_eq!(old.fan_full_speed, None);
+        let new = legion_protocol::adapt_state(state, true, false, false, false)
+            .advanced
+            .custom_power
+            .unwrap();
+        assert_eq!(new.limits.len(), 2);
+        assert_eq!(new.fan_full_speed, Some(false));
     }
 }

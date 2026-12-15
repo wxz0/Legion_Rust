@@ -2,20 +2,27 @@ use std::{cell::OnceCell, future::pending, pin::Pin, thread, time::Duration};
 
 use futures_util::{Stream, StreamExt};
 use legion_common::{DriverStatus, HalError, HardwareEvent, PerformanceMode};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, de::DeserializeOwned};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use windows_sys::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
-use wmi::{Variant, WMIConnection, WMIError};
+use wmi::{IWbemClassWrapper, Variant, WMIConnection, WMIError};
 
+mod flip_to_start;
+mod graphics;
+pub use graphics::OdBackend;
+mod keyboard;
+mod peripheral_locks;
+pub use peripheral_locks::GameZoneLock;
+mod screen;
 mod tuning;
 
 const GAME_ZONE: &str = "LENOVO_GAMEZONE_DATA";
 const OTHER_METHOD: &str = "LENOVO_OTHER_METHOD";
+const MOTHERBOARD_TEMPERATURE: u32 = 0x0501_0000;
 const CPU_TEMPERATURE: u32 = 0x0504_0000;
 const FAN_1_RPM: u32 = 0x0403_0001;
 const FAN_2_RPM: u32 = 0x0403_0002;
 const SUPPORTED_POWER_MODES: u32 = 0x0007_0000;
-const CONFLICT_QUERY: &str = "SELECT Name FROM Win32_Service WHERE State <> 'Stopped' AND (Name = 'LenovoVantageService' OR Name = 'LegionZoneService' OR Name = 'LZService')";
 
 type Job = Box<dyn FnOnce(&Context) + Send>;
 
@@ -28,6 +35,7 @@ pub struct WmiHandle {
 #[derive(Default)]
 pub struct ThermalReadings {
     pub cpu_celsius: Option<i32>,
+    pub motherboard_celsius: Option<i32>,
     pub fan1_rpm: Option<u32>,
     pub fan2_rpm: Option<u32>,
 }
@@ -45,6 +53,7 @@ pub struct ComputerIdentity {
 pub struct FirmwareProbe {
     pub health: DriverStatus,
     pub feature_mask: Option<u32>,
+    pub capabilities: Vec<u32>,
     pub feature_mask_cached: bool,
     pub power_mode_mask: Option<u32>,
     pub smart_fan: bool,
@@ -56,6 +65,7 @@ impl Default for FirmwareProbe {
         Self {
             health: DriverStatus::Unavailable,
             feature_mask: None,
+            capabilities: Vec::new(),
             feature_mask_cached: false,
             power_mode_mask: None,
             smart_fan: false,
@@ -117,6 +127,9 @@ impl WmiHandle {
                 cpu_celsius: read(CPU_TEMPERATURE)
                     .filter(|temp| (1..=125).contains(temp))
                     .map(|temp| temp as i32),
+                motherboard_celsius: read(MOTHERBOARD_TEMPERATURE)
+                    .and_then(|value| i32::try_from(value).ok())
+                    .filter(|value| (1..=120).contains(value)),
                 fan1_rpm: read(FAN_1_RPM).filter(|rpm| *rpm <= 20_000),
                 fan2_rpm: read(FAN_2_RPM).filter(|rpm| *rpm <= 20_000),
             })
@@ -145,7 +158,11 @@ impl WmiHandle {
         .await
     }
 
-    pub async fn probe(&self, cached_feature_mask: Option<u32>) -> Result<FirmwareProbe, HalError> {
+    pub async fn probe(
+        &self,
+        cached_feature_mask: Option<u32>,
+        cached_capabilities: Vec<u32>,
+    ) -> Result<FirmwareProbe, HalError> {
         self.run(move |context| {
             let lenovo = context.lenovo.as_ref().map_err(Clone::clone)?;
             let game_zone = path::<GameZone>(lenovo, GAME_ZONE);
@@ -171,23 +188,42 @@ impl WmiHandle {
                     .ok()
                     .and_then(decode_mode);
             }
+            #[derive(Deserialize)]
+            struct Capability {
+                #[serde(rename = "IDs")]
+                id: u32,
+            }
+            probe.capabilities = cached_capabilities;
+            if probe.capabilities.is_empty() {
+                if let Ok(rows) =
+                    lenovo.raw_query::<Capability>("SELECT * FROM LENOVO_CAPABILITY_DATA_00")
+                {
+                    probe.capabilities = rows.into_iter().map(|row| row.id).collect();
+                    probe.capabilities.sort_unstable();
+                    probe.capabilities.dedup();
+                }
+            } else {
+                probe.feature_mask_cached = true;
+            }
             if let Ok(path) = other {
                 #[derive(Deserialize)]
                 struct Flags {
                     #[serde(rename = "Status")]
                     status: u32,
                 }
-                probe.feature_mask_cached = cached_feature_mask.is_some();
-                probe.feature_mask = cached_feature_mask.or_else(|| {
-                    lenovo
-                        .exec_instance_method::<OtherMethod, Flags>(
-                            &path,
-                            "Get_Legion_Device_Support_Feature",
-                            (),
-                        )
-                        .ok()
-                        .map(|flags| flags.status)
-                });
+                if probe.capabilities.is_empty() {
+                    probe.feature_mask_cached = cached_feature_mask.is_some();
+                    probe.feature_mask = cached_feature_mask.or_else(|| {
+                        lenovo
+                            .exec_instance_method::<OtherMethod, Flags>(
+                                &path,
+                                "Get_Legion_Device_Support_Feature",
+                                (),
+                            )
+                            .ok()
+                            .map(|flags| flags.status)
+                    });
+                }
                 probe.power_mode_mask = read_capability(lenovo, &path, SUPPORTED_POWER_MODES).ok();
             }
             Ok(probe)
@@ -195,15 +231,30 @@ impl WmiHandle {
         .await
     }
 
+    pub async fn tuning_conflicts(&self) -> Result<Vec<String>, HalError> {
+        self.conflicts().await
+    }
+
     pub async fn conflicts(&self) -> Result<Vec<String>, HalError> {
-        self.run(|context| {
+        let filter = super::conflicts::blocking_services()
+            .map(|name| format!("Name = '{name}'"))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        self.conflicts_matching(format!(
+            "SELECT Name FROM Win32_Service WHERE State <> 'Stopped' AND ({filter})"
+        ))
+        .await
+    }
+
+    async fn conflicts_matching(&self, query: String) -> Result<Vec<String>, HalError> {
+        self.run(move |context| {
             #[derive(Deserialize)]
             struct Service {
                 #[serde(rename = "Name")]
                 name: String,
             }
             let cim = context.cim.as_ref().map_err(Clone::clone)?;
-            let services: Vec<Service> = cim.raw_query(CONFLICT_QUERY).map_err(wmi_error)?;
+            let services: Vec<Service> = cim.raw_query(&query).map_err(wmi_error)?;
             let mut names: Vec<String> = services.into_iter().map(|service| service.name).collect();
             names.sort_unstable();
             Ok(names)
@@ -282,6 +333,18 @@ struct ThermalEvent {
     _mode: u32,
 }
 
+#[derive(Deserialize)]
+struct WinLockEvent {
+    #[serde(rename = "KeyLockState")]
+    _state: u32,
+}
+
+#[derive(Deserialize)]
+struct UtilityKeyEvent {
+    #[serde(rename = "PressTypeDataVal")]
+    key: u32,
+}
+
 type Notification<'a, T> = Pin<Box<dyn Stream<Item = Result<T, WMIError>> + 'a>>;
 
 fn notification<'a, T: DeserializeOwned + 'a>(
@@ -318,6 +381,8 @@ fn pump(context: Context, jobs: &mut mpsc::Receiver<Job>, emit: broadcast::Sende
     runtime.block_on(async {
         let mut power = notification::<PowerEvent>(&context.cim, "SELECT * FROM Win32_PowerManagementEvent");
         let mut thermal = notification::<ThermalEvent>(&context.lenovo, "SELECT * FROM LENOVO_GAMEZONE_THERMAL_MODE_EVENT");
+        let mut win_lock = notification::<WinLockEvent>(&context.lenovo, "SELECT * FROM LENOVO_GAMEZONE_KEYLOCK_STATUS_EVENT");
+        let mut utility_key = notification::<UtilityKeyEvent>(&context.lenovo, "SELECT * FROM LENOVO_UTILITY_EVENT");
         loop {
             let event = tokio::select! {
                 job = jobs.recv() => {
@@ -332,6 +397,8 @@ fn pump(context: Context, jobs: &mut mpsc::Receiver<Job>, emit: broadcast::Sende
                     _ => None,
                 }),
                 event = next_notification(&mut thermal) => event.map(|_| HardwareEvent::ThermalModeChanged),
+                event = next_notification(&mut win_lock) => event.map(|_| HardwareEvent::PeripheralLocksChanged),
+                event = next_notification(&mut utility_key) => event.and_then(|event| decode_utility_key(event.key)),
             };
             if let Some(event) = event {
                 let _ = emit.send(event);
@@ -441,7 +508,7 @@ fn write_game_zone(connection: &WMIConnection, path: &str, data: u32) -> Result<
         let code = output.get_property("ReturnValue").map_err(wmi_error)?;
         if !matches!(
             code,
-            Variant::UI4(0) | Variant::I4(0) | Variant::Null | Variant::Empty
+            Variant::Bool(true) | Variant::UI4(0) | Variant::I4(0) | Variant::Null | Variant::Empty
         ) {
             return Err(HalError::Backend(format!("{method} returned {code:?}")));
         }
@@ -450,19 +517,65 @@ fn write_game_zone(connection: &WMIConnection, path: &str, data: u32) -> Result<
 }
 
 fn read_capability(connection: &WMIConnection, path: &str, id: u32) -> Result<u32, HalError> {
-    #[derive(Serialize)]
-    struct Input {
-        #[serde(rename = "IDs")]
-        id: u32,
+    let method = "GetFeatureValue";
+    let output = call_method(
+        connection,
+        path,
+        OTHER_METHOD,
+        method,
+        [("IDs", Variant::UI4(id))],
+    )?
+    .ok_or(HalError::Unsupported)?;
+    verify_return_code(Some(&output), method)?;
+    read_number(&output, "value")
+}
+
+fn call_method(
+    wmi: &WMIConnection,
+    object: &str,
+    class: &str,
+    method: &str,
+    values: impl IntoIterator<Item = (&'static str, Variant)>,
+) -> Result<Option<IWbemClassWrapper>, HalError> {
+    let input = wmi
+        .get_object(class)
+        .map_err(wmi_error)?
+        .get_method(method)
+        .map_err(wmi_error)?
+        .ok_or(HalError::Unsupported)?
+        .spawn_instance()
+        .map_err(wmi_error)?;
+    for (name, value) in values {
+        input.put_property(name, value).map_err(wmi_error)?;
     }
-    #[derive(Deserialize)]
-    struct Output {
-        value: u32,
-    }
-    connection
-        .exec_instance_method::<OtherMethod, Output>(path, "GetFeatureValue", Input { id })
-        .map(|output| output.value)
+    wmi.exec_method(object, method, Some(&input))
         .map_err(wmi_error)
+}
+
+fn verify_return_code(output: Option<&IWbemClassWrapper>, method: &str) -> Result<(), HalError> {
+    if let Some(out) = output
+        && out
+            .list_properties()
+            .map_err(wmi_error)?
+            .iter()
+            .any(|key| key.eq_ignore_ascii_case("ReturnValue"))
+        && !matches!(
+            out.get_property("ReturnValue").map_err(wmi_error)?,
+            Variant::Bool(true) | Variant::UI4(0) | Variant::I4(0) | Variant::Null | Variant::Empty
+        )
+    {
+        return Err(HalError::Backend(format!("{method} reported a failure")));
+    }
+    Ok(())
+}
+
+fn read_number(output: &IWbemClassWrapper, key: &str) -> Result<u32, HalError> {
+    match output.get_property(key).map_err(wmi_error)? {
+        Variant::UI4(value) => Ok(value),
+        Variant::UI2(value) => Ok(value.into()),
+        Variant::I4(value) => u32::try_from(value).map_err(|_| HalError::Unsupported),
+        _ => Err(HalError::Unsupported),
+    }
 }
 
 fn decode_mode(data: u32) -> Option<PerformanceMode> {
@@ -488,4 +601,45 @@ fn wmi_error(error: WMIError) -> HalError {
 
 fn worker_stopped() -> HalError {
     HalError::Backend("WMI worker stopped".into())
+}
+
+fn decode_utility_key(key: u32) -> Option<HardwareEvent> {
+    match key {
+        2 | 3 => Some(HardwareEvent::PeripheralLocksChanged),
+        64..=66 => Some(HardwareEvent::WhiteBacklightChanged),
+        16 | 0x0041_002a => Some(HardwareEvent::RefreshRateHotkey),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod utility_hotkey_tests {
+    use super::*;
+    #[test]
+    fn emits_only_known_hotkeys() {
+        assert_eq!(
+            decode_utility_key(2),
+            Some(HardwareEvent::PeripheralLocksChanged)
+        );
+        assert_eq!(
+            decode_utility_key(3),
+            Some(HardwareEvent::PeripheralLocksChanged)
+        );
+        for code in [64, 65, 66] {
+            assert_eq!(
+                decode_utility_key(code),
+                Some(HardwareEvent::WhiteBacklightChanged)
+            );
+        }
+        assert_eq!(
+            decode_utility_key(16),
+            Some(HardwareEvent::RefreshRateHotkey)
+        );
+        assert_eq!(
+            decode_utility_key(0x0041_002a),
+            Some(HardwareEvent::RefreshRateHotkey)
+        );
+        assert_eq!(decode_utility_key(4), None);
+        assert_eq!(decode_utility_key(u32::MAX), None);
+    }
 }

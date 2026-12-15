@@ -5,7 +5,7 @@ pub fn plan(
     current: &[LimitState],
     changes: &[PowerSetting],
 ) -> Result<Vec<(PowerSetting, PowerSetting)>, HalError> {
-    if changes.is_empty() || changes.len() > 3 {
+    if changes.is_empty() || changes.len() > PowerLimit::ALL.len() {
         return Err(HalError::InvalidValue);
     }
     let mut target = current.to_vec();
@@ -36,12 +36,14 @@ pub fn plan(
     for &(requested, _) in &writes {
         legion_hal::validate_power_limit(&target, requested.limit, requested.watts)?;
     }
-    // PL2 must rise before PL1 rises. When it falls, PL1 may need to fall first.
+    // Raise the upper bounds first; lower the lower bounds first.
     writes.sort_by_key(|(requested, previous)| match requested.limit {
-        PowerLimit::CpuPl2 if requested.watts > previous.watts => 0,
-        PowerLimit::CpuPl1 => 1,
-        PowerLimit::CpuPl2 => 2,
-        PowerLimit::GpuTgp => 3,
+        PowerLimit::CpuPeak if requested.watts > previous.watts => 0,
+        PowerLimit::CpuPl2 if requested.watts > previous.watts => 1,
+        PowerLimit::CpuPl1 => 2,
+        PowerLimit::CpuPl2 => 3,
+        PowerLimit::CpuPeak => 4,
+        _ => 5,
     });
     Ok(writes)
 }
@@ -60,6 +62,7 @@ mod tests {
                 max_watts: 100,
                 step_watts: 5,
                 default_watts: 45,
+                steps: Vec::new(),
             },
             LimitState {
                 limit: PowerLimit::CpuPl2,
@@ -68,6 +71,7 @@ mod tests {
                 max_watts: 120,
                 step_watts: 5,
                 default_watts: 60,
+                steps: Vec::new(),
             },
         ];
         let setting = |limit, watts| PowerSetting { limit, watts };

@@ -1,7 +1,7 @@
 import { LineEdit, Slider } from "std-widgets.slint";
 import { Device } from "../model.slint";
 import { Theme } from "../theme/tokens.slint";
-import { Action, Detail, Heading, Panel } from "../components/controls.slint";
+import { Action, Detail, Divider, Heading, Panel, ToggleRow } from "../components/controls.slint";
 
 component Zone inherits VerticalLayout {
     in property <string> label;
@@ -21,7 +21,6 @@ export component KeyboardPage inherits VerticalLayout {
         VerticalLayout {
             padding: 16px; spacing: 10px;
             Heading { text: "四区 RGB"; }
-            Detail { text: "从左至右输入各区的静态颜色。"; }
             HorizontalLayout {
                 spacing: 8px;
                 zone-a := Zone { label: "区域 1"; color-value: Device.keyboard-zones[0]; }
@@ -39,7 +38,25 @@ export component KeyboardPage inherits VerticalLayout {
             }
         }
     }
-    if Device.brightness >= 0: Panel {
+    if Device.keyboard == 3 && Device.white-keyboard-max-level > 0: Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 10px;
+            Heading { text: "键盘背光亮度"; }
+            if Device.brightness < 0: Detail { text: "暂时无法读取当前亮度。"; }
+            HorizontalLayout {
+                spacing: 8px;
+                for level in (Device.white-keyboard-max-level + 1): Action {
+                    label: level == 0 ? "关闭" : Device.white-keyboard-max-level == 1 ? "开启"
+                        : level == 1 ? "低" : "高";
+                    min-width: 64px; horizontal-stretch: 1;
+                    selected: Device.brightness == level;
+                    enabled: Device.writable && !Device.busy && Device.brightness >= 0;
+                    activated => { if (Device.brightness != level) { Device.set-brightness(level); } }
+                }
+            }
+        }
+    }
+    if (Device.keyboard == 1 || Device.keyboard == 2) && Device.brightness >= 0: Panel {
         VerticalLayout {
             padding: 16px; spacing: 10px;
             Heading { text: "键盘背光亮度"; }
@@ -60,6 +77,39 @@ export component KeyboardPage inherits VerticalLayout {
                     enabled: Device.writable && !Device.busy;
                     activated => { if (Device.brightness != level) { Device.set-brightness(level); } }
                 }
+            }
+        }
+    }
+    if Device.peripheral-locks-visible || Device.logo-supported: Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 8px;
+            Heading { text: "外设控制"; }
+            if Device.fn-lock >= 0: ToggleRow {
+                title: "Fn 锁";
+                checked: Device.fn-lock == 1;
+                enabled: Device.writable && !Device.busy;
+                toggled(value) => { Device.set-fn-lock(value); }
+            }
+            if Device.fn-lock >= 0 && Device.win-key-lock >= 0: Divider {}
+            if Device.win-key-lock >= 0: ToggleRow {
+                title: "Win 键锁";
+                checked: Device.win-key-lock == 1;
+                enabled: Device.writable && !Device.busy;
+                toggled(value) => { Device.set-win-key-lock(value); }
+            }
+            if (Device.fn-lock >= 0 || Device.win-key-lock >= 0) && Device.touchpad-lock >= 0: Divider {}
+            if Device.touchpad-lock >= 0: ToggleRow {
+                title: "触控板锁";
+                checked: Device.touchpad-lock == 1;
+                enabled: Device.writable && !Device.busy;
+                toggled(value) => { Device.set-touchpad-lock(value); }
+            }
+            if Device.peripheral-locks-visible && Device.logo-supported: Divider {}
+            if Device.logo-supported: ToggleRow {
+                title: "A 面 Logo 灯";
+                checked: Device.logo-enabled;
+                enabled: Device.writable && !Device.busy;
+                toggled(value) => { Device.set-logo(value); }
             }
         }
     }

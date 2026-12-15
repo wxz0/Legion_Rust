@@ -12,11 +12,11 @@ use std::{
 
 use legion_app::{ApiError, Client, IpcError, config, diagnose};
 use legion_common::{
-    AdvancedAction, AutomationRule, Color, GraphicsMode, PerformanceMode, PowerLimit, PowerSetting,
-    Snapshot,
+    AdvancedAction, AlwaysOnUsbMode, AutomationRule, Color, GraphicsMode, PerformanceMode,
+    PowerLimit, PowerSetting, Snapshot,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use slint::{CloseRequestResponse, ComponentHandle, Timer, TimerMode, Weak};
+use slint::{CloseRequestResponse, ComponentHandle, Model, Timer, TimerMode, Weak};
 use tokio::sync::{mpsc, oneshot, watch};
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
@@ -33,7 +33,10 @@ use windows_sys::Win32::{
     },
 };
 
-use crate::{AppWindow, Device, Page, Theme, bindings::ViewState};
+use crate::{
+    AppWindow, Device, Page, Theme,
+    bindings::{ViewState, show_dashboard},
+};
 
 enum Command {
     Mode(PerformanceMode),
@@ -43,6 +46,11 @@ enum Command {
     Plugin(String, bool),
     Automation(u32, Vec<AutomationRule>),
     PowerPreset(Vec<PowerSetting>),
+    RefreshHost,
+    StopConflict(legion_common::ConflictSuite),
+    StopAllConflicts(Vec<legion_common::ConflictSuite>),
+    AgentAutostart(bool),
+    ManageLenovoStartup(bool),
 }
 
 enum Event {
@@ -58,10 +66,25 @@ enum Event {
 enum Demand {
     Dormant,
     State,
-    Samples { gpu: bool },
+    Dashboard,
+    Battery,
+    Settings,
+}
+
+fn page_demand(page: Page) -> Demand {
+    match page {
+        Page::Dashboard | Page::Gpu => Demand::Dashboard,
+        Page::Battery => Demand::Battery,
+        Page::Settings => Demand::Settings,
+        _ => Demand::State,
+    }
 }
 
 pub fn run(mock: bool) -> Result<(), Box<dyn std::error::Error>> {
+    run_with_settings(mock, false)
+}
+
+pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::error::Error>> {
     slint::BackendSelector::new()
         .backend_name("winit".into())
         .renderer_name("software".into())
@@ -70,6 +93,10 @@ pub fn run(mock: bool) -> Result<(), Box<dyn std::error::Error>> {
     let device = window.global::<Device>();
     device.set_theme_mode(config::theme());
     device.set_autostart(config::autostart());
+    show_dashboard(&device, Default::default());
+    if settings {
+        device.set_page(Page::Settings);
+    }
     let state = Rc::new(RefCell::new(ViewState::default()));
 
     let client = Client::new(mock)?;
@@ -77,7 +104,7 @@ pub fn run(mock: bool) -> Result<(), Box<dyn std::error::Error>> {
         .enable_all()
         .build()?;
     let (commands, incoming) = mpsc::channel(1);
-    let (demand, activity) = watch::channel(Demand::Samples { gpu: mock });
+    let (demand, activity) = watch::channel(Demand::Dormant);
     let (events, updates) = ui_channel::channel();
     let (shutdown, stop) = oneshot::channel();
     let worker = thread::Builder::new()
@@ -99,6 +126,10 @@ pub fn run(mock: bool) -> Result<(), Box<dyn std::error::Error>> {
     let close_demand = demand.clone();
     window.window().on_close_requested(move || {
         close_demand.send_replace(Demand::Dormant);
+        // Let the backend handle the close event before ending its message loop.
+        slint::Timer::single_shot(Duration::ZERO, || {
+            slint::quit_event_loop().ok();
+        });
         CloseRequestResponse::HideWindow
     });
     window.show()?;
@@ -126,12 +157,8 @@ pub fn run(mock: bool) -> Result<(), Box<dyn std::error::Error>> {
             || native_handle.is_some_and(|handle| unsafe { IsIconic(handle) } != 0)
         {
             Demand::Dormant
-        } else if device.get_page() != Page::Dashboard || device.get_paused() {
-            Demand::State
         } else {
-            Demand::Samples {
-                gpu: mock || device.get_gpu_poll(),
-            }
+            page_demand(device.get_page())
         };
         demand.send_if_modified(|value| {
             let changed = *value != active;
@@ -156,12 +183,17 @@ pub fn run(mock: bool) -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 Event::Disconnected => {
+                    if device.get_connected() {
+                        show_dashboard(&device, Default::default());
+                        if settings {
+                            device.set_page(Page::Settings);
+                        }
+                    }
                     device.set_connected(false);
                     device.set_writable(false);
                 }
             }
         }
-        state.sample(&window, matches!(active, Demand::Samples { .. }));
         let mode = device.get_theme_mode();
         if mode != preference
             || (mode == 0 && Instant::now() >= next_theme_check)
@@ -184,6 +216,17 @@ pub fn run(mock: bool) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn fan_draft(device: &Device) -> Option<[u16; 10]> {
+    device
+        .get_fan_draft()
+        .iter()
+        .map(u16::try_from)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?
+        .try_into()
+        .ok()
+}
+
 fn bind_commands(window: &AppWindow, queue: mpsc::Sender<Command>, state: &Rc<RefCell<ViewState>>) {
     let device = window.global::<Device>();
     let send = submitter(window, queue.clone());
@@ -201,33 +244,129 @@ fn bind_commands(window: &AppWindow, queue: mpsc::Sender<Command>, state: &Rc<Re
         send(Command::Advanced(AdvancedAction::RapidCharge { enabled }))
     });
     let send = submitter(window, queue.clone());
+    device.on_set_always_on_usb(move |value| {
+        let mode = match value {
+            0 => AlwaysOnUsbMode::Off,
+            1 => AlwaysOnUsbMode::OnWhenSleeping,
+            2 => AlwaysOnUsbMode::OnAlways,
+            _ => return,
+        };
+        send(Command::Advanced(AdvancedAction::AlwaysOnUsb { mode }));
+    });
+    let send = submitter(window, queue.clone());
+    device.on_set_night_charge(move |enabled| {
+        send(Command::Advanced(AdvancedAction::BatteryNightCharge {
+            enabled,
+        }));
+    });
+    let send = submitter(window, queue.clone());
+    device.on_set_flip_to_start(move |enabled| {
+        send(Command::Advanced(AdvancedAction::FlipToStart { enabled }));
+    });
+    let send = submitter(window, queue.clone());
+    device
+        .on_set_logo(move |enabled| send(Command::Advanced(AdvancedAction::LogoLight { enabled })));
+    let send = submitter(window, queue.clone());
+    device
+        .on_set_fn_lock(move |enabled| send(Command::Advanced(AdvancedAction::FnLock { enabled })));
+    let send = submitter(window, queue.clone());
+    device.on_set_win_key_lock(move |enabled| {
+        send(Command::Advanced(AdvancedAction::WinKeyLock { enabled }))
+    });
+    let send = submitter(window, queue.clone());
+    device.on_set_touchpad_lock(move |enabled| {
+        send(Command::Advanced(AdvancedAction::TouchpadLock { enabled }))
+    });
+    let send = submitter(window, queue.clone());
     device.on_set_refresh(move |value| {
         if let Ok(hz) = u32::try_from(value) {
             send(Command::Advanced(AdvancedAction::RefreshRate { hz }));
         }
     });
     let send = submitter(window, queue.clone());
+    device.on_set_hdr(move |enabled| send(Command::Advanced(AdvancedAction::Hdr { enabled })));
+    let send = submitter(window, queue.clone());
+    device.on_set_overdrive(move |enabled| {
+        send(Command::Advanced(AdvancedAction::Overdrive { enabled }))
+    });
+    let send = submitter(window, queue.clone());
+    device.on_restart_gpu(move || send(Command::Advanced(AdvancedAction::RestartDiscreteGpu)));
+    let send = submitter(window, queue.clone());
+    let view = window.as_weak();
+    device.on_set_screen_level(move |index| {
+        if let Some(window) = view.upgrade()
+            && let Ok(index) = usize::try_from(index)
+            && let Some(percent) = window
+                .global::<Device>()
+                .get_screen_levels()
+                .row_data(index)
+            && let Ok(percent) = u8::try_from(percent)
+        {
+            send(Command::Advanced(AdvancedAction::ScreenBrightness {
+                percent,
+            }));
+        }
+    });
+    let send = submitter(window, queue.clone());
     device.on_set_graphics(move |value| {
-        let mode = if value == 1 {
-            GraphicsMode::Discrete
-        } else {
-            GraphicsMode::Hybrid
+        let mode = match value {
+            0 => GraphicsMode::Hybrid,
+            1 => GraphicsMode::Discrete,
+            2 => GraphicsMode::HybridIGpuOnly,
+            3 => GraphicsMode::HybridAuto,
+            _ => return,
         };
         send(Command::Advanced(AdvancedAction::GraphicsMode { mode }));
     });
     let send = submitter(window, queue.clone());
     device.on_set_power(move |index, watts| {
-        let limit = match index {
-            0 => PowerLimit::CpuPl1,
-            1 => PowerLimit::CpuPl2,
-            2 => PowerLimit::GpuTgp,
-            _ => return,
+        let Some(&limit) = usize::try_from(index)
+            .ok()
+            .and_then(|index| PowerLimit::ALL.get(index))
+        else {
+            return;
         };
         if let Ok(watts) = u32::try_from(watts) {
             send(Command::Advanced(AdvancedAction::PowerLimit {
                 limit,
                 watts,
             }));
+        }
+    });
+    let send = submitter(window, queue.clone());
+    device.on_toggle_fan_full_speed(move |enabled| {
+        send(Command::Advanced(AdvancedAction::FanFullSpeed { enabled }))
+    });
+    let send = submitter(window, queue.clone());
+    device.on_reset_fan_table(move || send(Command::Advanced(AdvancedAction::ResetFanTable)));
+    let weak = window.as_weak();
+    device.on_edit_fan_point(move |index, delta| {
+        let Some(window) = weak.upgrade() else { return };
+        let device = window.global::<Device>();
+        let Some(mut levels) = fan_draft(&device) else {
+            return;
+        };
+        let Ok(i) = usize::try_from(index) else {
+            return;
+        };
+        if i >= levels.len() {
+            return;
+        }
+        let Ok(next) = u16::try_from(i32::from(levels[i]).saturating_add(delta)) else {
+            return;
+        };
+        levels[i] = next;
+        if legion_common::validate_fan_table(&levels).is_ok() {
+            crate::bindings::set_fan_draft(&device, Some(levels));
+        }
+    });
+    let weak = window.as_weak();
+    let send = submitter(window, queue.clone());
+    device.on_apply_fan_table(move || {
+        if let Some(window) = weak.upgrade()
+            && let Some(levels) = fan_draft(&window.global::<Device>())
+        {
+            send(Command::Advanced(AdvancedAction::FanTable { levels }));
         }
     });
     let send = submitter(window, queue.clone());
@@ -267,6 +406,39 @@ fn bind_commands(window: &AppWindow, queue: mpsc::Sender<Command>, state: &Rc<Re
             }
         }
     });
+    let send = submitter(window, queue.clone());
+    device.on_refresh_host_settings(move || send(Command::RefreshHost));
+    let send = submitter(window, queue.clone());
+    device.on_manage_lenovo_startup(move |pause| send(Command::ManageLenovoStartup(pause)));
+    let send = submitter(window, queue.clone());
+    device.on_stop_conflict_suite(move |id| {
+        if let Ok(index) = usize::try_from(id)
+            && let Some(&suite) = legion_common::ConflictSuite::ALL.get(index)
+        {
+            send(Command::StopConflict(suite));
+        }
+    });
+    let send = submitter(window, queue.clone());
+    let view = window.as_weak();
+    device.on_stop_all_conflicts(move || {
+        let Some(window) = view.upgrade() else { return };
+        let suites: Vec<_> = window
+            .global::<Device>()
+            .get_conflict_suites()
+            .iter()
+            .filter(|row| row.can_stop)
+            .filter_map(|row| {
+                usize::try_from(row.id)
+                    .ok()
+                    .and_then(|index| legion_common::ConflictSuite::ALL.get(index).copied())
+            })
+            .collect();
+        if !suites.is_empty() {
+            send(Command::StopAllConflicts(suites));
+        }
+    });
+    let send = submitter(window, queue.clone());
+    device.on_set_agent_autostart(move |enabled| send(Command::AgentAutostart(enabled)));
     let send = submitter(window, queue);
     let view = window.as_weak();
     let data = state.clone();
@@ -309,20 +481,6 @@ fn submitter(window: &AppWindow, queue: mpsc::Sender<Command>) -> impl Fn(Comman
 fn bind_preferences(window: &AppWindow, state: &Rc<RefCell<ViewState>>) {
     let device = window.global::<Device>();
     let view = window.as_weak();
-    device.on_toggle_pause(move || {
-        if let Some(window) = view.upgrade() {
-            let device = window.global::<Device>();
-            device.set_paused(!device.get_paused());
-        }
-    });
-    let view = window.as_weak();
-    device.on_toggle_gpu_poll(move || {
-        if let Some(window) = view.upgrade() {
-            let device = window.global::<Device>();
-            device.set_gpu_poll(!device.get_gpu_poll());
-        }
-    });
-    let view = window.as_weak();
     device.on_set_theme(move |mode| {
         if let Some(window) = view.upgrade() {
             let device = window.global::<Device>();
@@ -355,12 +513,6 @@ fn bind_preferences(window: &AppWindow, state: &Rc<RefCell<ViewState>>) {
                 .global::<Device>()
                 .set_error(format!("无法打开 Windows 服务（{error}）").into());
         }
-    });
-    let data = state.clone();
-    let view = window.as_weak();
-    device.on_export_csv(move || {
-        let csv = data.borrow().csv();
-        export(&view, "legion-telemetry.csv", "csv", csv.as_bytes());
     });
     let data = state.clone();
     let view = window.as_weak();
@@ -414,20 +566,41 @@ async fn observe(
 async fn observe_while(client: &Client, events: &ui_channel::Sender<Event>, demand: Demand) {
     match demand {
         Demand::Dormant => std::future::pending::<()>().await,
+        Demand::Settings => loop {
+            // Ask the live host only if it advertises the new optional settings block.
+            // Older v1 Agents still link normally and simply don't expose the new controls.
+            let result = match client.snapshot().await {
+                Ok(state)
+                    if state
+                        .extensions
+                        .as_ref()
+                        .is_some_and(|ext| ext.host_settings.is_some()) =>
+                {
+                    client.refresh_host_settings().await.or(Ok(state))
+                }
+                state => state,
+            };
+            send_snapshot(events, result);
+            tokio::time::sleep(Duration::from_secs(8)).await;
+        },
         Demand::State => loop {
             send_snapshot(events, client.snapshot().await);
             tokio::time::sleep(Duration::from_secs(3)).await;
         },
-        Demand::Samples { gpu } => loop {
-            match client.subscribe_with_gpu(gpu).await {
+        Demand::Dashboard | Demand::Battery => loop {
+            let result = if demand == Demand::Dashboard {
+                client.subscribe().await
+            } else {
+                client.subscribe_with_gpu(false).await
+            };
+            match result {
                 Ok((snapshot, mut subscription)) => {
                     let _ = events.send(Event::Snapshot(Box::new(snapshot)));
                     while let Ok(snapshot) = subscription.next().await {
                         let _ = events.send(Event::Snapshot(Box::new(snapshot)));
                     }
                 }
-                Err(_) if !gpu => {
-                    // Older agents do not know the passive request. Preserve controls without starting GPU polling.
+                Err(_) if demand == Demand::Battery => {
                     send_snapshot(events, client.snapshot().await);
                     tokio::time::sleep(Duration::from_secs(3)).await;
                     continue;
@@ -464,6 +637,28 @@ async fn apply_commands(
                 client.replace_automation(revision, rules).await
             }
             Command::PowerPreset(limits) => client.apply_power_preset(limits).await,
+            Command::RefreshHost => client.refresh_host_settings().await,
+            Command::StopConflict(suite) => client.manage_conflict_suite(suite, true).await,
+            Command::StopAllConflicts(suites) => {
+                let mut latest = None;
+                let mut failure = None;
+                for suite in suites {
+                    match client.manage_conflict_suite(suite, true).await {
+                        Ok(snapshot) => latest = Some(snapshot),
+                        Err(error) => {
+                            failure = Some(error);
+                            break;
+                        }
+                    }
+                }
+                match (failure, latest) {
+                    (Some(error), _) => Err(error),
+                    (None, Some(snapshot)) => Ok(snapshot),
+                    (None, None) => client.refresh_host_settings().await,
+                }
+            }
+            Command::AgentAutostart(enabled) => client.set_agent_autostart(enabled).await,
+            Command::ManageLenovoStartup(pause) => client.manage_lenovo_startup(pause).await,
         };
         let _ = events.send(Event::CommandFinished {
             result: result.map(Box::new).map_err(command_error),
@@ -478,13 +673,11 @@ fn command_error(error: IpcError) -> String {
         IpcError::Api(ApiError::Unsupported) => "当前设备或模式不支持此操作。",
         IpcError::Api(ApiError::AccessDenied) => "驱动拒绝访问，请检查 Agent 的运行权限。",
         IpcError::Api(ApiError::RequiresAc) => "请接通交流电源后重试。",
-        IpcError::Api(ApiError::Conflict) => "联想后台服务正在控制设备，请查看设置与诊断。",
+        IpcError::Api(ApiError::Conflict) => "联想官方软件正在运行，请前往「设置与诊断」关闭。",
         IpcError::Api(ApiError::InvalidValue) => "请求的数值或配置超出设备允许的范围。",
         IpcError::Api(ApiError::ControlLease) => "有更高优先级的操作正在使用此功能。",
         IpcError::Api(ApiError::Backend) => "设备操作失败，请查看 Agent 日志。",
-        IpcError::Api(ApiError::AutomationChanged) => {
-            "规则已在其他窗口更改，请放弃当前草稿后重试。"
-        }
+        IpcError::Api(ApiError::AutomationChanged) => "规则已在其他窗口更改，请撤销修改后重试。",
         IpcError::Timeout => "等待 Agent 响应超时。",
         IpcError::UnexpectedResponse => "Agent 返回了无法识别的响应。",
         IpcError::Io(error) => return format!("无法连接 Agent（{error}）"),
@@ -639,5 +832,47 @@ fn save_path(owner: Option<HWND>, name: &str, extension: &str) -> io::Result<Opt
         Ok(None)
     } else {
         Err(io::Error::other(format!("Win32 dialog {error:#x}")))
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+mod battery_subscription_tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "82WM acceptance: requires an isolated, elevated real Agent with no dashboard clients"]
+    async fn real_battery_page_streams_without_gpu_telemetry() {
+        i_slint_backend_testing::init_no_event_loop();
+        let window = AppWindow::new().unwrap();
+        let device = window.global::<Device>();
+        device.set_page(Page::Battery);
+        let client = Client::new(false).unwrap();
+        let (events, updates) = ui_channel::channel();
+        let mut view = ViewState::default();
+        tokio::select! {
+            () = observe_while(&client, &events, page_demand(device.get_page())) => {
+                panic!("battery observation exited early");
+            }
+            () = async {
+                let mut ticks = 0;
+                while ticks < 12 {
+                    if let Ok(Event::Snapshot(snapshot)) = updates.try_recv() {
+                        assert!(!snapshot.mock);
+                        assert!(snapshot.telemetry.gpu_celsius.is_none());
+                        assert!(snapshot.telemetry.gpu_percent.is_none());
+                        assert!(snapshot.telemetry.gpu_mhz.is_none());
+                        assert!(snapshot.advanced.discrete_gpu.is_none());
+                        let battery = snapshot.advanced.battery_health.as_ref().unwrap();
+                        println!("battery page: {:.1} °C; GPU fields absent", f64::from(battery.temp_deci_c.unwrap()) / 10.0);
+                        view.update(&window, *snapshot);
+                        assert!(device.get_battery_visible());
+                        assert_eq!(device.get_page(), Page::Battery);
+                        ticks += 1;
+                    }
+                    tokio::time::sleep(Duration::from_millis(75)).await;
+                }
+            } => {}
+            () = tokio::time::sleep(Duration::from_secs(25)) => panic!("battery stream timed out"),
+        }
     }
 }

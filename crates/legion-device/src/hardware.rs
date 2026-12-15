@@ -1,95 +1,96 @@
+use std::time::{Duration, Instant};
+
 use legion_common::{
-    AdvancedAction, AdvancedState, BiosVersion, DriverHealth, DriverStatus, HalError,
-    HardwareEvent, MachineInformation, PerformanceMode, PowerLimit, Snapshot,
+    AdvancedAction, AdvancedState, AlwaysOnUsbMode, BatteryHealth, DriverStatus, GraphicsMode,
+    HalError, HardwareEvent, KeyboardKind, PerformanceMode, Snapshot,
 };
 use legion_hal::{
-    BASIC_MODES, Hardware,
+    Hardware,
     backends::{
-        display,
+        battery as battery_pack, display,
         energy_drv::EnergyDriver,
-        keyboard,
+        gpu, keyboard,
         notifications::WindowNotifications,
         power::power_status,
-        wmi::{FirmwareProbe, WmiHandle},
+        wmi::{OdBackend, WmiHandle},
     },
 };
 
 use crate::{
-    cache::{self, Fingerprint},
-    features::{CompositeFeature, EnergyConservation, HardwareFeature},
+    controllers::godmode::GodMode,
+    detection,
+    features::{
+        CompositeFeature, EnergyConservation, HardwareFeature, Overdrive, UefiFlipToStart,
+        WmiFlipToStart, peripheral_locks::PeripheralLocks,
+    },
     quirks::{Feature, Policy, Quirks},
 };
 
+#[derive(Clone, Copy)]
+enum WhiteKeyboardBackend {
+    LightingWmi,
+    EnergyDriver,
+}
+
 pub struct WindowsHardware {
+    white_keyboard: Option<WhiteKeyboardBackend>,
+    peripheral_locks: PeripheralLocks,
     wmi: WmiHandle,
     battery: Option<CompositeFeature<bool>>,
+    flip_to_start: Option<CompositeFeature<bool>>,
+    flip_last_read: Instant,
+    overdrive: Option<CompositeFeature<bool>>,
+    last_display_wmi: Instant,
+    energy_power_settings: bool,
     snapshot: Snapshot,
     notifications: Option<WindowNotifications>,
     policy: Policy,
-    requested_custom_mode: bool,
-    verified_limits: Vec<(PowerLimit, u32)>,
+    godmode: GodMode,
 }
 
 impl WindowsHardware {
     pub async fn detect(quirks: Quirks, use_cache: bool) -> Result<Self, HalError> {
         let wmi = WmiHandle::start().await?;
-        let (identity, energy_health) = tokio::join!(
+        let (identity, energy_health, screen_brightness) = tokio::join!(
             wmi.identify(),
             tokio::task::spawn_blocking(EnergyDriver::health),
+            wmi.screen_brightness(),
         );
-        let identity = identity
-            .inspect_err(|error| tracing::warn!(%error, "machine identification unavailable"))
-            .ok();
-        let lenovo = identity
-            .as_ref()
-            .is_some_and(|id| id.manufacturer.eq_ignore_ascii_case("Lenovo"));
-        let machine_type = identity
-            .as_ref()
-            .and_then(|id| id.model.as_deref())
-            .and_then(machine_type);
-        let bios_version = identity
-            .as_ref()
-            .and_then(|id| id.bios_version.clone())
-            .map(BiosVersion::parse);
-        let cache = if use_cache && lenovo {
-            let fingerprint = machine_type
-                .as_deref()
-                .zip(bios_version.as_ref())
-                .filter(|(_, bios)| bios.version.is_some())
-                .map(|(kind, version)| Fingerprint::new(kind, &version.raw));
-            cache::default_path().zip(fingerprint)
-        } else {
-            None
-        };
-        let cached_mask = cache
-            .as_ref()
-            .and_then(|(path, fingerprint)| cache::load(path, fingerprint));
-        let firmware = wmi
-            .probe(cached_mask)
-            .await
-            .unwrap_or_else(|error| FirmwareProbe {
-                health: DriverStatus::from(&error),
-                ..FirmwareProbe::default()
-            });
-        if !firmware.feature_mask_cached
-            && let (Some((path, fingerprint)), Some(mask)) = (cache, firmware.feature_mask)
-            && let Err(error) = cache::save(&path, fingerprint, mask)
-        {
-            tracing::debug!(%error, "could not save firmware profile");
-        }
-        let vendor_modes = if lenovo {
-            supported_modes(&firmware)
-        } else {
-            Vec::new()
-        };
+        let detected = detection::probe(&wmi, identity, use_cache).await;
+        let lenovo = detected.lenovo;
         let mut battery = None;
         let energy_drv = energy_health.unwrap_or(DriverStatus::Failed);
         if lenovo && energy_drv == DriverStatus::Ready {
             let candidate: Box<dyn HardwareFeature<State = bool>> = Box::new(EnergyConservation);
             battery = CompositeFeature::detect([candidate]).await;
         }
+        let energy_power_settings = lenovo && energy_drv == DriverStatus::Ready;
+        let (pack, flip_to_start) =
+            tokio::join!(read_power_settings(energy_power_settings), async {
+                if !lenovo {
+                    return None;
+                }
+                let candidates: [Box<dyn HardwareFeature<State = bool>>; 2] = [
+                    Box::new(WmiFlipToStart(wmi.clone())),
+                    Box::new(UefiFlipToStart),
+                ];
+                CompositeFeature::detect(candidates).await
+            },);
+        let display = display::readings();
         let mut advanced = AdvancedState {
-            display: display::status().ok(),
+            always_on_usb: pack.usb,
+            battery_night_charge: pack.night_charge,
+            flip_to_start: flip_to_start.as_ref().map(|(_, state)| *state),
+            custom_power_conflicts: if lenovo {
+                wmi.tuning_conflicts().await.ok()
+            } else {
+                None
+            },
+            display: display.display,
+            hdr: display.hdr,
+            panel: display.panel,
+            battery_health: pack.health,
+            screen_brightness: screen_brightness.ok(),
             rapid_charge: if battery.is_some() {
                 rapid_charge().await
             } else {
@@ -97,44 +98,87 @@ impl WindowsHardware {
             },
             ..AdvancedState::default()
         };
+        let mut white_keyboard = None;
+        let mut overdrive = None;
         if lenovo {
-            let (graphics, power, lighting) = tokio::join!(
-                wmi.graphics_mode(),
+            let (graphics, power, lighting, logo_light, od) = tokio::join!(
+                wmi.graphics_modes(),
                 wmi.custom_power(),
-                tokio::task::spawn_blocking(keyboard::detect)
+                tokio::task::spawn_blocking(keyboard::detect),
+                wmi.logo_light(),
+                CompositeFeature::detect([
+                    Box::new(Overdrive(wmi.clone(), OdBackend::Capability))
+                        as Box<dyn HardwareFeature<State = bool>>,
+                    Box::new(Overdrive(wmi.clone(), OdBackend::GameZone)),
+                ]),
             );
-            advanced.graphics = graphics.ok();
+            if let Ok((mode, modes)) = graphics {
+                advanced.graphics = Some(mode);
+                advanced.graphics_modes = modes;
+                advanced.gpu_restart_supported = true;
+            }
+            if let Some((feature, state)) = od {
+                advanced.overdrive = Some(state);
+                overdrive = Some(feature);
+            }
+            advanced.logo_light = logo_light.ok();
             advanced.custom_power = power.ok();
             if let Ok(Ok((kind, brightness))) = lighting {
                 advanced.keyboard = Some(kind);
                 advanced.keyboard_brightness = brightness;
+            } else if matches!(lighting, Ok(Err(HalError::Unsupported))) {
+                let energy_lighting = if energy_drv == DriverStatus::Ready {
+                    run_blocking(|| EnergyDriver::open()?.white_keyboard())
+                        .await
+                        .ok()
+                } else {
+                    None
+                };
+                // A positively probed EnergyDrv interface works independently of Lenovo WMI access.
+                let white = match energy_lighting {
+                    Some(state) => Some((WhiteKeyboardBackend::EnergyDriver, state)),
+                    None => wmi
+                        .probe_white_keyboard()
+                        .await
+                        .ok()
+                        .map(|state| (WhiteKeyboardBackend::LightingWmi, state)),
+                };
+                if let Some((backend, (level, max_level))) = white {
+                    tracing::debug!(level, max_level, "white keyboard detected");
+                    white_keyboard = Some(backend);
+                    advanced.keyboard = Some(KeyboardKind::White);
+                    advanced.keyboard_brightness = Some(level);
+                    advanced.white_keyboard_max_level = Some(max_level);
+                }
             }
         }
-        let mut machine = MachineInformation {
-            model: identity
-                .as_ref()
-                .and_then(|id| id.system_family.clone().or_else(|| id.model.clone())),
-            machine_type,
-            bios_version,
-            drivers: DriverHealth {
-                lenovo_wmi: firmware.health,
-                energy_drv,
-            },
-            firmware_feature_mask: firmware.feature_mask,
-            battery_backend: battery.as_ref().map(|(feature, _)| feature.backend()),
-            firmware_profile_cached: firmware.feature_mask_cached,
-            applied_quirks: Vec::new(),
-        };
+        let mut machine = detected.machine(
+            energy_drv,
+            battery.as_ref().map(|(feature, _)| feature.backend()),
+        );
         let policy = if lenovo {
             quirks.policy(&machine)
         } else {
             Policy::default()
         };
+        let peripheral_locks = if lenovo {
+            PeripheralLocks::detect(
+                &wmi,
+                detected
+                    .fn_lock_inverted
+                    .filter(|_| energy_drv == DriverStatus::Ready),
+                &policy,
+                &mut advanced,
+            )
+            .await
+        } else {
+            PeripheralLocks::default()
+        };
         machine.applied_quirks.clone_from(&policy.applied);
         let snapshot = Snapshot {
             mock: false,
-            performance_mode: firmware.mode.filter(|_| lenovo),
-            performance_modes: vendor_modes,
+            performance_mode: detected.mode(),
+            performance_modes: detected.vendor_modes,
             battery_conservation: battery.as_ref().map(|(_, state)| *state),
             machine: Some(machine),
             conflicts: wmi.conflicts().await.ok(),
@@ -144,14 +188,42 @@ impl WindowsHardware {
             extensions: None,
         };
         Ok(Self {
+            white_keyboard,
+            peripheral_locks,
             wmi,
             battery: battery.map(|(feature, _)| feature),
+            flip_to_start: flip_to_start.map(|(feature, _)| feature),
+            flip_last_read: Instant::now(),
+            overdrive,
+            last_display_wmi: Instant::now(),
+            energy_power_settings,
             snapshot,
             notifications: None,
             policy,
-            requested_custom_mode: false,
-            verified_limits: Vec::new(),
+            godmode: GodMode::default(),
         })
+    }
+
+    fn update_display(&mut self) {
+        let display = display::readings();
+        self.snapshot.advanced.display = display.display;
+        self.snapshot.advanced.hdr = display.hdr;
+        self.snapshot.advanced.panel = display.panel;
+    }
+
+    async fn check_power_setting_write(&self) -> Result<(), HalError> {
+        if power_status()?.ACLineStatus != 1 {
+            return Err(HalError::RequiresAc);
+        }
+        if !self
+            .wmi
+            .tuning_conflicts()
+            .await
+            .is_ok_and(|names| names.is_empty())
+        {
+            return Err(HalError::Conflict);
+        }
+        Ok(())
     }
 
     async fn check_conflicts(&mut self) -> Result<(), HalError> {
@@ -185,19 +257,49 @@ impl Hardware for WindowsHardware {
                     state.battery_conservation = None;
                     state.advanced.rapid_charge = None;
                 }
+                Feature::AlwaysOnUsb => state.advanced.always_on_usb = None,
+                Feature::BatteryNightCharge => state.advanced.battery_night_charge = None,
+                Feature::FlipToStart => state.advanced.flip_to_start = None,
                 Feature::CustomPower => state.advanced.custom_power = None,
                 Feature::CustomFanCurve => {
                     if let Some(mode) = state.advanced.custom_power.as_mut() {
                         mode.firmware_fans.clear();
+                        mode.fan_table = None;
+                        mode.fan_full_speed = None;
                     }
                 }
-                Feature::GraphicsMode => state.advanced.graphics = None,
+                Feature::GraphicsMode => {
+                    state.advanced.graphics = None;
+                    state.advanced.graphics_modes.clear();
+                    state.advanced.graphics_requires_reboot = false;
+                    state.advanced.gpu_restart_supported = false;
+                }
+                Feature::Hdr => state.advanced.hdr = None,
+                Feature::Overdrive => state.advanced.overdrive = None,
+                Feature::RestartDiscreteGpu => state.advanced.gpu_restart_supported = false,
                 Feature::DisplayRefresh => state.advanced.display = None,
+                Feature::ScreenBrightness => state.advanced.screen_brightness = None,
                 Feature::KeyboardRgb => {
-                    state.advanced.keyboard = None;
-                    state.advanced.keyboard_brightness = None;
-                    state.advanced.keyboard_color = None;
-                    state.advanced.keyboard_zones = None;
+                    if state.advanced.keyboard != Some(KeyboardKind::White) {
+                        state.advanced.keyboard = None;
+                        state.advanced.keyboard_brightness = None;
+                        state.advanced.keyboard_color = None;
+                        state.advanced.keyboard_zones = None;
+                    }
+                }
+                Feature::LogoLight => state.advanced.logo_light = None,
+                Feature::FnLock => state.advanced.fn_lock = None,
+                Feature::WinKeyLock => state.advanced.win_key_lock = None,
+                Feature::TouchpadLock => {
+                    state.advanced.touchpad_lock = None;
+                    state.advanced.touchpad_lock_backend = None;
+                }
+                Feature::KeyboardWhite => {
+                    if state.advanced.keyboard == Some(KeyboardKind::White) {
+                        state.advanced.keyboard = None;
+                        state.advanced.keyboard_brightness = None;
+                        state.advanced.white_keyboard_max_level = None;
+                    }
                 }
             }
         }
@@ -219,24 +321,101 @@ impl Hardware for WindowsHardware {
             self.snapshot.battery_conservation = battery.get_state().await.ok();
             self.snapshot.advanced.rapid_charge = rapid_charge().await;
         }
-        self.snapshot.advanced.display = display::status().ok();
-        if self.snapshot.advanced.custom_power.is_some()
-            && let Ok(power) = self.wmi.custom_power().await
+        self.update_display();
+        self.snapshot.advanced.screen_brightness = self.wmi.screen_brightness().await.ok();
+        if self.last_display_wmi.elapsed() >= Duration::from_secs(30) {
+            self.last_display_wmi = Instant::now();
+            self.refresh_peripheral_locks().await;
+            if let Some(control) = &self.overdrive {
+                self.snapshot.advanced.overdrive = control.get_state().await.ok();
+            }
+            if self.snapshot.advanced.logo_light.is_some() {
+                self.snapshot.advanced.logo_light = self.wmi.logo_light().await.ok();
+            }
+            if !self.snapshot.advanced.graphics_modes.is_empty()
+                && let Ok((mode, modes)) = self.wmi.graphics_modes().await
+            {
+                self.snapshot.advanced.graphics = Some(mode);
+                self.snapshot.advanced.graphics_modes = modes;
+            }
+        }
+        self.refresh_white_backlight().await;
+        let pack = read_power_settings(self.energy_power_settings).await;
+        self.snapshot.advanced.battery_health = pack.health;
+        self.snapshot.advanced.always_on_usb = pack.usb;
+        self.snapshot.advanced.battery_night_charge = pack.night_charge;
+        // Firmware policy is slow-changing and doesn't need to be queried on every telemetry refresh.
+        if let Some(flip) = &self.flip_to_start
+            && self.flip_last_read.elapsed() >= Duration::from_secs(30)
         {
-            self.snapshot.advanced.custom_power = Some(power);
+            self.flip_last_read = Instant::now();
+            self.snapshot.advanced.flip_to_start = flip.get_state().await.ok();
+        }
+        if self.snapshot.advanced.custom_power.is_some() {
+            self.snapshot.advanced.custom_power_conflicts = self.wmi.tuning_conflicts().await.ok();
+            if let Ok(power) = self.wmi.custom_power().await {
+                self.snapshot.advanced.custom_power = Some(power);
+            }
         }
         if was_custom && self.snapshot.performance_mode.is_some() {
-            self.requested_custom_mode = false;
-            self.verified_limits.clear();
+            self.godmode.clear();
         }
     }
 
-    async fn resume(&mut self) {
-        if !self.policy.reapply_custom_mode_on_resume || !self.requested_custom_mode {
-            self.refresh().await;
+    async fn refresh_white_backlight(&mut self) {
+        if let Some(backend) = self.white_keyboard
+            && !self.policy.disabled.contains(&Feature::KeyboardWhite)
+        {
+            self.snapshot.advanced.keyboard_brightness = match backend {
+                WhiteKeyboardBackend::LightingWmi => self.wmi.white_keyboard_level().await.ok(),
+                WhiteKeyboardBackend::EnergyDriver => {
+                    match run_blocking(|| EnergyDriver::open()?.white_keyboard()).await {
+                        Ok((level, max_level)) => {
+                            self.snapshot.advanced.white_keyboard_max_level = Some(max_level);
+                            Some(level)
+                        }
+                        Err(_) => None,
+                    }
+                }
+            };
+        }
+    }
+
+    async fn refresh_peripheral_locks(&mut self) {
+        self.peripheral_locks
+            .read(&self.wmi, &mut self.snapshot.advanced)
+            .await;
+    }
+
+    async fn refresh_rate_hotkey(&mut self) {
+        self.update_display();
+        if !run_blocking(legion_hal::backends::conflicts::fn_configured_disabled)
+            .await
+            .unwrap_or(false)
+        {
+            // Let the OEM handler own the key. WM_DISPLAYCHANGE will pick up a subsequent change.
             return;
         }
-        let limits = self.verified_limits.clone();
+        if self.policy.disabled.contains(&Feature::DisplayRefresh)
+            || self.check_power_setting_write().await.is_err()
+        {
+            return;
+        }
+        if let Err(error) = display::cycle_internal_refresh() {
+            tracing::debug!(%error, "Fn+R refresh-rate switch rejected");
+        }
+        self.update_display();
+    }
+
+    async fn resume(&mut self) {
+        self.refresh_peripheral_locks().await;
+        let Some(limits) = self
+            .godmode
+            .replay(self.policy.reapply_custom_mode_on_resume)
+        else {
+            self.refresh().await;
+            return;
+        };
         let result = async {
             self.apply_advanced(AdvancedAction::ActivateCustomMode)
                 .await?;
@@ -303,8 +482,7 @@ impl Hardware for WindowsHardware {
             custom.active = custom.active && result.is_err();
         }
         if result.is_ok() {
-            self.requested_custom_mode = false;
-            self.verified_limits.clear();
+            self.godmode.clear();
         }
         result
     }
@@ -327,10 +505,27 @@ impl Hardware for WindowsHardware {
     async fn apply_advanced(&mut self, action: AdvancedAction) -> Result<(), HalError> {
         let feature = match &action {
             AdvancedAction::RefreshRate { .. } => Feature::DisplayRefresh,
+            AdvancedAction::ScreenBrightness { .. } => Feature::ScreenBrightness,
             AdvancedAction::GraphicsMode { .. } => Feature::GraphicsMode,
             AdvancedAction::RapidCharge { .. } => Feature::BatteryConservation,
+            AdvancedAction::AlwaysOnUsb { .. } => Feature::AlwaysOnUsb,
+            AdvancedAction::BatteryNightCharge { .. } => Feature::BatteryNightCharge,
+            AdvancedAction::FlipToStart { .. } => Feature::FlipToStart,
+            AdvancedAction::LogoLight { .. } => Feature::LogoLight,
+            AdvancedAction::FnLock { .. } => Feature::FnLock,
+            AdvancedAction::WinKeyLock { .. } => Feature::WinKeyLock,
+            AdvancedAction::TouchpadLock { .. } => Feature::TouchpadLock,
+            AdvancedAction::Hdr { .. } => Feature::Hdr,
+            AdvancedAction::Overdrive { .. } => Feature::Overdrive,
+            AdvancedAction::RestartDiscreteGpu => Feature::RestartDiscreteGpu,
             AdvancedAction::ActivateCustomMode | AdvancedAction::PowerLimit { .. } => {
                 Feature::CustomPower
+            }
+            AdvancedAction::FanFullSpeed { .. }
+            | AdvancedAction::FanTable { .. }
+            | AdvancedAction::ResetFanTable => Feature::CustomFanCurve,
+            AdvancedAction::KeyboardBrightness { .. } if self.white_keyboard.is_some() => {
+                Feature::KeyboardWhite
             }
             AdvancedAction::KeyboardColor { .. }
             | AdvancedAction::KeyboardZones { .. }
@@ -354,45 +549,156 @@ impl Hardware for WindowsHardware {
                 self.snapshot.advanced.rapid_charge = rapid_charge().await;
                 result
             }
+            AdvancedAction::AlwaysOnUsb { mode } => {
+                if self.snapshot.advanced.always_on_usb.is_none() {
+                    return Err(HalError::Unsupported);
+                }
+                self.check_power_setting_write().await?;
+                let result =
+                    run_blocking(move || EnergyDriver::open()?.set_always_on_usb(mode)).await;
+                self.snapshot.advanced.always_on_usb = if result.is_ok() {
+                    Some(mode)
+                } else {
+                    run_blocking(|| EnergyDriver::open()?.always_on_usb())
+                        .await
+                        .ok()
+                };
+                result
+            }
+            AdvancedAction::BatteryNightCharge { enabled } => {
+                if self.snapshot.advanced.battery_night_charge.is_none() {
+                    return Err(HalError::Unsupported);
+                }
+                self.check_power_setting_write().await?;
+                let result =
+                    run_blocking(move || EnergyDriver::open()?.set_night_charge(enabled)).await;
+                self.snapshot.advanced.battery_night_charge = if result.is_ok() {
+                    Some(enabled)
+                } else {
+                    run_blocking(|| EnergyDriver::open()?.night_charge())
+                        .await
+                        .ok()
+                };
+                result
+            }
+            AdvancedAction::FnLock { enabled }
+            | AdvancedAction::WinKeyLock { enabled }
+            | AdvancedAction::TouchpadLock { enabled } => {
+                self.check_power_setting_write().await?;
+                let result = match action {
+                    AdvancedAction::FnLock { .. } => self.peripheral_locks.set_fn(enabled).await,
+                    AdvancedAction::WinKeyLock { .. } => {
+                        self.peripheral_locks.set_win(&self.wmi, enabled).await
+                    }
+                    AdvancedAction::TouchpadLock { .. } => {
+                        self.peripheral_locks.set_touchpad(enabled).await
+                    }
+                    _ => unreachable!("peripheral lock action"),
+                };
+                self.refresh_peripheral_locks().await;
+                result
+            }
+            AdvancedAction::LogoLight { enabled } => {
+                if self.snapshot.advanced.logo_light.is_none() {
+                    return Err(HalError::Unsupported);
+                }
+                self.check_power_setting_write().await?;
+                let result = self.wmi.set_logo_light(enabled).await;
+                self.snapshot.advanced.logo_light = self.wmi.logo_light().await.ok();
+                result
+            }
+            AdvancedAction::FlipToStart { enabled } => {
+                let flip = self.flip_to_start.as_ref().ok_or(HalError::Unsupported)?;
+                self.check_power_setting_write().await?;
+                let result = flip.set_state(enabled).await;
+                self.snapshot.advanced.flip_to_start = match &result {
+                    Ok(value) => Some(*value),
+                    Err(_) => flip.get_state().await.ok(),
+                };
+                result.map(|_| ())
+            }
+            AdvancedAction::Hdr { enabled } => {
+                if self.snapshot.advanced.hdr.is_none() {
+                    return Err(HalError::Unsupported);
+                }
+                self.check_power_setting_write().await?;
+                let result = run_blocking(move || display::set_hdr(enabled)).await;
+                self.update_display();
+                result
+            }
+            AdvancedAction::Overdrive { enabled } => {
+                let control = self.overdrive.as_ref().ok_or(HalError::Unsupported)?;
+                self.check_power_setting_write().await?;
+                let result = control.set_state(enabled).await;
+                self.snapshot.advanced.overdrive = control.get_state().await.ok();
+                result.map(|_| ())
+            }
+            AdvancedAction::RestartDiscreteGpu => {
+                self.check_power_setting_write().await?;
+                if self.snapshot.advanced.graphics_requires_reboot
+                    || self.policy.disabled.contains(&Feature::GraphicsMode)
+                    || !matches!(
+                        self.wmi.graphics_modes().await?.0,
+                        GraphicsMode::Hybrid | GraphicsMode::HybridAuto
+                    )
+                {
+                    return Err(HalError::Conflict);
+                }
+                run_blocking(gpu::restart).await
+            }
             AdvancedAction::RefreshRate { hz } => {
-                let result = display::set_refresh_rate(hz);
-                self.snapshot.advanced.display = display::status().ok();
+                self.check_power_setting_write().await?;
+                let result = run_blocking(move || display::set_refresh_rate(hz)).await;
+                self.update_display();
+                result
+            }
+            AdvancedAction::ScreenBrightness { percent } => {
+                self.check_power_setting_write().await?;
+                let result = self.wmi.set_screen_brightness(percent).await;
+                self.snapshot.advanced.screen_brightness = self.wmi.screen_brightness().await.ok();
                 result
             }
             AdvancedAction::GraphicsMode { mode } => {
-                if self.snapshot.advanced.graphics.is_none() {
+                if !self.snapshot.advanced.graphics_modes.contains(&mode) {
                     return Err(HalError::Unsupported);
+                }
+                self.check_power_setting_write().await?;
+                if self.snapshot.advanced.graphics_requires_reboot && mode.is_extended() {
+                    return Err(HalError::Conflict);
                 }
                 let result = self.wmi.set_graphics_mode(mode).await;
-                self.snapshot.advanced.graphics = self.wmi.graphics_mode().await.ok();
-                result
+                if let Ok(reboot) = result.as_ref() {
+                    self.snapshot.advanced.graphics_requires_reboot |= *reboot;
+                }
+                if let Ok((current, modes)) = self.wmi.graphics_modes().await {
+                    self.snapshot.advanced.graphics = Some(current);
+                    self.snapshot.advanced.graphics_modes = modes;
+                }
+                result.map(|_| ())
             }
-            action @ (AdvancedAction::ActivateCustomMode | AdvancedAction::PowerLimit { .. }) => {
-                if self.snapshot.advanced.custom_power.is_none() {
+            action @ (AdvancedAction::ActivateCustomMode
+            | AdvancedAction::PowerLimit { .. }
+            | AdvancedAction::FanFullSpeed { .. }
+            | AdvancedAction::FanTable { .. }
+            | AdvancedAction::ResetFanTable) => {
+                if self.policy.disabled.contains(&Feature::CustomPower)
+                    || self.snapshot.advanced.custom_power.is_none()
+                {
                     return Err(HalError::Unsupported);
                 }
-                let result = match action {
-                    AdvancedAction::PowerLimit { limit, watts } => {
-                        let result = self.wmi.set_power_limit(limit, watts).await;
-                        if result.is_ok() {
-                            self.verified_limits
-                                .retain(|&(existing, _)| existing != limit);
-                            self.verified_limits.push((limit, watts));
-                        }
-                        result
-                    }
-                    _ => self.wmi.set_custom_mode().await,
-                };
+                let conflicts = self.wmi.tuning_conflicts().await;
+                self.snapshot.advanced.custom_power_conflicts = conflicts.as_ref().ok().cloned();
+                if !conflicts.is_ok_and(|names| names.is_empty()) {
+                    return Err(HalError::Conflict);
+                }
+                let result = self.godmode.apply(&self.wmi, action).await;
                 self.snapshot.advanced.custom_power = self.wmi.custom_power().await.ok();
                 self.snapshot.performance_mode = self.wmi.performance().await.ok().flatten();
-                if result.is_ok() {
-                    self.requested_custom_mode = true;
-                }
                 result
             }
             action @ (AdvancedAction::KeyboardColor { .. }
             | AdvancedAction::KeyboardZones { .. }) => {
-                if self.snapshot.advanced.keyboard != Some(legion_common::KeyboardKind::FourZone) {
+                if self.snapshot.advanced.keyboard != Some(KeyboardKind::FourZone) {
                     return Err(HalError::Unsupported);
                 }
                 let level = self
@@ -422,13 +728,53 @@ impl Hardware for WindowsHardware {
                 if self.snapshot.advanced.keyboard.is_none() {
                     return Err(HalError::Unsupported);
                 }
-                let colors = self.snapshot.advanced.keyboard_zones;
-                run_blocking(move || keyboard::set_brightness(level, colors)).await?;
+                match self.white_keyboard {
+                    Some(WhiteKeyboardBackend::LightingWmi) => {
+                        self.wmi.set_white_keyboard(level).await?;
+                    }
+                    Some(WhiteKeyboardBackend::EnergyDriver) => {
+                        run_blocking(move || EnergyDriver::open()?.set_white_keyboard(level))
+                            .await?;
+                    }
+                    None => {
+                        let colors = self.snapshot.advanced.keyboard_zones;
+                        run_blocking(move || keyboard::set_brightness(level, colors)).await?;
+                    }
+                }
                 self.snapshot.advanced.keyboard_brightness = Some(level);
                 Ok(())
             }
         }
     }
+}
+
+#[derive(Default)]
+struct PowerSettings {
+    health: Option<BatteryHealth>,
+    usb: Option<AlwaysOnUsbMode>,
+    night_charge: Option<bool>,
+}
+
+async fn read_power_settings(energy_available: bool) -> PowerSettings {
+    tokio::task::spawn_blocking(move || {
+        let mut state = PowerSettings {
+            health: battery_pack::read(),
+            ..Default::default()
+        };
+        if energy_available && let Ok(driver) = EnergyDriver::open() {
+            state.usb = driver.always_on_usb().ok();
+            state.night_charge = driver.night_charge().ok();
+            if let Some(extended) = driver.battery_information() {
+                let health = state.health.get_or_insert_with(BatteryHealth::default);
+                health.temp_deci_c = extended.temp_deci_c;
+                health.manufacture_date = extended.manufacture_date;
+                health.first_use_date = extended.first_use_date;
+            }
+        }
+        state
+    })
+    .await
+    .unwrap_or_default()
 }
 
 async fn rapid_charge() -> Option<bool> {
@@ -444,32 +790,10 @@ async fn rapid_charge() -> Option<bool> {
     .flatten()
 }
 
-async fn run_blocking(
-    call: impl FnOnce() -> Result<(), HalError> + Send + 'static,
-) -> Result<(), HalError> {
+async fn run_blocking<T: Send + 'static>(
+    call: impl FnOnce() -> Result<T, HalError> + Send + 'static,
+) -> Result<T, HalError> {
     tokio::task::spawn_blocking(call)
         .await
         .map_err(|error| HalError::Backend(error.to_string()))?
-}
-
-fn supported_modes(firmware: &FirmwareProbe) -> Vec<PerformanceMode> {
-    if !firmware.smart_fan {
-        return Vec::new();
-    }
-    let Some(mask) = firmware.power_mode_mask else {
-        return firmware.mode.into_iter().collect();
-    };
-    BASIC_MODES
-        .into_iter()
-        .enumerate()
-        .filter_map(|(bit, mode)| (mask & (1 << bit) != 0).then_some(mode))
-        .collect()
-}
-
-fn machine_type(model: &str) -> Option<String> {
-    let prefix = model.get(..4)?;
-    prefix
-        .bytes()
-        .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
-        .then(|| prefix.to_owned())
 }

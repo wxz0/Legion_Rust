@@ -23,4 +23,82 @@
 
 ## 恢复入口
 
-当前需要用新版 Release Agent 复核 82WM 的 CPU 温度、频率、GPU 指标和两路风扇值。新版在 `target/slint-memory-comparison/artifacts/release/`，模拟截图在 `target/ui-review/telemetry-dashboard.png`。完整差距和来源见 [findings.md](findings.md)。当前工作区存在未跟踪的 `.vscode/` 与 `docs/plan/`，保持原样。
+后续从 [task_plan.md](task_plan.md) 的阶段 4 和 [findings.md](findings.md) 的八页差距清单继续。旧版 Release 与截图仅为历史产物；本轮验收版在 `target/verify-p3/debug/`。现有 `.vscode/` 与 `docs/plan/` 保持原样。
+
+## 2026-12-15 · 本轮接续
+
+- 上轮实机已确认 82WM 自动显示 NVIDIA 核心温度 49 °C、两路风扇约 3600–3800 RPM；测试截图 `target/ui-review/real-single-gpu-dashboard.png`。只读，无硬件设置修改。
+- 以最新用户要求为准，明确不恢复独显采样按钮、实时监控及剩余电量卡片。既有未提交工作保留。
+- 已重读 UI 设计与源码，进入阶段 3；余项继续记录在 `task_plan.md` 和 `findings.md`，不把前端按钮当作已完成的硬件能力。
+- 已贯通 Windows 电池读数 → Agent 快照 → 电池页，新增无独显采样的电池页订阅，补上独立插件日志页签。正在验证协议兼容、数据单位和有/无读数布局。
+- 阶段 3 工作区单元测试通过，新增电池与日志回归用例。默认 Debug 程序文件锁定，保留并改用独立输出。
+- 只读 CIM 核实 82WM 有单个活动 `WmiMonitorBrightness` 与配套 Methods 实例，当前 100%、报告 101 档；推进阶段 4 的内屏亮度动作，使用原生能力和回读，而非键盘亮度替代。
+- 真机 `LegionAgent --probe` 读到设计 80.00 Wh、满充 71.54 Wh、64 次循环、当时功率 0 W；计算健康度 89.4%。未修改电池或供电设置。
+- 内屏亮度已接入 Agent、CLI 和自动化编辑器。只在单个活动读数有匹配控制实例时显示能力；不猜外接屏或多候选目标，不提供 0% 自动化预设。
+- `cargo test --workspace --offline` 全部通过（19 个用例）；严格 Clippy 和格式检查通过。Mock Agent 启动规则从 75% 调到 50%，拒绝未支持的 63%；真机亮度仅只读验证。
+- 已检查模拟电池页和插件页截图 `target/ui-review/p3-mock-battery.png`、`target/ui-review/p3-mock-plugins.png`；通过 Slint 测试单独确认日志页签和两类内容互斥。阶段 3 完成。
+- 旧版真机 Agent 仍正常服务，未替换或执行硬件写入。新版产物为 `target/verify-p3/debug/LegionAgent.exe` / `LegionUI.exe`。阶段 4 下一步：验证 HDR 与独显活跃进程；固件及设置缺口仍列在计划中。
+
+## 2026-12-15 · 白光键盘（阶段 4）
+
+- 已恢复计划追踪，确认现有亮度只面向 RGB。核对上游原始实现和本机 WMI 方法定义；开始实现白光探测与分档控制。
+- 82WM 真机使用新 `WindowsHardware` 路径确认「关闭 → 低 → 高 → 关闭」，每档用新实例重新探测，拒绝越界档 3；恢复初始亮度。独立验证没有绑定 IPC 或替换前一版 Agent。
+- 全工作区测试 21 项通过（Windows 沙盒内命名管道测试返回 1314，用正常权限重跑通过）；包含 EnergyDrv 能力及状态解码与白光 UI 回归。
+- 交付新版 Agent、CLI 和桌面程序在 `target/verify-p3/debug/`。要在桌面联机显示白光设置，正常退出旧 Agent，再启动新版 Agent 和新版 LegionUI。Fn / Win / 触控板锁及 Spectrum 单键效果不在本次交付范围。
+- 最终交付版再次只读确认 `white / 0 / 2`；格式检查、严格 Clippy 与 `git diff --check` 均通过。
+
+## 2026-12-15 · 排查真机 Agent 启动拒绝访问
+
+- 新 Agent 启动日志显示 Win32 5。只读检查发现旧 `LegionAgent`（PID 28024）仍在当前会话运行；新版 CLI 能连接真机端点，但读取 `keyboard: null` 且没有新亮度字段。按代码的独占首个命名管道实例规则，应先退出旧 Agent，再以管理员身份启动新版；未代用户停止进程。
+
+- 用户补测 82WM 白光背光：Fn + 空格 与软件调节共存，未发现冲突；保留官方 Fn 热键作为外设功能后续验收条件。
+
+## 2026-12-15 · WP1
+
+- 开始按 WP1 单独交付；`target/dev-next` 独立离线构建，保留既有 Agent 和工作区改动。
+- 完成 V2 读写 ID 掩码、离散范围、温墙、十点曲线和全速控制；扩展预设排序与逆序回滚，保持 IPC v1 并对老客户端隐藏新增枚举值。
+- 最终版 82WM 管理员只读探测与独立 CIM 风扇回读一致；报告 `target/dev-next/wp1-probe-admin.json` / `target/dev-next/wp1-fan-admin.json`。写入与恢复未验，原因是联想控制服务冲突。
+- `cargo fmt --all -- --check`、离线 Clippy、离线工作区 28 项测试通过；Named Pipe 用例按交付清单在沙盒外通过。Mock CLI 验证温墙、风扇全速、自定义曲线及恢复默认。
+- 正式二进制位于 `target/dev-next/debug/`，未替换既有产物，WP2–WP5 未推进。
+- 用户已手动停止 WP1 的冲突服务，并要求在 WP5 将 `ImControllerService` / `LenovoLightingService` 纳入「暂停联想服务」选项；待办写入 `task_plan.md`，不在 WP1 实现。
+- 用户暂停冲突服务后，完成 WP1 真机写入验收。管理员测试程序直接调用 WindowsHardware，不启动常驻 Agent；逐项恢复原值，随后独立只读复验通过。完整日志：`target/dev-next/wp1-write-acceptance.jsonl`。WP1 验收完成；WP5 仅记录需求，未改设置页功能。
+
+## 2026-12-15 · WP2
+
+- 完成 EnergyDrv 扩展电池数据、USB/夜充写入保护与回读回滚；翻盖开机走 CompositeFeature（WMI → UEFI），电池页用被动订阅。IPC v1 保留；WP1 客户端不会收到无法识别的 WP2 自动化动作，也不能覆盖隐藏规则。
+- 离线格式检查、严格 Clippy、离线工作区构建及 `git diff --check` 通过。工作区 37 项测试通过（沙盒命名管道报 1314，在沙盒外通过）。Mock CLI 验证三档 USB 和夜充/翻盖两种状态及诊断。
+- 真机只读记录 `target/dev-next/wp2-admin--probe.jsonl`；真机写入、回读、恢复记录 `target/dev-next/wp2-admin--write-and-restore.jsonl`；真实 Agent + 电池页被动订阅记录 `target/dev-next/wp2-passive-battery-page.txt`、`target/dev-next/wp2-passive-agent.log`。临时测试 Agent 已退出。
+- 交付于 `target/dev-next/debug/LegionAgent.exe`、`LegionCLI.exe`、`LegionUI.exe`；本轮仅 WP2。设置页「暂停联想服务」仍保留为 WP5 待办。
+
+## 2026-12-15 · A 面 LOGO 补项和 WP3
+
+- LOGO 卡片、内屏选择、HDR、OD、四态显卡模式、独显状态/进程及重启保护已接到 Windows/Mock、UI 与 CLI。固定 IPC v1，通过可选 `display_controls` 能力向旧客户端隐藏不兼容动作，旧客户端不能覆盖被隐藏的规则。
+- 82WM 真机完成 LOGO、HDR、OD 的写入、回读及原值恢复；独显直连下枚举独显占用进程，确认重启请求被阻止。详细日志在 `target/dev-wp3/82wm-*.json*`。
+- `cargo fmt --all -- --check`、严格离线 Clippy、离线工作区构建与 44 项工作区测试通过（在沙盒外验证 Windows 命名管道）。`target/dev-next/wp3-mock-cli.jsonl` 记录 Mock CLI 的 LOGO、HDR、OD 与混合模式回读。
+- 单独启动临时管理员 Agent 复验电池页，12 次更新没有独显字段，Agent 未进入 NVAPI 加载路径，临时 Agent 已退出。记录：`target/dev-next/wp3-passive-battery-page.txt`、`target/dev-next/wp3-passive-agent.log`。
+- 交付 `target/dev-next/debug/LegionAgent.exe`、`LegionUI.exe`、`LegionCLI.exe`。真机混合子模式写验待用户切普通混合并手动重启；没有实机重启独显驱动，没有改服务状态或启动类型。WP4、WP5 未推进。
+
+## 2026-12-15 · WP4
+
+- 完成三项外设锁、Win 锁事件刷新、Precision → GameZone 探测回退、GUI/CLI/诊断与兼容旧客户端的 IPC v1 可选能力；触控板固件路径在界面明确标明其状态来源。
+- 82WM 真机三项均完成驱动/固件写入、回读及原值恢复；另外用最终版管理员 Agent 验证外部 Win 锁变更同步。测试时官方 Fn 服务保持运行、未载入 NVAPI；触控板实体输入及 Fn+Space 手动复验待补。日志在 `target/dev-wp4/82wm-*.json*`。
+- `cargo fmt --all -- --check`、严格离线 Clippy、离线工作区构建、49 项工作区测试、Mock CLI（3 项外设锁及 LOGO）通过。输出 `target/dev-wp4/debug/LegionAgent.exe`、`LegionUI.exe`、`LegionCLI.exe`。WP5 未开始。
+- 真机电池页的单独回归通过：12 次更新均无独显字段，未进入 NVAPI 加载路径，临时 Agent 已退出。记录：`target/dev-wp4/wp4-passive-battery-page.txt`。
+
+## 2026-12-15 · WP5
+
+- 完成冲突服务诊断及临时暂停/恢复、管理员任务计划自启、Agent 通知区域托盘、UI 关闭即退出、自动化原子落盘和联想 WMI 热键分流。按用户要求保留原厂 Fn 服务，不杀联想进程、不变更服务启动类型；未恢复已删 UI，IPC 继续使用 v1。
+- 通过格式检查、严格 Clippy、独立离线构建和 54 项工作区测试；另运行 82WM 专用的电池页测试。Mock 跨进程重启恢复规则、写失败保留当前规则与修订号、服务暂停/恢复、自启开关回读通过。
+- 82WM（LPCN65WW）：四套组件与自启状态回读；Elevated Agent 保存禁用规则到独立文件；托盘注册成功，向真实托盘窗发送两次左键通知，证明可普通权限启动 UI、关闭进程、重开且 Agent 常驻。电池页 12 次更新均无 GPU 字段，验收日志无 NVAPI 加载。证据：`target/dev-wp5/real-00594453c4a843c980028f71cc4139a7/results.txt`。本次启动的测试进程已退出。
+- 未改变官方 Fn 服务、自启任务、GPU 模式或电源档位；未启动用户手动停止的联想服务。真实登录任务、服务写操作、托盘右键档位写入和实体热键仍待补验。未推进 WP6。
+
+## WP5 补充 · 暂停联想自启
+
+- 「设置与诊断 → 联想启动应用与计划任务」新增二次确认的暂停/恢复；同时保留原来的服务暂停和 Agent 自启。IPC v1 只新增可选状态和 RPC，提供 `LegionCLI lenovo-startup pause|resume`。
+- 82WM 已用最终版完成读取、暂停 `LenovoNowTask` 及临时 `Run` 项、重启 Agent、恢复、清理的回归。未终止正在使用的联想应用、未修改服务启动类型，官方 Fn 服务保持运行，其他联想任务原状，未载入 NVAPI。没有永久禁用本机任务。独立产物：`target/dev-wp5-startup/debug`；未进入 WP6。
+
+## WP5 补充 · Agent 自启启用失败
+
+- 新增兼容 IPC v1 的可选启用受阻原因，开发版提示先安装到 Program Files 并禁用启用按钮；实际注册仍复检受保护路径和权限。旧 Agent 交互保持兼容。
+- 独立产物 `target/dev-wp5-autostart/debug`；格式检查、严格离线 Clippy、离线工作区测试与构建均通过。新增路径拒绝、协议兼容和 UI 按钮测试通过。
+- 新版 Mock 通过 IPC 回读开关 `关 → 开 → 关`。真机只读确认 `\LegionRust\LegionAgent` 未注册，`\Lenovo\LenovoNowTask` 仍为本应用已暂停。未安装或替换运行中的 Agent，未更改计划任务或硬件配置；未进入 WP6。记录：`target/dev-wp5-autostart/autostart-acceptance.txt`。

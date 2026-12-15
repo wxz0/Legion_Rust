@@ -23,6 +23,14 @@ pub fn report(snapshot: &Snapshot) -> Value {
         })),
         _ => {}
     }
+    if snapshot
+        .advanced
+        .custom_power_conflicts
+        .as_ref()
+        .is_some_and(|names| !names.is_empty())
+    {
+        findings.push(json!({ "component": "custom_power_controllers", "state": "active" }));
+    }
     json!({
         "schema_version": 1,
         "cli_version": env!("CARGO_PKG_VERSION"),
@@ -32,16 +40,47 @@ pub fn report(snapshot: &Snapshot) -> Value {
             "performance_modes": snapshot.performance_modes,
             "battery_conservation": snapshot.battery_conservation.is_some(),
             "rapid_charge": snapshot.advanced.rapid_charge.is_some(),
+            "battery_health": snapshot.advanced.battery_health.is_some(),
+            "always_on_usb": snapshot.advanced.always_on_usb.is_some(),
+            "battery_night_charge": snapshot.advanced.battery_night_charge.is_some(),
+            "flip_to_start": snapshot.advanced.flip_to_start.is_some(),
+            "screen_brightness": snapshot.advanced.screen_brightness.is_some(),
             "display": snapshot.advanced.display,
             "graphics_mode": snapshot.advanced.graphics,
+            "graphics_modes": snapshot.advanced.graphics_modes,
+            "hdr": snapshot.advanced.hdr.is_some(),
+            "overdrive": snapshot.advanced.overdrive.is_some(),
             "custom_power": snapshot.advanced.custom_power,
+            "fan_full_speed": snapshot.advanced.custom_power.as_ref().and_then(|power| power.fan_full_speed),
+            "fan_table": snapshot.advanced.custom_power.as_ref().and_then(|power| power.fan_table),
             "keyboard": snapshot.advanced.keyboard,
+            "logo_light": snapshot.advanced.logo_light.is_some(),
+            "fn_lock": snapshot.advanced.fn_lock.is_some(),
+            "win_key_lock": snapshot.advanced.win_key_lock.is_some(),
+            "touchpad_lock": snapshot.advanced.touchpad_lock.is_some(),
         },
         "state": {
             "performance_mode": snapshot.performance_mode,
+            "motherboard_celsius": snapshot.telemetry.motherboard_celsius,
             "battery_conservation": snapshot.battery_conservation,
             "rapid_charge": snapshot.advanced.rapid_charge,
+            "battery_health": snapshot.advanced.battery_health,
+            "always_on_usb": snapshot.advanced.always_on_usb,
+            "battery_night_charge": snapshot.advanced.battery_night_charge,
+            "flip_to_start": snapshot.advanced.flip_to_start,
+            "logo_light": snapshot.advanced.logo_light,
+            "fn_lock": snapshot.advanced.fn_lock,
+            "win_key_lock": snapshot.advanced.win_key_lock,
+            "touchpad_lock": snapshot.advanced.touchpad_lock,
+            "touchpad_lock_backend": snapshot.advanced.touchpad_lock_backend,
+            "panel": snapshot.advanced.panel,
+            "hdr": snapshot.advanced.hdr,
+            "overdrive": snapshot.advanced.overdrive,
+            "graphics_requires_reboot": snapshot.advanced.graphics_requires_reboot,
+            "discrete_gpu_state": snapshot.advanced.discrete_gpu.as_ref().map(|gpu| gpu.state),
             "conflicting_services": snapshot.conflicts,
+            "host_settings": snapshot.extensions.as_ref().and_then(|extension| extension.host_settings.as_ref()),
+            "custom_power_conflicting_services": snapshot.advanced.custom_power_conflicts,
         },
         "findings": findings,
     })

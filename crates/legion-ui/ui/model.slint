@@ -1,18 +1,34 @@
 export enum Page { dashboard, performance, gpu, battery, keyboard, automation, plugins, settings }
 export struct Info { label: string, value: string }
 export struct Metric { name: string, value: string, detail: string, fill: float, rows: [Info] }
-export struct Sample { timestamp: string, cpu: string, gpu: string, fans: string, battery: string }
-export struct Plot { cpu: string, gpu: string, battery: string }
 export struct Choice { label: string, value: int }
-export struct PowerControl { name: string, id: int, watts: int, low: int, high: int, step: int }
+export struct PowerControl { name: string, id: int, watts: int, low: int, high: int, step: int, unit: string, thermal: bool, choices: [int], choice-index: int }
 export struct Curve { label: string, plot: string, points: string }
 export struct PluginRow { id: string, enabled: bool, can-enable: bool, permissions: string }
+export struct ConflictRow { id: int, name: string, status: string, can-stop: bool }
 export struct RuleRow { label: string, enabled: bool }
 export struct RuleFields { trigger: int, executable: string, celsius: int, cooldown: int }
 
 export global Device {
     in-out property <Page> page: Page.dashboard;
     in property <bool> connected;
+    in property <bool> host-supported;
+    in property <[ConflictRow]> conflict-suites;
+    in property <bool> can-stop-all-conflicts;
+    in property <bool> conflict-warning;
+    in property <int> agent-autostart: -1;
+    in property <string> agent-autostart-blocker;
+    out property <bool> agent-autostart-can-toggle: agent-autostart == 1 || (agent-autostart == 0 && agent-autostart-blocker == "");
+    in property <bool> tray-available;
+    in property <bool> lenovo-startup-known;
+    in property <bool> lenovo-startup-can-pause;
+    in property <bool> lenovo-startup-can-resume;
+    in property <[Info]> lenovo-startup-items;
+    callback manage-lenovo-startup(bool);
+    callback refresh-host-settings();
+    callback stop-conflict-suite(int);
+    callback stop-all-conflicts();
+    callback set-agent-autostart(bool);
     in property <bool> mock;
     in property <bool> writable;
     in-out property <bool> busy;
@@ -26,24 +42,70 @@ export global Device {
     in property <bool> custom-mode;
     in property <[PowerControl]> limits;
     in property <[Curve]> fans;
+    in property <string> custom-warning;
+    in property <bool> has-power-limits;
+    in property <bool> has-thermal-limits;
+    in property <int> fan-full-speed: -1;
+    in property <[int]> fan-committed;
+    in property <[int]> fan-draft;
+    in property <string> fan-plot;
+    in property <bool> fan-dirty;
     in property <int> graphics: -1;
+    in property <[Choice]> graphics-modes;
+    in property <bool> graphics-reboot;
+    in property <string> panel-name;
+    in property <bool> hdr-supported;
+    in property <bool> hdr;
+    in property <bool> overdrive-supported;
+    in property <bool> overdrive;
+    in property <string> gpu-state;
+    in property <[Info]> gpu-processes;
+    in property <bool> gpu-processes-known;
+    in property <bool> gpu-can-restart;
+    in property <[int]> screen-levels;
+    in property <int> screen-level-index;
+    callback set-hdr(bool);
+    callback set-overdrive(bool);
+    callback restart-gpu();
+    callback set-screen-level(int);
     in property <int> refresh;
+    in property <int> screen-brightness: -1;
+    out property <bool> display-visible: graphics >= 0 || refresh > 0 || screen-brightness >= 0 || hdr-supported || overdrive-supported || gpu-state != "";
     in property <[Choice]> rates;
     in property <bool> conservation-supported;
+    in property <[Info]> battery-readings;
+    out property <bool> battery-visible: battery-readings.length > 0 || conservation-supported || rapid-supported
+        || always-on-usb >= 0 || night-charge-supported || flip-to-start-supported;
+    in property <int> always-on-usb: -1;
+    in property <bool> night-charge-supported;
+    in property <bool> night-charge;
+    in property <bool> flip-to-start-supported;
+    in property <bool> flip-to-start;
     in property <bool> conservation;
     in property <bool> rapid-supported;
     in property <bool> rapid;
     in property <bool> presets-supported;
     in property <[string]> power-presets;
     in property <int> keyboard;
+    in property <bool> logo-supported;
+    in property <bool> logo-enabled;
+    in property <int> fn-lock: -1;
+    in property <int> win-key-lock: -1;
+    in property <int> touchpad-lock: -1;
+    in property <bool> touchpad-firmware-lock;
+    out property <bool> peripheral-locks-visible: fn-lock >= 0 || win-key-lock >= 0 || touchpad-lock >= 0;
+    out property <bool> keyboard-visible: keyboard > 0 || logo-supported || peripheral-locks-visible;
+    callback set-fn-lock(bool);
+    callback set-win-key-lock(bool);
+    callback set-touchpad-lock(bool);
+    callback set-logo(bool);
     in property <int> brightness: -1;
+    in property <int> white-keyboard-max-level;
     in property <[string]> keyboard-zones: ["", "", "", ""];
-    in property <[Metric]> metrics;
-    in property <bool> nvidia-sensors-visible;
-    in property <[Sample]> samples;
-    in property <Plot> plot;
-    in-out property <bool> paused;
-    in-out property <bool> gpu-poll;
+    in property <Metric> cpu-metric;
+    in property <Metric> gpu-metric;
+    in property <string> fan1-rpm: "—";
+    in property <string> fan2-rpm: "—";
     in property <[Info]> drivers;
     in property <[string]> quirks;
     in property <[PluginRow]> plugins;
@@ -61,18 +123,22 @@ export global Device {
     callback set-mode(int);
     callback set-conservation(bool);
     callback set-rapid(bool);
+    callback set-always-on-usb(int);
+    callback set-night-charge(bool);
+    callback set-flip-to-start(bool);
     callback save-preset(string);
     callback apply-preset(string);
     callback delete-preset(string);
     callback set-refresh(int);
     callback set-graphics(int);
     callback set-power(int, int);
+    callback edit-fan-point(int, int);
+    callback apply-fan-table();
+    callback reset-fan-table();
+    callback toggle-fan-full-speed(bool);
     callback set-brightness(int);
     callback set-zones(string, string, string, string);
-    callback toggle-pause();
-    callback toggle-gpu-poll();
     callback set-theme(int);
-    callback export-csv();
     callback export-report();
     callback reload-plugins();
     callback toggle-plugin(string, bool);

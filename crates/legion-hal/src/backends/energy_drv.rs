@@ -15,6 +15,10 @@ use windows_sys::Win32::{
 
 use super::power::power_status;
 
+mod battery;
+mod keyboard;
+mod settings;
+
 const BATTERY_CHARGE_MODE: u32 = 0x8310_20f8;
 const READ_CHARGE_MODE: u32 = 0xff;
 const CONSERVATION: u32 = 0x20;
@@ -121,13 +125,17 @@ impl EnergyDriver {
     }
 
     fn command(&self, input: u32) -> Result<u32, HalError> {
+        self.dword_command(BATTERY_CHARGE_MODE, input, input == READ_CHARGE_MODE)
+    }
+
+    fn dword_command(&self, code: u32, input: u32, read: bool) -> Result<u32, HalError> {
         let mut output = 0u32;
         let mut returned = 0;
         // EnergyDrv uses one DWORD in and one DWORD out for this buffered IOCTL.
         let result = unsafe {
             DeviceIoControl(
                 self.0.as_raw_handle(),
-                BATTERY_CHARGE_MODE,
+                code,
                 (&raw const input).cast(),
                 4,
                 (&raw mut output).cast(),
@@ -139,7 +147,7 @@ impl EnergyDriver {
         if result == 0 {
             return Err(map_io(io::Error::last_os_error()));
         }
-        if input == READ_CHARGE_MODE && returned != 4 {
+        if read && returned != 4 {
             return Err(HalError::Backend(
                 "invalid EnergyDrv response length".into(),
             ));

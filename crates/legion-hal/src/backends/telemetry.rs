@@ -1,4 +1,4 @@
-use legion_common::Telemetry;
+use legion_common::{DiscreteGpu, Telemetry};
 use windows_sys::Win32::{
     Foundation::FILETIME,
     System::{
@@ -7,7 +7,7 @@ use windows_sys::Win32::{
     },
 };
 
-use super::{nvapi::NvApi, power::power_status};
+use super::{gpu, nvapi::NvApi, power::power_status};
 
 pub struct SystemTelemetry {
     previous_cpu: Option<(u64, u64)>,
@@ -28,7 +28,7 @@ impl SystemTelemetry {
         }
     }
 
-    pub fn sample(&mut self, poll_gpu: bool) -> Telemetry {
+    pub fn sample(&mut self, poll_gpu: bool) -> (Telemetry, Option<DiscreteGpu>) {
         let cpu_percent = cpu_times().and_then(|current| {
             let previous = self.previous_cpu.replace(current)?;
             let idle = current.0.checked_sub(previous.0)?;
@@ -36,29 +36,29 @@ impl SystemTelemetry {
             let busy = total.checked_sub(idle)?;
             Some((busy.saturating_mul(100).checked_div(total)?) as u8)
         });
-        let gpu = if poll_gpu {
-            self.gpu
-                .get_or_insert_with(NvApi::open)
-                .as_ref()
-                .map(NvApi::readings)
+        let (discrete, gpu) = if poll_gpu {
+            let (discrete, gpu) = gpu::sample(&mut self.gpu);
+            (Some(discrete), gpu)
         } else {
             self.gpu = None;
-            None
-        }
-        .unwrap_or_default();
+            (None, Default::default())
+        };
         let battery_percent = power_status()
             .ok()
             .map(|power| power.BatteryLifePercent)
             .filter(|&percent| percent <= 100);
-        Telemetry {
-            cpu_percent,
-            cpu_mhz: processor_speed(&mut self.processor_info),
-            gpu_celsius: gpu.celsius,
-            gpu_percent: gpu.percent,
-            gpu_mhz: gpu.mhz,
-            battery_percent,
-            ..Telemetry::default()
-        }
+        (
+            Telemetry {
+                cpu_percent,
+                cpu_mhz: processor_speed(&mut self.processor_info),
+                gpu_celsius: gpu.celsius,
+                gpu_percent: gpu.percent,
+                gpu_mhz: gpu.mhz,
+                battery_percent,
+                ..Telemetry::default()
+            },
+            discrete,
+        )
     }
 }
 

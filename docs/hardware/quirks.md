@@ -14,7 +14,7 @@ disable_features = ["custom_fan_curve"]
 reason = "将此说明替换为已确认的固件现象和适用版本"
 ```
 
-`model_prefix` 可以匹配机器类型或产品名称中的型号。BIOS 前缀必须一致，数字版本按数值比较。允许禁用的能力包括 `performance_mode`、`battery_conservation`、`custom_power`、`custom_fan_curve`、`graphics_mode`、`display_refresh` 和 `keyboard_rgb`。
+`model_prefix` 可以匹配机器类型或产品名称中的型号。BIOS 前缀必须一致，数字版本按数值比较。允许禁用的能力包括 `performance_mode`、`battery_conservation`、`custom_power`、`custom_fan_curve`、`graphics_mode`、`display_refresh`、`screen_brightness`、`keyboard_rgb` 和 `keyboard_white`。白光与 RGB 可独立禁用。
 
 `reapply_custom_mode_on_resume = true` 要求同时指定型号和 BIOS 版本上界。现场重放只使用 Agent 在本次运行中成功写入并回读的自定义功耗设置，每次仍检查供电、冲突和固件范围。
 

@@ -91,7 +91,9 @@ fn open() -> Result<(HidDevice, KeyboardKind), HalError> {
     });
     let keyboard = devices.next().ok_or(HalError::Unsupported)?;
     if devices.next().is_some() {
-        return Err(HalError::Unsupported);
+        return Err(HalError::Backend(
+            "ambiguous RGB keyboard interfaces".into(),
+        ));
     }
     Ok(keyboard)
 }

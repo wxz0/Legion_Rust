@@ -13,3 +13,8 @@ mod quirks;
 pub use hardware::WindowsHardware;
 #[cfg(windows)]
 pub use quirks::Quirks;
+
+#[cfg(windows)]
+mod controllers;
+#[cfg(windows)]
+mod detection;

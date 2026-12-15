@@ -1,7 +1,11 @@
 use serde::{Deserialize, Serialize};
 
 mod automation;
+mod host_settings;
 pub use automation::{AutomationConfig, AutomationRule};
+pub use host_settings::{
+    AgentAutostartBlocker, ConflictSuite, ConflictSuiteStatus, HostSettings, LenovoStartupItem,
+};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -54,6 +58,8 @@ pub struct Extensions {
     pub automation: Vec<AutomationRule>,
     pub plugins: Option<Vec<PluginInfo>>,
     pub plugin_log: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_settings: Option<HostSettings>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -74,6 +80,8 @@ pub struct Telemetry {
     pub gpu_percent: Option<u8>,
     pub gpu_mhz: Option<u32>,
     pub fan1_rpm: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motherboard_celsius: Option<i32>,
     pub fan2_rpm: Option<u32>,
     pub battery_percent: Option<u8>,
 }
@@ -83,13 +91,98 @@ pub struct AdvancedState {
     pub display: Option<DisplayState>,
     pub graphics: Option<GraphicsMode>,
     pub custom_power: Option<CustomPower>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_power_conflicts: Option<Vec<String>>,
     pub keyboard: Option<KeyboardKind>,
     pub keyboard_color: Option<Color>,
     pub keyboard_brightness: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub white_keyboard_max_level: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keyboard_zones: Option<[Color; 4]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rapid_charge: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_health: Option<BatteryHealth>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_brightness: Option<ScreenBrightness>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub always_on_usb: Option<AlwaysOnUsbMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_night_charge: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flip_to_start: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo_light: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fn_lock: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub win_key_lock: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub touchpad_lock: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub touchpad_lock_backend: Option<FeatureBackend>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdr: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overdrive: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub graphics_modes: Vec<GraphicsMode>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub graphics_requires_reboot: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gpu_restart_supported: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discrete_gpu: Option<DiscreteGpu>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DiscreteGpu {
+    pub state: GpuRuntimeState,
+    /// None means the driver could not enumerate processes, not that no processes are running.
+    pub processes: Option<Vec<GpuProcess>>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct GpuProcess {
+    pub pid: u32,
+    pub name: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GpuRuntimeState {
+    MonitorConnected,
+    Active,
+    Inactive,
+    PoweredOff,
+    Unavailable,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct BatteryHealth {
+    pub designed_mwh: Option<u32>,
+    pub full_charge_mwh: Option<u32>,
+    pub cycle_count: Option<u32>,
+    /// Positive when charging, negative when discharging. `None` if unknown.
+    pub rate_mw: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temp_deci_c: Option<i16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manufacture_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_use_date: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlwaysOnUsbMode {
+    Off,
+    OnWhenSleeping,
+    OnAlways,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -98,11 +191,26 @@ pub struct DisplayState {
     pub rates_hz: Vec<u32>,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ScreenBrightness {
+    pub percent: u8,
+    pub levels: Vec<u8>,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GraphicsMode {
     Hybrid,
     Discrete,
+    #[serde(rename = "hybrid_igpu_only", alias = "hybrid_i_gpu_only")]
+    HybridIGpuOnly,
+    HybridAuto,
+}
+
+impl GraphicsMode {
+    pub const fn is_extended(self) -> bool {
+        matches!(self, Self::HybridIGpuOnly | Self::HybridAuto)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -110,6 +218,7 @@ pub enum GraphicsMode {
 pub enum KeyboardKind {
     FourZone,
     Spectrum,
+    White,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -118,6 +227,72 @@ pub enum PowerLimit {
     CpuPl1,
     CpuPl2,
     GpuTgp,
+    CpuPeak,
+    CpuCrossLoad,
+    CpuTempLimit,
+    GpuBoost,
+    GpuTempLimit,
+    GpuTppOffset,
+    GpuToCpuBoost,
+}
+
+impl PowerLimit {
+    pub const ALL: [Self; 10] = [
+        Self::CpuPl1,
+        Self::CpuPl2,
+        Self::GpuTgp,
+        Self::CpuPeak,
+        Self::CpuCrossLoad,
+        Self::CpuTempLimit,
+        Self::GpuBoost,
+        Self::GpuTempLimit,
+        Self::GpuTppOffset,
+        Self::GpuToCpuBoost,
+    ];
+
+    pub const fn is_legacy(self) -> bool {
+        matches!(self, Self::CpuPl1 | Self::CpuPl2 | Self::GpuTgp)
+    }
+
+    pub const fn is_temperature(self) -> bool {
+        matches!(self, Self::CpuTempLimit | Self::GpuTempLimit)
+    }
+
+    pub const fn unit(self) -> &'static str {
+        if self.is_temperature() { "°C" } else { "W" }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::CpuPl1 => "CPU PL1",
+            Self::CpuPl2 => "CPU PL2",
+            Self::GpuTgp => "GPU cTGP",
+            Self::CpuPeak => "CPU Peak",
+            Self::CpuCrossLoad => "CPU Cross-Load",
+            Self::CpuTempLimit => "CPU",
+            Self::GpuBoost => "GPU Dynamic Boost",
+            Self::GpuTempLimit => "GPU",
+            Self::GpuTppOffset => "GPU TPP Offset",
+            Self::GpuToCpuBoost => "GPU-to-CPU Boost",
+        }
+    }
+}
+
+pub const MIN_FAN_TABLE: [u16; 10] = [1, 1, 1, 1, 1, 1, 1, 1, 3, 5];
+pub const DEFAULT_FAN_TABLE: [u16; 10] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+pub const MAX_FAN_LEVEL: u16 = 10;
+
+pub fn validate_fan_table(levels: &[u16; 10]) -> Result<(), HalError> {
+    if levels
+        .iter()
+        .zip(MIN_FAN_TABLE)
+        .all(|(&value, min)| (min..=MAX_FAN_LEVEL).contains(&value))
+        && levels.windows(2).all(|pair| pair[0] <= pair[1])
+    {
+        Ok(())
+    } else {
+        Err(HalError::InvalidValue)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -146,6 +321,10 @@ pub struct CustomPower {
     pub active: bool,
     pub limits: Vec<LimitState>,
     pub firmware_fans: Vec<FirmwareFan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fan_full_speed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fan_table: Option<[u16; 10]>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -156,13 +335,18 @@ pub struct LimitState {
     pub max_watts: u32,
     pub step_watts: u32,
     pub default_watts: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<u32>,
 }
 
 impl LimitState {
     pub fn accepts(&self, watts: u32) -> bool {
-        self.step_watts > 0
-            && (self.min_watts..=self.max_watts).contains(&watts)
-            && (watts - self.min_watts).is_multiple_of(self.step_watts)
+        (self.min_watts..=self.max_watts).contains(&watts)
+            && if self.step_watts == 0 {
+                self.steps.contains(&watts)
+            } else {
+                (watts - self.min_watts).is_multiple_of(self.step_watts)
+            }
     }
 }
 
@@ -187,13 +371,27 @@ pub struct Color {
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum AdvancedAction {
     RefreshRate { hz: u32 },
+    ScreenBrightness { percent: u8 },
     GraphicsMode { mode: GraphicsMode },
     ActivateCustomMode,
+    FanFullSpeed { enabled: bool },
+    FanTable { levels: [u16; 10] },
+    ResetFanTable,
     PowerLimit { limit: PowerLimit, watts: u32 },
     KeyboardColor { color: Color },
     KeyboardZones { colors: [Color; 4] },
     KeyboardBrightness { level: u8 },
     RapidCharge { enabled: bool },
+    AlwaysOnUsb { mode: AlwaysOnUsbMode },
+    BatteryNightCharge { enabled: bool },
+    FlipToStart { enabled: bool },
+    LogoLight { enabled: bool },
+    FnLock { enabled: bool },
+    WinKeyLock { enabled: bool },
+    TouchpadLock { enabled: bool },
+    Hdr { enabled: bool },
+    Overdrive { enabled: bool },
+    RestartDiscreteGpu,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -203,6 +401,52 @@ pub enum HardwareEvent {
     Resume,
     ThermalModeChanged,
     DisplayChanged,
+    PeripheralLocksChanged,
+    WhiteBacklightChanged,
+    RefreshRateHotkey,
+}
+
+impl AdvancedAction {
+    pub const fn is_display_extension(&self) -> bool {
+        match self {
+            Self::GraphicsMode { mode } => mode.is_extended(),
+            Self::LogoLight { .. }
+            | Self::Hdr { .. }
+            | Self::Overdrive { .. }
+            | Self::RestartDiscreteGpu => true,
+            _ => false,
+        }
+    }
+
+    pub const fn is_peripheral_lock(&self) -> bool {
+        matches!(
+            self,
+            Self::FnLock { .. } | Self::WinKeyLock { .. } | Self::TouchpadLock { .. }
+        )
+    }
+
+    pub const fn is_power_setting(&self) -> bool {
+        matches!(
+            self,
+            Self::AlwaysOnUsb { .. } | Self::BatteryNightCharge { .. } | Self::FlipToStart { .. }
+        )
+    }
+    pub const fn is_legacy(&self) -> bool {
+        if self.is_display_extension() || self.is_peripheral_lock() {
+            return false;
+        }
+        match self {
+            Self::PowerLimit { limit, .. } => limit.is_legacy(),
+            Self::FanFullSpeed { .. }
+            | Self::FanTable { .. }
+            | Self::ResetFanTable
+            | Self::AlwaysOnUsb { .. }
+            | Self::BatteryNightCharge { .. }
+            | Self::FlipToStart { .. }
+            | Self::LogoLight { .. } => false,
+            _ => true,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -252,6 +496,8 @@ pub struct MachineInformation {
     pub bios_version: Option<BiosVersion>,
     pub drivers: DriverHealth,
     pub firmware_feature_mask: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub firmware_capabilities: Vec<u32>,
     pub battery_backend: Option<FeatureBackend>,
     #[serde(default)]
     pub firmware_profile_cached: bool,
@@ -311,7 +557,10 @@ pub enum DriverStatus {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FeatureBackend {
+    LenovoWmi,
+    Uefi,
     EnergyDrv,
+    PrecisionTouchpad,
 }
 
 impl From<&HalError> for DriverStatus {
@@ -330,7 +579,7 @@ pub enum HalError {
     Unsupported,
     #[error("hardware access denied")]
     AccessDenied,
-    #[error("performance mode requires AC power")]
+    #[error("this operation requires AC power")]
     RequiresAc,
     #[error("another Lenovo controller may be active")]
     Conflict,

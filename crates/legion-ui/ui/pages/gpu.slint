@@ -1,26 +1,35 @@
+import { Slider } from "std-widgets.slint";
 import { Device, Choice } from "../model.slint";
 import { Theme } from "../theme/tokens.slint";
-import { Action, Detail, Heading, Panel } from "../components/controls.slint";
+import { Action, Detail, Divider, Heading, InfoRow, Panel, ToggleRow } from "../components/controls.slint";
 
 export component GpuPage inherits VerticalLayout {
     in-out property <int> confirm-mode: -1;
+    in-out property <bool> confirm-restart;
+    in-out property <bool> show-processes;
     spacing: Theme.gap;
     if Device.graphics >= 0: Panel {
         VerticalLayout {
             padding: 16px; spacing: 10px;
             Heading { text: "显卡工作模式"; }
+            if Device.graphics-reboot: Detail { text: "切换已记录，重启电脑后生效。"; }
             HorizontalLayout {
                 spacing: 8px; alignment: start;
-                Action {
-                    label: "混合显卡"; selected: Device.graphics == 0; enabled: Device.writable && !Device.busy;
-                    activated => { root.confirm-mode = Device.graphics == 0 ? -1 : 0; }
-                }
-                Action {
-                    label: "独显直连"; selected: Device.graphics == 1; enabled: Device.writable && !Device.busy;
-                    activated => { root.confirm-mode = Device.graphics == 1 ? -1 : 1; }
+                for mode in Device.graphics-modes: Action {
+                    label: mode.label;
+                    selected: Device.graphics == mode.value;
+                    enabled: Device.writable && !Device.busy && !self.selected
+                        && (!Device.graphics-reboot || mode.value < 2)
+                        && (Device.graphics != 1 || mode.value < 2)
+                        && (Device.graphics < 2 || mode.value != 1);
+                    activated => { root.confirm-mode = mode.value; }
                 }
             }
-            if root.confirm-mode >= 0: Detail { text: "切换显卡模式后可能需要重启 Windows。请先保存正在编辑的文件。"; }
+            if root.confirm-mode >= 0: Detail {
+                text: root.confirm-mode == 1 || Device.graphics == 1
+                    ? "切换独显直连需要重启电脑生效。"
+                    : "外接显示器或正在使用独显的程序可能阻止切换。";
+            }
             if root.confirm-mode >= 0: HorizontalLayout {
                 spacing: 8px; alignment: start;
                 Action {
@@ -31,11 +40,40 @@ export component GpuPage inherits VerticalLayout {
             }
         }
     }
+    if Device.gpu-state != "": Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 8px;
+            Heading { text: "独显状态"; }
+            Detail { text: Device.gpu-state; }
+            if Device.gpu-processes.length > 0: HorizontalLayout {
+                alignment: start;
+                Action {
+                    label: root.show-processes ? "收起进程列表" : "查看占用进程（" + Device.gpu-processes.length + "）";
+                    activated => { root.show-processes = !root.show-processes; }
+                }
+            }
+            if root.show-processes: VerticalLayout {
+                for proc in Device.gpu-processes: InfoRow { label: proc.label; value: proc.value; }
+            }
+            if Device.gpu-can-restart: HorizontalLayout {
+                alignment: start; spacing: 8px;
+                if !root.confirm-restart: Action {
+                    label: "重启独显驱动"; danger: true; enabled: Device.writable && !Device.busy;
+                    activated => { root.confirm-restart = true; }
+                }
+                if root.confirm-restart: Action {
+                    label: "确认重启驱动"; danger: true; enabled: Device.writable && !Device.busy;
+                    activated => { root.confirm-restart = false; Device.restart-gpu(); }
+                }
+                if root.confirm-restart: Action { label: "取消"; activated => { root.confirm-restart = false; } }
+            }
+            if Device.gpu-can-restart && root.confirm-restart: Detail { text: "正在使用独显的程序可能中断，请先保存工作。"; }
+        }
+    }
     if Device.refresh > 0: Panel {
         VerticalLayout {
             padding: 16px; spacing: 10px;
-            Heading { text: "主屏刷新率"; }
-            Detail { text: "当前 " + Device.refresh + " Hz"; }
+            Heading { text: Device.panel-name == "" ? "主屏刷新率" : "显示器 · " + Device.panel-name; }
             for group in (Device.rates.length + 3) / 4: HorizontalLayout {
                 spacing: 8px; alignment: start;
                 for column in min(4, Device.rates.length - group * 4): Action {
@@ -47,17 +85,39 @@ export component GpuPage inherits VerticalLayout {
             }
         }
     }
-    Panel {
+    if Device.hdr-supported || Device.overdrive-supported: Panel {
         VerticalLayout {
-            padding: 16px; spacing: 10px;
-            Heading { text: "独显温度采样"; }
-            Detail { text: "查询 NVIDIA 温度可能唤醒独显。"; }
-            HorizontalLayout {
-                alignment: start;
+            padding: 16px; spacing: 8px;
+            Heading { text: "显示增强"; }
+            if Device.hdr-supported: ToggleRow {
+                title: "HDR";
+                checked: Device.hdr;
+                enabled: Device.writable && !Device.busy;
+                toggled(value) => { Device.set-hdr(value); }
+            }
+            if Device.hdr-supported && Device.overdrive-supported: Divider {}
+            if Device.overdrive-supported: ToggleRow {
+                title: "屏幕 OverDrive";
+                checked: Device.overdrive;
+                enabled: Device.writable && !Device.busy;
+                toggled(value) => { Device.set-overdrive(value); }
+            }
+        }
+    }
+    if Device.screen-brightness >= 0: Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 8px;
+            Heading { text: "内屏亮度"; }
+            if Device.screen-levels.length > 1: HorizontalLayout {
+                spacing: 8px;
+                level := Slider {
+                    minimum: 0; maximum: max(0, Device.screen-levels.length - 1); step: 1;
+                    value: Device.screen-level-index; enabled: Device.writable && !Device.busy;
+                }
+                Detail { text: Device.screen-levels[round(level.value)] + "%"; vertical-alignment: center; }
                 Action {
-                    label: Device.gpu-poll ? "关闭独显采样" : "启用独显采样";
-                    selected: Device.gpu-poll; enabled: Device.connected;
-                    activated => { Device.toggle-gpu-poll(); }
+                    label: "应用亮度"; enabled: level.enabled && round(level.value) != Device.screen-level-index;
+                    activated => { Device.set-screen-level(round(level.value)); }
                 }
             }
         }

@@ -9,4 +9,4 @@ mod window;
 
 slint::include_modules!();
 
-pub use window::run;
+pub use window::{run, run_with_settings};

@@ -2,7 +2,7 @@ use std::{cell::RefCell, rc::Rc};
 
 use legion_common::{
     AdvancedAction, AutomationConfig, AutomationRule, ControlAction, Extensions, GraphicsMode,
-    PerformanceMode, PowerLimit, Snapshot, Trigger,
+    PerformanceMode, Snapshot, Trigger,
 };
 use slint::{ComponentHandle, SharedString};
 
@@ -23,6 +23,21 @@ const TRIGGERS: [(Trigger, &str); 10] = [
     (Trigger::GameStarted, "进程启动"),
     (Trigger::GameStopped, "进程退出"),
 ];
+
+pub(crate) fn brightness_choices(levels: &[u8]) -> Vec<u8> {
+    let mut choices: Vec<_> = [25u8, 50, 75, 100]
+        .into_iter()
+        .filter_map(|target| {
+            levels
+                .iter()
+                .copied()
+                .filter(|level| (1..=100).contains(level))
+                .min_by_key(|level| (target.abs_diff(*level), *level))
+        })
+        .collect();
+    choices.dedup();
+    choices
+}
 
 #[derive(Default)]
 pub struct Editor {
@@ -71,11 +86,31 @@ impl Editor {
                 command: AdvancedAction::RefreshRate { hz },
             }));
         }
+        if let Some(screen) = &snapshot.advanced.screen_brightness {
+            options.extend(
+                brightness_choices(&screen.levels)
+                    .into_iter()
+                    .map(|percent| ControlAction::Device {
+                        command: AdvancedAction::ScreenBrightness { percent },
+                    }),
+            );
+        }
         if snapshot.battery_conservation.is_some() {
             options.extend([true, false].map(|enabled| ControlAction::Conservation { enabled }));
         }
-        if snapshot.advanced.keyboard_brightness.is_some() {
-            options.extend((0..=2).map(|level| ControlAction::Device {
+
+        let keyboard_max = match snapshot.advanced.keyboard {
+            Some(legion_common::KeyboardKind::White) => snapshot.advanced.white_keyboard_max_level,
+            Some(legion_common::KeyboardKind::FourZone) => {
+                snapshot.advanced.keyboard_brightness.map(|_| 2)
+            }
+            Some(legion_common::KeyboardKind::Spectrum) => {
+                snapshot.advanced.keyboard_brightness.map(|_| 9)
+            }
+            None => None,
+        };
+        if let Some(max_level) = keyboard_max {
+            options.extend((0..=max_level).map(|level| ControlAction::Device {
                 command: AdvancedAction::KeyboardBrightness { level },
             }));
         }
@@ -312,20 +347,34 @@ fn action_label(action: &ControlAction) -> SharedString {
         ControlAction::Device { command } => match command {
             AdvancedAction::ActivateCustomMode => "启用自定义模式".into(),
             AdvancedAction::RefreshRate { hz } => format!("主屏刷新率 {hz} Hz").into(),
+            AdvancedAction::ScreenBrightness { percent } => format!("内屏亮度 {percent}%").into(),
             AdvancedAction::GraphicsMode {
                 mode: GraphicsMode::Hybrid,
             } => "切换到混合显卡".into(),
             AdvancedAction::GraphicsMode {
                 mode: GraphicsMode::Discrete,
             } => "切换到独显直连".into(),
+            AdvancedAction::GraphicsMode {
+                mode: GraphicsMode::HybridIGpuOnly,
+            } => "切换到仅核显".into(),
+            AdvancedAction::GraphicsMode {
+                mode: GraphicsMode::HybridAuto,
+            } => "切换到自动混合".into(),
+            AdvancedAction::Hdr { enabled: true } => "开启 HDR".into(),
+            AdvancedAction::Hdr { enabled: false } => "关闭 HDR".into(),
+            AdvancedAction::Overdrive { enabled: true } => "开启 OD".into(),
+            AdvancedAction::Overdrive { enabled: false } => "关闭 OD".into(),
+            AdvancedAction::FnLock { .. } => "Fn 锁（仅手动）".into(),
+            AdvancedAction::WinKeyLock { .. } => "Win 键锁（仅手动）".into(),
+            AdvancedAction::TouchpadLock { .. } => "触控板锁（仅手动）".into(),
+            AdvancedAction::RestartDiscreteGpu => "重启独显驱动（仅手动）".into(),
             AdvancedAction::PowerLimit { limit, watts } => {
-                let label = match limit {
-                    PowerLimit::CpuPl1 => "CPU PL1",
-                    PowerLimit::CpuPl2 => "CPU PL2",
-                    PowerLimit::GpuTgp => "GPU TGP",
-                };
-                format!("{label} {watts} W").into()
+                format!("{} {watts} {}", limit.label(), limit.unit()).into()
             }
+            AdvancedAction::FanFullSpeed { enabled: true } => "开启风扇全速".into(),
+            AdvancedAction::FanFullSpeed { enabled: false } => "关闭风扇全速".into(),
+            AdvancedAction::FanTable { .. } => "应用风扇曲线".into(),
+            AdvancedAction::ResetFanTable => "恢复默认风扇曲线".into(),
             AdvancedAction::KeyboardColor { color } => format!(
                 "键盘颜色 #{:02X}{:02X}{:02X}",
                 color.red, color.green, color.blue
@@ -333,6 +382,21 @@ fn action_label(action: &ControlAction) -> SharedString {
             .into(),
             AdvancedAction::KeyboardZones { .. } => "设置四区键盘颜色".into(),
             AdvancedAction::KeyboardBrightness { level } => format!("键盘亮度 {level}").into(),
+            AdvancedAction::AlwaysOnUsb { mode } => {
+                use legion_common::AlwaysOnUsbMode::*;
+                match mode {
+                    Off => "关闭 USB 待机供电",
+                    OnWhenSleeping => "仅睡眠时 USB 供电",
+                    OnAlways => "睡眠及关机时 USB 供电",
+                }
+                .into()
+            }
+            AdvancedAction::BatteryNightCharge { enabled: true } => "开启夜间充电".into(),
+            AdvancedAction::BatteryNightCharge { enabled: false } => "关闭夜间充电".into(),
+            AdvancedAction::LogoLight { enabled: true } => "开启 A 面 Logo 灯".into(),
+            AdvancedAction::LogoLight { enabled: false } => "关闭 A 面 Logo 灯".into(),
+            AdvancedAction::FlipToStart { enabled: true } => "开启翻盖开机".into(),
+            AdvancedAction::FlipToStart { enabled: false } => "关闭翻盖开机".into(),
             AdvancedAction::RapidCharge { enabled } => if *enabled {
                 "开启快速充电"
             } else {

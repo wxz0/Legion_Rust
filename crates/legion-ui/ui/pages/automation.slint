@@ -1,7 +1,7 @@
 import { ComboBox, LineEdit, SpinBox } from "std-widgets.slint";
 import { Device } from "../model.slint";
 import { Theme } from "../theme/tokens.slint";
-import { Action, Panel, Detail, Heading } from "../components/controls.slint";
+import { Action, Detail, Heading, Panel, ToggleSwitch } from "../components/controls.slint";
 
 export component AutomationPage inherits VerticalLayout {
     spacing: Theme.gap;
@@ -9,7 +9,7 @@ export component AutomationPage inherits VerticalLayout {
         VerticalLayout {
             padding: 16px; spacing: 9px;
             Heading { text: "自动化规则"; }
-            Detail { text: "连接支持规则编辑的新版 Agent 后可管理规则。"; }
+            Detail { text: "当前后台服务暂不支持规则管理。"; }
         }
     }
     if Device.automation-supported: Panel {
@@ -23,27 +23,31 @@ export component AutomationPage inherits VerticalLayout {
                     activated => { Device.new-rule(); }
                 }
                 Action {
-                    label: "应用到 Agent"; enabled: Device.connected && Device.automation-dirty && !Device.busy;
+                    label: "应用"; enabled: Device.connected && Device.automation-dirty && !Device.busy;
                     activated => { Device.apply-automation(); }
                 }
             }
-            Detail { text: "规则按列表顺序检查。点击应用立即更新，导出 TOML 可保留配置供下次启动使用。"; }
+            Detail { text: "按顺序执行，修改后点击「应用」生效。"; }
             if Device.rules.length == 0: Detail { text: "暂无规则"; }
             for rule[index] in Device.rules: HorizontalLayout {
-                spacing: 6px;
+                spacing: 8px;
                 Action {
                     label: (index + 1) + ". " + rule.label; selected: Device.rule-index == index;
                     horizontal-stretch: 1;
                     activated => { Device.select-rule(index); }
                 }
-                Action { label: rule.enabled ? "已启用" : "已停用"; selected: rule.enabled; enabled: !Device.busy; activated => { Device.toggle-rule(index); } }
+                ToggleSwitch {
+                    label: (index + 1) + ". " + rule.label;
+                    checked: rule.enabled; enabled: !Device.busy;
+                    toggled => { Device.toggle-rule(index); }
+                }
                 Action { label: "上移"; enabled: index > 0 && !Device.busy; activated => { Device.move-rule(index, -1); } }
                 Action { label: "下移"; enabled: index + 1 < Device.rules.length && !Device.busy; activated => { Device.move-rule(index, 1); } }
             }
             HorizontalLayout {
                 spacing: 7px; alignment: start;
-                Action { label: "导出 TOML"; enabled: Device.rules.length > 0; activated => { Device.export-automation(); } }
-                if Device.automation-dirty: Action { label: "放弃草稿"; enabled: !Device.busy; activated => { Device.discard-automation(); } }
+                Action { label: "导出配置"; enabled: Device.rules.length > 0; activated => { Device.export-automation(); } }
+                if Device.automation-dirty: Action { label: "撤销修改"; enabled: !Device.busy; activated => { Device.discard-automation(); } }
             }
         }
     }
@@ -52,7 +56,7 @@ export component AutomationPage inherits VerticalLayout {
             padding: 16px; spacing: 10px;
             HorizontalLayout {
                 Heading { text: "规则 " + (Device.rule-index + 1); horizontal-stretch: 1; vertical-alignment: center; }
-                Action { label: "移除规则"; enabled: !Device.busy; activated => { Device.delete-rule(Device.rule-index); } }
+                Action { label: "移除规则"; danger: true; enabled: !Device.busy; activated => { Device.delete-rule(Device.rule-index); } }
             }
             HorizontalLayout {
                 spacing: 8px;
@@ -82,7 +86,7 @@ export component AutomationPage inherits VerticalLayout {
                 Detail { text: (index + 1) + ". " + action; horizontal-stretch: 1; vertical-alignment: center; }
                 Action { label: "上移"; enabled: index > 0 && !Device.busy; activated => { Device.move-rule-action(index, -1); } }
                 Action { label: "下移"; enabled: index + 1 < Device.rule-actions.length && !Device.busy; activated => { Device.move-rule-action(index, 1); } }
-                Action { label: "移除"; enabled: !Device.busy; activated => { Device.delete-rule-action(index); } }
+                Action { label: "移除"; danger: true; enabled: !Device.busy; activated => { Device.delete-rule-action(index); } }
             }
             if Device.action-options.length > 0: HorizontalLayout {
                 spacing: 8px;

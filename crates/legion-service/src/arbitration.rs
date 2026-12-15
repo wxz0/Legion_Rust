@@ -32,7 +32,11 @@ impl ControlOrigin {
 enum Resource {
     Performance,
     Battery,
+    AlwaysOnUsb,
+    FlipToStart,
+    LogoLight,
     Display,
+    ScreenBrightness,
     Graphics,
     Keyboard,
 }
@@ -43,15 +47,30 @@ impl From<&ControlAction> for Resource {
             ControlAction::Performance { .. } => Self::Performance,
             ControlAction::Conservation { .. } => Self::Battery,
             ControlAction::Device { command } => match command {
-                AdvancedAction::RefreshRate { .. } => Self::Display,
-                AdvancedAction::GraphicsMode { .. } => Self::Graphics,
-                AdvancedAction::RapidCharge { .. } => Self::Battery,
-                AdvancedAction::ActivateCustomMode | AdvancedAction::PowerLimit { .. } => {
-                    Self::Performance
+                AdvancedAction::RefreshRate { .. }
+                | AdvancedAction::Hdr { .. }
+                | AdvancedAction::Overdrive { .. } => Self::Display,
+                AdvancedAction::ScreenBrightness { .. } => Self::ScreenBrightness,
+                AdvancedAction::GraphicsMode { .. } | AdvancedAction::RestartDiscreteGpu => {
+                    Self::Graphics
                 }
+                AdvancedAction::RapidCharge { .. } | AdvancedAction::BatteryNightCharge { .. } => {
+                    Self::Battery
+                }
+                AdvancedAction::AlwaysOnUsb { .. } => Self::AlwaysOnUsb,
+                AdvancedAction::FlipToStart { .. } => Self::FlipToStart,
+                AdvancedAction::LogoLight { .. } => Self::LogoLight,
+                AdvancedAction::ActivateCustomMode
+                | AdvancedAction::PowerLimit { .. }
+                | AdvancedAction::FanFullSpeed { .. }
+                | AdvancedAction::FanTable { .. }
+                | AdvancedAction::ResetFanTable => Self::Performance,
                 AdvancedAction::KeyboardColor { .. }
                 | AdvancedAction::KeyboardZones { .. }
-                | AdvancedAction::KeyboardBrightness { .. } => Self::Keyboard,
+                | AdvancedAction::KeyboardBrightness { .. }
+                | AdvancedAction::FnLock { .. }
+                | AdvancedAction::WinKeyLock { .. }
+                | AdvancedAction::TouchpadLock { .. } => Self::Keyboard,
             },
         }
     }
@@ -154,6 +173,17 @@ fn restorable(action: &ControlAction, state: &Snapshot) -> Option<ControlAction>
         ControlAction::Conservation { .. } => state
             .battery_conservation
             .map(|enabled| ControlAction::Conservation { enabled }),
+        ControlAction::Device {
+            command: AdvancedAction::ScreenBrightness { .. },
+        } => state
+            .advanced
+            .screen_brightness
+            .as_ref()
+            .map(|brightness| ControlAction::Device {
+                command: AdvancedAction::ScreenBrightness {
+                    percent: brightness.percent,
+                },
+            }),
         ControlAction::Device { .. } => None,
     }
 }

@@ -1,3 +1,4 @@
+use legion_common::GpuProcess;
 use std::ffi::c_void;
 
 use windows_sys::Win32::{
@@ -7,7 +8,28 @@ use windows_sys::Win32::{
 
 type Query = unsafe extern "C" fn(u32) -> *const c_void;
 type StatusFn = unsafe extern "C" fn() -> i32;
-type Gpu = *mut c_void;
+pub(super) type Gpu = *mut c_void;
+type QueryApps = unsafe extern "C" fn(Gpu, *mut ActiveApp, *mut u32) -> i32;
+type Coproc = unsafe extern "C" fn(Gpu, *mut c_void) -> i32;
+type DisplayIds = unsafe extern "C" fn(Gpu, *mut c_void, *mut u32, u32) -> i32;
+const QUERY_ACTIVE_APPS: u32 = 0x65b1_c5f5;
+const COPROC_INFO: u32 = 0x0191_85be;
+const CONNECTED_DISPLAYS: u32 = 0x0078_dba2;
+const MAX_APPS: usize = 128;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ActiveApp {
+    version: u32,
+    pid: u32,
+    name: [u8; 256],
+}
+
+pub(super) enum PowerState {
+    Awake,
+    Idle,
+    Asleep,
+}
 type Enumerate = unsafe extern "C" fn(*mut Gpu, *mut u32) -> i32;
 type GetThermal = unsafe extern "C" fn(Gpu, u32, *mut ThermalSettings) -> i32;
 type GetUtilization = unsafe extern "C" fn(Gpu, *mut Utilization) -> i32;
@@ -77,10 +99,14 @@ pub struct NvApi {
     get_thermal: Option<GetThermal>,
     get_utilization: Option<GetUtilization>,
     get_clocks: Option<GetClocks>,
+    query_apps: Option<QueryApps>,
+    coproc: Option<Coproc>,
+    display_ids: Option<DisplayIds>,
 }
 
 impl NvApi {
     pub fn open() -> Option<Self> {
+        tracing::debug!("opening NVAPI for GPU telemetry");
         let filename = if cfg!(target_pointer_width = "64") {
             "nvapi64.dll"
         } else {
@@ -118,30 +144,101 @@ impl NvApi {
             get_thermal,
             get_utilization,
             get_clocks,
+            query_apps: unsafe { function(query, QUERY_ACTIVE_APPS) },
+            coproc: unsafe { function(query, COPROC_INFO) },
+            display_ids: unsafe { function(query, CONNECTED_DISPLAYS) },
         })
     }
 
-    pub fn readings(&self) -> GpuReadings {
+    pub(super) fn single_gpu(&self) -> Option<Gpu> {
         let mut handles = [std::ptr::null_mut(); GPU_LIMIT];
         let mut count = 0;
         // The array holds NVAPI_MAX_PHYSICAL_GPUS handles and count is writable.
-        if unsafe { (self.enumerate)(handles.as_mut_ptr(), &mut count) } != 0 {
-            return GpuReadings::default();
+        (unsafe { (self.enumerate)(handles.as_mut_ptr(), &mut count) } == 0
+            && count == 1
+            && !handles[0].is_null())
+        .then_some(handles[0])
+    }
+
+    pub(super) fn power_state(&self, gpu: Gpu) -> Option<PowerState> {
+        let read = self.coproc?;
+        // The private NVAPI v7/v8 layouts use DWORD alignment, with the state byte at offset 0x24.
+        for (version, size) in [(8, 108), (7, 96)] {
+            let mut data = [0u32; 27];
+            data[0] = (version << 16) | size;
+            let status = unsafe { read(gpu, data.as_mut_ptr().cast()) };
+            if status == 0 {
+                return match data[9] & 0xff {
+                    0 | 2 => Some(PowerState::Asleep),
+                    1 if data[2] & ((1 << 29) | (1 << 1)) == ((1 << 29) | (1 << 1)) => {
+                        Some(PowerState::Idle)
+                    }
+                    1 => Some(PowerState::Awake),
+                    3 => Some(PowerState::Idle),
+                    _ => None,
+                };
+            }
         }
-        handles
-            .get(..count as usize)
-            .unwrap_or_default()
+        None
+    }
+
+    pub(super) fn connected_displays(&self, gpu: Gpu) -> Option<u32> {
+        let function = self.display_ids?;
+        let mut count = 0;
+        // SDK's first call returns the required number without populating a buffer.
+        (unsafe { function(gpu, std::ptr::null_mut(), &mut count, 0) } == 0).then_some(count)
+    }
+
+    pub(super) fn processes(&self, gpu: Gpu) -> Option<Vec<GpuProcess>> {
+        let query = self.query_apps?;
+        let mut buf = [ActiveApp {
+            version: (2 << 16) | size_of::<ActiveApp>() as u32,
+            pid: 0,
+            name: [0; 256],
+        }; MAX_APPS];
+        let mut count = MAX_APPS as u32;
+        if unsafe { query(gpu, buf.as_mut_ptr(), &mut count) } != 0 {
+            return None;
+        }
+        let mut list = buf
+            .get(..count as usize)?
             .iter()
-            .copied()
-            .filter(|gpu| !gpu.is_null())
-            .map(|gpu| GpuReadings {
-                celsius: self.temperature(gpu),
-                percent: self.utilization(gpu),
-                mhz: self.clock(gpu),
+            .filter(|app| app.pid != 0)
+            .map(|app| {
+                let end = app
+                    .name
+                    .iter()
+                    .position(|b| *b == 0)
+                    .unwrap_or(app.name.len());
+                let name = String::from_utf8_lossy(&app.name[..end]);
+                let name = name
+                    .rsplit(['\\', '/'])
+                    .next()
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or("未知进程");
+                GpuProcess {
+                    pid: app.pid,
+                    name: name
+                        .chars()
+                        .filter(|ch| !ch.is_control())
+                        .take(96)
+                        .collect(),
+                }
             })
-            // Keep temperature, utilization and clock from the same physical GPU.
-            .max_by_key(|readings| (readings.celsius, readings.percent, readings.mhz))
-            .unwrap_or_default()
+            .collect::<Vec<_>>();
+        list.sort_unstable_by_key(|entry| entry.pid);
+        list.dedup_by_key(|entry| entry.pid);
+        // Limit this untrusted driver output so the complete IPC snapshot fits its frame budget.
+        list.truncate(32);
+        Some(list)
+    }
+
+    pub(super) fn readings(&self, gpu: Gpu) -> GpuReadings {
+        GpuReadings {
+            celsius: self.temperature(gpu),
+            percent: self.utilization(gpu),
+            mhz: self.clock(gpu),
+        }
     }
 
     fn temperature(&self, gpu: Gpu) -> Option<i32> {

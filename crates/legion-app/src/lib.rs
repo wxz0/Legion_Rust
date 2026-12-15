@@ -28,6 +28,24 @@ impl Client {
         self.request(Call::GetState).await
     }
 
+    pub async fn refresh_host_settings(&self) -> Result<Snapshot, IpcError> {
+        self.request(Call::RefreshHostSettings).await
+    }
+    pub async fn manage_conflict_suite(
+        &self,
+        suite: legion_common::ConflictSuite,
+        disable: bool,
+    ) -> Result<Snapshot, IpcError> {
+        self.request(Call::ManageConflictSuite { suite, disable })
+            .await
+    }
+    pub async fn manage_lenovo_startup(&self, pause: bool) -> Result<Snapshot, IpcError> {
+        self.request(Call::ManageLenovoStartup { pause }).await
+    }
+    pub async fn set_agent_autostart(&self, enabled: bool) -> Result<Snapshot, IpcError> {
+        self.request(Call::SetAgentAutostart { enabled }).await
+    }
+
     pub async fn set_performance(&self, mode: PerformanceMode) -> Result<Snapshot, IpcError> {
         self.request(Call::SetPerformance { mode }).await
     }

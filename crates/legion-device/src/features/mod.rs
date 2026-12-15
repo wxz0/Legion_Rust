@@ -1,5 +1,7 @@
+pub(crate) mod peripheral_locks;
+
 use legion_common::{FeatureBackend, HalError};
-use legion_hal::backends::energy_drv::EnergyDriver;
+use legion_hal::backends::{energy_drv::EnergyDriver, uefi, wmi::WmiHandle};
 
 #[async_trait::async_trait]
 pub trait HardwareFeature: Send + Sync {
@@ -67,19 +69,84 @@ async fn energy_call(
         .map_err(|error| HalError::Backend(error.to_string()))?
 }
 
+pub struct WmiFlipToStart(pub WmiHandle);
+pub struct UefiFlipToStart;
+
+#[async_trait::async_trait]
+impl HardwareFeature for WmiFlipToStart {
+    type State = bool;
+
+    fn backend(&self) -> FeatureBackend {
+        FeatureBackend::LenovoWmi
+    }
+
+    async fn get_state(&self) -> Result<bool, HalError> {
+        self.0.flip_to_start().await
+    }
+
+    async fn set_state(&self, state: bool) -> Result<bool, HalError> {
+        self.0.set_flip_to_start(state).await
+    }
+}
+
+#[async_trait::async_trait]
+impl HardwareFeature for UefiFlipToStart {
+    type State = bool;
+
+    fn backend(&self) -> FeatureBackend {
+        FeatureBackend::Uefi
+    }
+
+    async fn get_state(&self) -> Result<bool, HalError> {
+        firmware_call(uefi::flip_to_start).await
+    }
+
+    async fn set_state(&self, state: bool) -> Result<bool, HalError> {
+        firmware_call(move || uefi::set_flip_to_start(state)).await
+    }
+}
+
+async fn firmware_call(
+    call: impl FnOnce() -> Result<bool, HalError> + Send + 'static,
+) -> Result<bool, HalError> {
+    tokio::task::spawn_blocking(call)
+        .await
+        .map_err(|err| HalError::Backend(err.to_string()))?
+}
+
+pub struct Overdrive(pub WmiHandle, pub legion_hal::backends::wmi::OdBackend);
+
+#[async_trait::async_trait]
+impl HardwareFeature for Overdrive {
+    type State = bool;
+    fn backend(&self) -> FeatureBackend {
+        FeatureBackend::LenovoWmi
+    }
+    async fn get_state(&self) -> Result<bool, HalError> {
+        self.0.overdrive(self.1).await
+    }
+    async fn set_state(&self, state: bool) -> Result<bool, HalError> {
+        self.0.set_overdrive(self.1, state).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
-    struct Candidate(Result<bool, HalError>, Arc<Mutex<Vec<bool>>>);
+    struct Candidate(
+        Result<bool, HalError>,
+        Arc<Mutex<Vec<bool>>>,
+        FeatureBackend,
+    );
 
     #[async_trait::async_trait]
     impl HardwareFeature for Candidate {
         type State = bool;
 
         fn backend(&self) -> FeatureBackend {
-            FeatureBackend::EnergyDrv
+            self.2
         }
 
         async fn get_state(&self) -> Result<bool, HalError> {
@@ -98,12 +165,21 @@ mod tests {
         let second = Arc::new(Mutex::new(Vec::new()));
         let third = Arc::new(Mutex::new(Vec::new()));
         let candidates: [Box<dyn HardwareFeature<State = bool>>; 3] = [
-            Box::new(Candidate(Err(HalError::Unsupported), first.clone())),
-            Box::new(Candidate(Ok(false), second.clone())),
-            Box::new(Candidate(Ok(true), third.clone())),
+            Box::new(Candidate(
+                Err(HalError::Unsupported),
+                first.clone(),
+                FeatureBackend::LenovoWmi,
+            )),
+            Box::new(Candidate(Ok(false), second.clone(), FeatureBackend::Uefi)),
+            Box::new(Candidate(
+                Ok(true),
+                third.clone(),
+                FeatureBackend::EnergyDrv,
+            )),
         ];
         let (feature, initial) = CompositeFeature::detect(candidates).await.unwrap();
         assert!(!initial);
+        assert_eq!(feature.backend(), FeatureBackend::Uefi);
         feature.set_state(true).await.unwrap();
         assert!(first.lock().unwrap().is_empty());
         assert_eq!(*second.lock().unwrap(), [true]);

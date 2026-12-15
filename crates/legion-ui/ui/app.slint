@@ -1,7 +1,7 @@
 import { Palette, ScrollView } from "std-widgets.slint";
 import { Device, Page } from "model.slint";
 import { Theme } from "theme/tokens.slint";
-import { Badge, Detail } from "components/controls.slint";
+import { Action, Badge, Detail } from "components/controls.slint";
 import { Sidebar, Navigation } from "components/sidebar.slint";
 import { DashboardPage } from "pages/dashboard.slint";
 import { PerformancePage } from "pages/performance.slint";
@@ -46,11 +46,16 @@ export component AppWindow inherits Window {
             }
             if Device.error != "" || Device.notice != "" || Device.warning != "": Rectangle {
                 background: Theme.card; border-width: 1px; border-radius: 6px; border-color: Theme.border;
-                VerticalLayout {
-                    padding: 10px;
+                HorizontalLayout {
+                    padding: 10px; spacing: 10px;
                     Detail {
                         text: Device.error != "" ? Device.error : Device.notice != "" ? Device.notice : Device.warning;
                         color: Device.error != "" || Device.notice == "" ? Theme.warning : Theme.positive;
+                        horizontal-stretch: 1; vertical-alignment: center;
+                    }
+                    if Device.error == "" && Device.notice == "" && Device.conflict-warning && Device.page != Page.settings: Action {
+                        label: "去关闭";
+                        activated => { Device.page = Page.settings; }
                     }
                 }
             }

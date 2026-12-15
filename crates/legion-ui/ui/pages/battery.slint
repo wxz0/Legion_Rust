@@ -1,36 +1,61 @@
 import { Device } from "../model.slint";
 import { Theme } from "../theme/tokens.slint";
-import { Action, Detail, Heading, Panel } from "../components/controls.slint";
+import { Action, Divider, Heading, InfoRow, Panel, SettingRow, ToggleRow } from "../components/controls.slint";
 
 export component BatteryPage inherits VerticalLayout {
     spacing: Theme.gap;
-    if Device.conservation-supported: Panel {
+    if Device.battery-readings.length > 0: Panel {
         VerticalLayout {
-            padding: 16px; spacing: 10px;
-            Heading { text: "电池养护"; }
-            Detail { text: Device.conservation ? "养护已开启，固件限制最高充电量。" : "养护已关闭，电池按常规方式充电。"; }
-            HorizontalLayout {
-                alignment: start;
-                Action {
-                    label: Device.conservation ? "关闭养护" : "开启养护";
-                    selected: Device.conservation; enabled: Device.writable && !Device.busy;
-                    activated => { Device.set-conservation(!Device.conservation); }
-                }
+            padding: 16px; spacing: 6px;
+            Heading { text: "电池健康与功率"; }
+            for row in Device.battery-readings: InfoRow { label: row.label; value: row.value; }
+        }
+    }
+    if Device.conservation-supported || Device.rapid-supported || Device.night-charge-supported: Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 8px;
+            Heading { text: "充电管理"; }
+            if Device.conservation-supported: ToggleRow {
+                title: "电池养护";
+                checked: Device.conservation;
+                enabled: Device.writable && !Device.busy;
+                toggled(value) => { Device.set-conservation(value); }
+            }
+            if Device.conservation-supported && Device.rapid-supported: Divider {}
+            if Device.rapid-supported: ToggleRow {
+                title: "快速充电";
+                checked: Device.rapid;
+                enabled: Device.writable && !Device.busy;
+                toggled(value) => { Device.set-rapid(value); }
+            }
+            if (Device.conservation-supported || Device.rapid-supported) && Device.night-charge-supported: Divider {}
+            if Device.night-charge-supported: ToggleRow {
+                title: "夜间充电";
+                checked: Device.night-charge;
+                enabled: Device.writable && !Device.busy;
+                toggled(value) => { Device.set-night-charge(value); }
             }
         }
     }
-    if Device.rapid-supported: Panel {
+    if Device.always-on-usb >= 0 || Device.flip-to-start-supported: Panel {
         VerticalLayout {
-            padding: 16px; spacing: 10px;
-            Heading { text: "快速充电"; }
-            Detail { text: "开启快充将同时关闭电池养护。"; }
-            HorizontalLayout {
-                alignment: start;
-                Action {
-                    label: Device.rapid ? "关闭快充" : "开启快充";
-                    selected: Device.rapid; enabled: Device.writable && !Device.busy;
-                    activated => { Device.set-rapid(!Device.rapid); }
+            padding: 16px; spacing: 8px;
+            Heading { text: "电源选项"; }
+            if Device.always-on-usb >= 0: SettingRow {
+                title: "关机 USB 供电";
+                for label[index] in ["关闭", "仅睡眠", "睡眠与关机"]: Action {
+                    label: label;
+                    selected: Device.always-on-usb == index;
+                    enabled: Device.writable && !Device.busy && !self.selected;
+                    activated => { Device.set-always-on-usb(index); }
                 }
+            }
+            if Device.always-on-usb >= 0 && Device.flip-to-start-supported: Divider {}
+            if Device.flip-to-start-supported: ToggleRow {
+                title: "翻盖开机";
+                checked: Device.flip-to-start;
+                enabled: Device.writable && !Device.busy;
+                toggled(value) => { Device.set-flip-to-start(value); }
             }
         }
     }

@@ -1,11 +1,13 @@
 use std::{
-    io::{self, Read},
+    io::{self, Read, Write},
     path::Path,
     time::Duration,
 };
 
 use legion_common::{AutomationConfig, AutomationRule, ControlAction, Snapshot, Trigger};
 use tokio::time::Instant;
+
+const MAX_SIZE: usize = 64 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct AutomationEvent {
@@ -28,6 +30,8 @@ pub enum ConfigError {
     Io(#[from] io::Error),
     #[error(transparent)]
     Toml(#[from] toml::de::Error),
+    #[error(transparent)]
+    Serialize(#[from] toml::ser::Error),
     #[error("invalid automation rule {0}")]
     Invalid(usize),
 }
@@ -45,12 +49,12 @@ struct Rule {
 
 impl Pipelines {
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        const MAX_SIZE: u64 = 64 * 1024;
+        reject_redirected_path(path)?;
         let mut source = String::new();
         std::fs::File::open(path)?
-            .take(MAX_SIZE + 1)
+            .take(MAX_SIZE as u64 + 1)
             .read_to_string(&mut source)?;
-        if source.len() as u64 > MAX_SIZE {
+        if source.len() > MAX_SIZE {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "automation configuration exceeds 64 KiB",
@@ -59,6 +63,30 @@ impl Pipelines {
         }
         let parsed: AutomationConfig = toml::from_str(&source)?;
         Self::from_rules(parsed.rules)
+    }
+
+    pub fn load_or_default(path: &Path) -> Result<Self, ConfigError> {
+        match Self::load(path) {
+            Err(ConfigError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                Ok(Self::default())
+            }
+            result => result,
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
+        let source = toml::to_string(&AutomationConfig {
+            rules: self.rules(),
+        })?;
+        if source.len() > MAX_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "automation configuration exceeds 64 KiB",
+            )
+            .into());
+        }
+        write_config(path, source.as_bytes())?;
+        Ok(())
     }
 
     pub fn from_rules(rules: Vec<AutomationRule>) -> Result<Self, ConfigError> {
@@ -204,5 +232,110 @@ mod tests {
                 mode: PerformanceMode::Balanced
             },]]
         );
+    }
+}
+
+// No configured file or immediate parent may be a symlink, junction or other reparse point.
+fn reject_redirected_path(path: &Path) -> io::Result<()> {
+    for candidate in [
+        path.parent().filter(|p| !p.as_os_str().is_empty()),
+        Some(path),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let info = match candidate.symlink_metadata() {
+            Ok(info) => info,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        #[cfg(windows)]
+        let reparse = std::os::windows::fs::MetadataExt::file_attributes(&info) & 0x400 != 0;
+        #[cfg(not(windows))]
+        let reparse = info.file_type().is_symlink();
+        if reparse || (candidate == path && !info.is_file()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing a redirected or non-file automation path",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn write_config(path: &Path, contents: &[u8]) -> io::Result<()> {
+    use std::fs::{self, OpenOptions};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    reject_redirected_path(path)?;
+    fs::create_dir_all(dir)?;
+    let (temp, mut file) = loop {
+        let candidate = dir.join(format!(
+            ".legion-automation-{}-{}.tmp",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
+    let written = file.write_all(contents).and_then(|()| file.sync_all());
+    drop(file);
+    let result = written.and_then(|()| {
+        reject_redirected_path(path)?;
+        fs::rename(&temp, path)
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+#[cfg(test)]
+mod persistence_tests {
+    use super::*;
+
+    #[test]
+    fn saves_valid_rules_and_atomically_replaces_existing_config() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "legion-automation-{}-{nonce}.toml",
+            std::process::id()
+        ));
+        let rules = vec![AutomationRule {
+            enabled: true,
+            trigger: Trigger::OnAc,
+            executable: None,
+            gpu_celsius_at_least: None,
+            cooldown_seconds: 10,
+            actions: vec![ControlAction::Conservation { enabled: true }],
+        }];
+        assert!(
+            Pipelines::load_or_default(&path)
+                .unwrap()
+                .rules()
+                .is_empty()
+        );
+        Pipelines::from_rules(rules.clone())
+            .unwrap()
+            .save(&path)
+            .unwrap();
+        assert_eq!(Pipelines::load(&path).unwrap().rules(), rules);
+        Pipelines::default().save(&path).unwrap();
+        assert!(Pipelines::load(&path).unwrap().rules().is_empty());
+        std::fs::remove_file(path).unwrap();
     }
 }

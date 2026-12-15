@@ -2164,6 +2164,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2227,8 +2228,10 @@ dependencies = [
  "hidapi",
  "legion-common",
  "serde",
+ "serde_json",
  "tokio",
  "tracing",
+ "windows",
  "windows-sys 0.61.2",
  "wmi",
 ]
@@ -2274,6 +2277,7 @@ version = "0.1.0"
 dependencies = [
  "legion-common",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 

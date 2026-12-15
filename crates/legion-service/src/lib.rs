@@ -160,6 +160,12 @@ impl<H: Hardware> LegionService<H> {
         origin: ControlOrigin,
         action: ControlAction,
     ) -> Result<Snapshot, HalError> {
+        if origin != ControlOrigin::User
+            && matches!(&action, ControlAction::Device { command }
+                if matches!(command, AdvancedAction::RestartDiscreteGpu) || command.is_peripheral_lock())
+        {
+            return Err(HalError::Unsupported);
+        }
         let mut controlled = self.hardware.lock().await;
         let (hardware, arbiter) = &mut *controlled;
         let before = hardware.snapshot();
@@ -199,6 +205,23 @@ impl<H: Hardware> LegionService<H> {
         }
     }
 
+    #[cfg(windows)]
+    pub async fn refresh_controls(&self) {
+        self.refresh(false).await;
+    }
+
+    pub fn update_host_settings(&self, settings: legion_common::HostSettings) -> Snapshot {
+        self.state.send_if_modified(|state| {
+            let extensions = state.extensions.get_or_insert_with(Default::default);
+            if extensions.host_settings.as_ref() == Some(&settings) {
+                return false;
+            }
+            extensions.host_settings = Some(settings);
+            true
+        });
+        self.snapshot()
+    }
+
     pub fn update_automation(&self, rules: Vec<AutomationRule>) {
         self.state.send_if_modified(|state| {
             let extensions = state.extensions.get_or_insert_with(Default::default);
@@ -235,6 +258,10 @@ impl<H: Hardware> LegionService<H> {
     fn publish(&self, mut snapshot: Snapshot) -> Snapshot {
         self.state.send_if_modified(|current| {
             snapshot.telemetry = current.telemetry;
+            snapshot
+                .advanced
+                .discrete_gpu
+                .clone_from(&current.advanced.discrete_gpu);
             snapshot.active_plugins.clone_from(&current.active_plugins);
             snapshot.extensions.clone_from(&current.extensions);
             if *current == snapshot {
@@ -268,6 +295,7 @@ impl<H: Hardware> LegionService<H> {
         use tokio::sync::broadcast::error::RecvError;
         let source = self.hardware.lock().await.0.events();
         let mut last_power = None;
+        let mut last_refresh_hotkey: Option<Instant> = None;
         if let Some(mut events) = source {
             loop {
                 let trigger = match events.recv().await {
@@ -282,6 +310,31 @@ impl<H: Hardware> LegionService<H> {
                         .refresh(true)
                         .await
                         .then_some(Trigger::ThermalModeChanged),
+                    Ok(HardwareEvent::PeripheralLocksChanged) => {
+                        let mut controlled = self.hardware.lock().await;
+                        controlled.0.refresh_peripheral_locks().await;
+                        self.publish(controlled.0.snapshot());
+                        None
+                    }
+                    Ok(HardwareEvent::WhiteBacklightChanged) => {
+                        let mut controlled = self.hardware.lock().await;
+                        controlled.0.refresh_white_backlight().await;
+                        self.publish(controlled.0.snapshot());
+                        None
+                    }
+                    Ok(HardwareEvent::RefreshRateHotkey) => {
+                        let now = Instant::now();
+                        if last_refresh_hotkey.is_some_and(|last| {
+                            now.duration_since(last) < std::time::Duration::from_millis(600)
+                        }) {
+                            continue;
+                        }
+                        last_refresh_hotkey = Some(now);
+                        let mut controlled = self.hardware.lock().await;
+                        controlled.0.refresh_rate_hotkey().await;
+                        self.publish(controlled.0.snapshot());
+                        None
+                    }
                     Ok(HardwareEvent::DisplayChanged) => {
                         self.refresh(false).await;
                         Some(Trigger::DisplayChanged)
@@ -346,7 +399,7 @@ impl<H: Hardware> LegionService<H> {
 
     pub async fn monitor(&self, mock: bool) {
         use legion_common::{Telemetry, Trigger};
-        use legion_hal::backends::telemetry::SystemTelemetry;
+        use legion_hal::backends::{telemetry::SystemTelemetry, wmi::ThermalReadings};
         use tokio::time::{Duration, MissedTickBehavior, interval};
 
         let mut background = self.background_sampling.subscribe();
@@ -368,6 +421,7 @@ impl<H: Hardware> LegionService<H> {
             let mut ticks = interval(Duration::from_secs(1));
             ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
             let mut sample_number = 0u8;
+            let mut sensors = ThermalReadings::default();
             loop {
                 tokio::select! {
                     biased;
@@ -377,29 +431,37 @@ impl<H: Hardware> LegionService<H> {
                         if !always_sample && self.state.receiver_count() == 0 {
                             break;
                         }
-                        let mut sample = if let Some(source) = source.as_mut() {
-                            source.sample(always_sample || *self.gpu_clients.borrow() > 0)
+                        let poll_gpu = *self.gpu_clients.borrow() > 0;
+                        let (mut sample, gpu) = if let Some(source) = source.as_mut() {
+                            source.sample(poll_gpu)
                         } else {
-                            Telemetry {
+                            (Telemetry {
                                 cpu_percent: Some(21 + sample_number % 12),
                                 cpu_celsius: Some(52 + i32::from(sample_number % 7)),
                                 cpu_mhz: Some(3100 + u32::from(sample_number % 8) * 120),
-                                gpu_celsius: Some(43 + i32::from(sample_number % 5)),
-                                gpu_percent: Some(15 + sample_number % 10),
-                                gpu_mhz: Some(1440 + u32::from(sample_number % 5) * 45),
+                                gpu_celsius: poll_gpu.then(|| 43 + i32::from(sample_number % 5)),
+                                gpu_percent: poll_gpu.then(|| 15 + sample_number % 10),
+                                gpu_mhz: poll_gpu.then(|| 1440 + u32::from(sample_number % 5) * 45),
                                 fan1_rpm: Some(1700 + u32::from(sample_number % 4) * 100),
                                 fan2_rpm: Some(1600 + u32::from(sample_number % 4) * 100),
                                 battery_percent: Some(72),
-                            }
+                                motherboard_celsius: Some(38),
+                            }, poll_gpu.then(|| legion_common::DiscreteGpu {
+                                state: legion_common::GpuRuntimeState::Active,
+                                processes: Some(vec![legion_common::GpuProcess { pid: 1234, name: "MockGpuApp.exe".into() }]),
+                            }))
                         };
-                        if let Some(thermal) = &thermal
-                            && let Ok(readings) = tokio::time::timeout(Duration::from_millis(400), thermal.thermal_readings()).await
-                        {
-                            sample.cpu_celsius = readings.cpu_celsius;
-                            sample.fan1_rpm = readings.fan1_rpm;
-                            sample.fan2_rpm = readings.fan2_rpm;
+                        if let Some(thermal) = &thermal {
+                            if sample_number.is_multiple_of(4) {
+                                sensors = tokio::time::timeout(Duration::from_millis(400), thermal.thermal_readings())
+                                    .await.unwrap_or_default();
+                            }
+                            sample.cpu_celsius = sensors.cpu_celsius;
+                            sample.fan1_rpm = sensors.fan1_rpm;
+                            sample.motherboard_celsius = sensors.motherboard_celsius;
+                            sample.fan2_rpm = sensors.fan2_rpm;
                         }
-                        self.update_telemetry(sample);
+                        self.update_telemetry(sample, gpu);
                         if always_sample && sample_number.is_multiple_of(2) {
                             self.emit(Trigger::Temperature.into());
                         }
@@ -410,7 +472,7 @@ impl<H: Hardware> LegionService<H> {
                     }
                 }
             }
-            self.update_telemetry(Telemetry::default());
+            self.update_telemetry(Telemetry::default(), None);
             tracing::debug!("telemetry sampling stopped");
         }
     }
@@ -454,13 +516,113 @@ impl<H: Hardware> LegionService<H> {
         }
     }
 
-    fn update_telemetry(&self, sample: legion_common::Telemetry) {
+    fn update_telemetry(
+        &self,
+        sample: legion_common::Telemetry,
+        gpu: Option<legion_common::DiscreteGpu>,
+    ) {
         self.state.send_if_modified(|state| {
-            if state.telemetry == sample {
+            if state.telemetry == sample && state.advanced.discrete_gpu == gpu {
                 return false;
             }
             state.telemetry = sample;
+            state.advanced.discrete_gpu = gpu;
             true
         });
     }
+}
+
+#[cfg(test)]
+mod preset_transactions {
+    use super::*;
+    use legion_common::PowerLimit;
+    use legion_hal::MockHardware;
+
+    struct InjectFailure {
+        inner: MockHardware,
+        attempts: Vec<PowerLimit>,
+    }
+
+    impl Hardware for InjectFailure {
+        fn snapshot(&self) -> Snapshot {
+            self.inner.snapshot()
+        }
+        async fn refresh(&mut self) {}
+        async fn resume(&mut self) {}
+        async fn set_performance(&mut self, mode: PerformanceMode) -> Result<(), HalError> {
+            self.inner.set_performance(mode).await
+        }
+        async fn set_battery_conservation(&mut self, enabled: bool) -> Result<(), HalError> {
+            self.inner.set_battery_conservation(enabled).await
+        }
+        async fn apply_advanced(&mut self, action: AdvancedAction) -> Result<(), HalError> {
+            if let AdvancedAction::PowerLimit { limit, .. } = action {
+                self.attempts.push(limit);
+                self.inner.apply_advanced(action).await?;
+                if self.attempts.len() == 4 {
+                    // Simulate a firmware write that changed the setting but failed verification.
+                    return Err(HalError::Backend("injected readback failure".into()));
+                }
+                Ok(())
+            } else {
+                self.inner.apply_advanced(action).await
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rolls_back_four_limit_preset_in_reverse_order() {
+        use PowerLimit::*;
+        let service = LegionService::new(InjectFailure {
+            inner: MockHardware::default(),
+            attempts: Vec::new(),
+        });
+        let before = service
+            .apply_advanced(AdvancedAction::ActivateCustomMode)
+            .await
+            .unwrap();
+        let limits = [
+            (CpuPl1, 65),
+            (CpuTempLimit, 95),
+            (CpuPl2, 110),
+            (CpuPeak, 120),
+        ]
+        .into_iter()
+        .map(|(limit, watts)| PowerSetting { limit, watts })
+        .collect();
+        assert!(matches!(
+            service.apply_power_preset(limits).await,
+            Err(HalError::Backend(_))
+        ));
+        let hardware = &service.hardware.lock().await.0;
+        assert_eq!(
+            hardware.attempts,
+            [
+                CpuPeak,
+                CpuPl2,
+                CpuPl1,
+                CpuTempLimit,
+                CpuTempLimit,
+                CpuPl1,
+                CpuPl2,
+                CpuPeak
+            ]
+        );
+        assert_eq!(
+            hardware.snapshot().advanced.custom_power,
+            before.advanced.custom_power
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn battery_only_subscription_does_not_request_gpu_samples() {
+    let service = LegionService::new(legion_hal::MockHardware::default());
+    let (_battery, _passive) = service.subscribe(false);
+    assert_eq!(*service.gpu_clients.borrow(), 0);
+    let (dashboard, active) = service.subscribe(true);
+    assert_eq!(*service.gpu_clients.borrow(), 1);
+    drop((dashboard, active));
+    assert_eq!(*service.gpu_clients.borrow(), 0);
 }

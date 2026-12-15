@@ -26,11 +26,23 @@ pub enum QuirkError {
 pub(crate) enum Feature {
     PerformanceMode,
     BatteryConservation,
+    AlwaysOnUsb,
+    BatteryNightCharge,
+    FlipToStart,
     CustomPower,
     CustomFanCurve,
     GraphicsMode,
     DisplayRefresh,
+    Hdr,
+    Overdrive,
+    RestartDiscreteGpu,
+    ScreenBrightness,
     KeyboardRgb,
+    KeyboardWhite,
+    LogoLight,
+    FnLock,
+    WinKeyLock,
+    TouchpadLock,
 }
 
 #[derive(Default, Deserialize)]

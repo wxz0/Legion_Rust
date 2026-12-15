@@ -3,6 +3,66 @@ use legion_common::{
 };
 use serde::{Deserialize, Serialize};
 
+pub fn supports_rule(
+    rule: &AutomationRule,
+    godmode_v2: bool,
+    power_settings: bool,
+    display_controls: bool,
+    peripheral_locks: bool,
+) -> bool {
+    rule.actions.iter().all(|action| match action {
+        legion_common::ControlAction::Device { command } => {
+            if command.is_peripheral_lock() {
+                peripheral_locks
+            } else if command.is_display_extension() {
+                display_controls
+            } else if command.is_power_setting() {
+                power_settings
+            } else {
+                godmode_v2 || command.is_legacy()
+            }
+        }
+        _ => true,
+    })
+}
+
+pub fn adapt_state(
+    mut state: Snapshot,
+    godmode_v2: bool,
+    power_settings: bool,
+    display_controls: bool,
+    peripheral_locks: bool,
+) -> Snapshot {
+    if !godmode_v2 && let Some(tuning) = &mut state.advanced.custom_power {
+        // Older v1 clients recognize only these limit IDs and linear ranges.
+        tuning
+            .limits
+            .retain(|limit| limit.limit.is_legacy() && limit.step_watts != 0);
+        tuning.fan_table = None;
+        tuning.fan_full_speed = None;
+    }
+    if !display_controls
+        && state
+            .advanced
+            .graphics
+            .is_some_and(legion_common::GraphicsMode::is_extended)
+    {
+        state.advanced.graphics = Some(legion_common::GraphicsMode::Hybrid);
+    }
+    if let Some(extensions) = &mut state.extensions {
+        extensions.automation.retain(|rule| {
+            supports_rule(
+                rule,
+                godmode_v2,
+                power_settings,
+                display_controls,
+                peripheral_locks,
+            )
+        });
+    }
+    state
+}
+
 pub const VERSION: u16 = 1;
 pub const MAX_FRAME: usize = 64 * 1024;
 
@@ -10,6 +70,16 @@ pub const MAX_FRAME: usize = 64 * 1024;
 pub struct Request {
     pub version: u16,
     pub id: u64,
+    /// Opt in to enum variants that older v1 clients cannot deserialize.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub godmode_v2: bool,
+    /// Independently opt in to battery power settings in automation action enums.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub power_settings: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub display_controls: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub peripheral_locks: bool,
     #[serde(flatten)]
     pub call: Call,
 }
@@ -17,6 +87,17 @@ pub struct Request {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "method", content = "params")]
 pub enum Call {
+    #[serde(rename = "settings.refresh")]
+    RefreshHostSettings,
+    #[serde(rename = "settings.conflict_suite")]
+    ManageConflictSuite {
+        suite: legion_common::ConflictSuite,
+        disable: bool,
+    },
+    #[serde(rename = "settings.lenovo_startup")]
+    ManageLenovoStartup { pause: bool },
+    #[serde(rename = "settings.agent_autostart")]
+    SetAgentAutostart { enabled: bool },
     #[serde(rename = "state.get")]
     GetState,
     #[serde(rename = "state.subscribe")]
@@ -87,7 +168,7 @@ pub enum ApiError {
     Unsupported,
     #[error("hardware access denied")]
     AccessDenied,
-    #[error("performance mode requires AC power")]
+    #[error("this operation requires AC power")]
     RequiresAc,
     #[error("another Lenovo controller may be active")]
     Conflict,
@@ -112,5 +193,196 @@ impl From<&HalError> for ApiError {
             HalError::ControlLease => Self::ControlLease,
             HalError::Backend(_) => Self::Backend,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use legion_common::{AlwaysOnUsbMode, ControlAction, Extensions, Trigger};
+
+    #[test]
+    fn old_clients_keep_the_hybrid_value_without_new_action_variants() {
+        let rule = AutomationRule {
+            enabled: true,
+            trigger: Trigger::OnAc,
+            executable: None,
+            gpu_celsius_at_least: None,
+            cooldown_seconds: 10,
+            actions: vec![ControlAction::Device {
+                command: AdvancedAction::LogoLight { enabled: true },
+            }],
+        };
+        assert!(!supports_rule(&rule, true, true, false, false));
+        assert!(supports_rule(&rule, true, true, true, false));
+        let state = Snapshot {
+            mock: false,
+            performance_mode: None,
+            performance_modes: Vec::new(),
+            battery_conservation: None,
+            machine: None,
+            conflicts: None,
+            telemetry: Default::default(),
+            advanced: legion_common::AdvancedState {
+                graphics: Some(legion_common::GraphicsMode::HybridAuto),
+                ..Default::default()
+            },
+            active_plugins: Vec::new(),
+            extensions: None,
+        };
+        assert_eq!(
+            adapt_state(state.clone(), true, true, false, false)
+                .advanced
+                .graphics,
+            Some(legion_common::GraphicsMode::Hybrid)
+        );
+        assert_eq!(
+            adapt_state(state, true, true, true, false)
+                .advanced
+                .graphics,
+            Some(legion_common::GraphicsMode::HybridAuto)
+        );
+    }
+
+    #[test]
+    fn wp1_clients_can_keep_godmode_without_receiving_wp2_action_variants() {
+        let rule = |command| AutomationRule {
+            enabled: true,
+            trigger: Trigger::OnAc,
+            executable: None,
+            gpu_celsius_at_least: None,
+            cooldown_seconds: 10,
+            actions: vec![ControlAction::Device { command }],
+        };
+        let mut state = Snapshot {
+            mock: true,
+            performance_mode: None,
+            performance_modes: Vec::new(),
+            battery_conservation: None,
+            machine: None,
+            conflicts: None,
+            telemetry: Default::default(),
+            advanced: Default::default(),
+            active_plugins: Vec::new(),
+            extensions: Some(Extensions {
+                automation: vec![
+                    rule(AdvancedAction::FanFullSpeed { enabled: true }),
+                    rule(AdvancedAction::AlwaysOnUsb {
+                        mode: AlwaysOnUsbMode::OnAlways,
+                    }),
+                ],
+                ..Default::default()
+            }),
+        };
+        state.advanced.always_on_usb = Some(AlwaysOnUsbMode::Off);
+        let wp1 = adapt_state(state.clone(), true, false, false, false);
+        assert_eq!(wp1.advanced.always_on_usb, Some(AlwaysOnUsbMode::Off));
+        assert_eq!(wp1.extensions.unwrap().automation.len(), 1);
+        assert!(
+            adapt_state(state.clone(), false, false, false, false)
+                .extensions
+                .unwrap()
+                .automation
+                .is_empty()
+        );
+        assert_eq!(
+            adapt_state(state, true, true, false, false)
+                .extensions
+                .unwrap()
+                .automation
+                .len(),
+            2
+        );
+    }
+    #[test]
+    fn wp3_clients_do_not_receive_peripheral_action_variants() {
+        let rule = AutomationRule {
+            enabled: true,
+            trigger: Trigger::OnAc,
+            executable: None,
+            gpu_celsius_at_least: None,
+            cooldown_seconds: 10,
+            actions: vec![ControlAction::Device {
+                command: AdvancedAction::FnLock { enabled: true },
+            }],
+        };
+        assert!(!supports_rule(&rule, true, true, true, false));
+        assert!(supports_rule(&rule, true, true, true, true));
+    }
+}
+
+#[cfg(test)]
+mod host_settings_compatibility {
+    use super::*;
+    use legion_common::{AgentAutostartBlocker, ConflictSuite, HostSettings};
+
+    #[test]
+    fn v1_agent_autostart_blocker_is_optional_and_ignored_by_old_clients() {
+        let old = r#"{"agent_autostart":false}"#;
+        let mut settings: HostSettings = serde_json::from_str(old).unwrap();
+        assert_eq!(settings.agent_autostart_blocker, None);
+        assert!(
+            serde_json::to_value(&settings)
+                .unwrap()
+                .get("agent_autostart_blocker")
+                .is_none()
+        );
+        settings.agent_autostart_blocker = Some(AgentAutostartBlocker::NotInstalled);
+        let wire = serde_json::to_string(&settings).unwrap();
+        #[derive(Deserialize)]
+        struct LegacyHostSettings {
+            agent_autostart: Option<bool>,
+        }
+        assert_eq!(
+            serde_json::from_str::<LegacyHostSettings>(&wire)
+                .unwrap()
+                .agent_autostart,
+            Some(false)
+        );
+        assert_eq!(
+            serde_json::from_str::<HostSettings>(&wire).unwrap(),
+            settings
+        );
+    }
+
+    #[test]
+    fn v1_host_settings_are_optional_and_new_commands_round_trip() {
+        let old = r#"{"automation_revision":2,"automation":[],"plugins":null,"plugin_log":[]}"#;
+        let mut extensions: legion_common::Extensions = serde_json::from_str(old).unwrap();
+        assert!(extensions.host_settings.is_none());
+        assert!(
+            !serde_json::to_value(&extensions)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key("host_settings")
+        );
+        extensions.host_settings = Some(HostSettings {
+            agent_autostart: Some(false),
+            ..Default::default()
+        });
+        #[derive(Deserialize)]
+        struct LegacyExtensions {
+            automation_revision: u32,
+            automation: Vec<legion_common::AutomationRule>,
+        }
+        let legacy: LegacyExtensions =
+            serde_json::from_value(serde_json::to_value(&extensions).unwrap()).unwrap();
+        assert_eq!(legacy.automation_revision, 2);
+        assert!(legacy.automation.is_empty());
+        let call = Call::ManageConflictSuite {
+            suite: ConflictSuite::Vantage,
+            disable: true,
+        };
+        let wire = serde_json::to_string(&call).unwrap();
+        assert!(wire.contains("settings.conflict_suite"));
+        assert!(matches!(
+            serde_json::from_str(&wire).unwrap(),
+            Call::ManageConflictSuite {
+                suite: ConflictSuite::Vantage,
+                disable: true
+            }
+        ));
+        assert_eq!(VERSION, 1);
     }
 }

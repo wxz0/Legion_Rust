@@ -1,9 +1,21 @@
 import { Device } from "../model.slint";
 import { Theme } from "../theme/tokens.slint";
-import { Action, Badge } from "../components/controls.slint";
+import { Badge, Detail, Heading, Panel } from "../components/controls.slint";
 import { ModeSelector } from "../components/mode_selector.slint";
 import { StatCard } from "../components/stat_card.slint";
-import { LiveTable } from "../components/live_table.slint";
+
+component FanReading inherits VerticalLayout {
+    in property <string> label;
+    in property <string> speed;
+    horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; spacing: 5px;
+    Detail { text: root.label; }
+    Text {
+        text: root.speed; color: root.speed == "—" ? Theme.muted : Theme.primary;
+        font-size: 25px; font-weight: 650;
+        accessible-role: text;
+        accessible-label: root.label + "：" + (root.speed == "—" ? "无读数" : root.speed + " RPM");
+    }
+}
 
 export component DashboardPage inherits VerticalLayout {
     spacing: Theme.gap;
@@ -19,20 +31,24 @@ export component DashboardPage inherits VerticalLayout {
         if Device.rapid: Badge { label: "快充开启"; tint: Theme.positive; dot: true; }
     }
     if Device.modes.length > 0: ModeSelector {}
-    if Device.nvidia-sensors-visible && !Device.mock: HorizontalLayout {
-        alignment: start;
-        Action {
-            label: Device.gpu-poll ? "关闭独显采样" : "采样 NVIDIA 独显";
-            selected: Device.gpu-poll;
-            enabled: Device.connected;
-            activated => { Device.toggle-gpu-poll(); }
-        }
-    }
     HorizontalLayout {
-        spacing: 9px;
-        for entry[index] in Device.metrics: StatCard {
-            metric: entry; tint: index == 0 ? Theme.accent : entry.name == "GPU" ? Theme.custom : Theme.positive;
+        spacing: Theme.gap;
+        StatCard { metric: Device.cpu-metric; }
+        StatCard { metric: Device.gpu-metric; tint: Theme.custom; }
+    }
+    Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 12px;
+            HorizontalLayout {
+                Heading { text: "风扇转速"; horizontal-stretch: 1; }
+                Detail { text: "RPM"; font-size: 12px; vertical-alignment: center; }
+            }
+            HorizontalLayout {
+                spacing: 20px;
+                FanReading { label: "风扇 1"; speed: Device.fan1-rpm; }
+                Rectangle { width: 1px; background: Theme.border; }
+                FanReading { label: "风扇 2"; speed: Device.fan2-rpm; }
+            }
         }
     }
-    LiveTable {}
 }
