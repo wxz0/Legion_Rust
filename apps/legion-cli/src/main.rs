@@ -3,6 +3,7 @@ use legion_common::{
     AdvancedAction, AlwaysOnUsbMode, Color, ConflictSuite, GraphicsMode, InstantBootMode,
     PowerLimit, Snapshot,
     game_scheduler::{GameSchedulerStatus, MemoryCleanupMode},
+    overlay::{OverlayDisplayMode, OverlayLayout, OverlayStatus},
 };
 
 #[cfg(windows)]
@@ -16,6 +17,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = legion_app::Client::new(mock)?;
     match args {
         [command] if command == "status" => print_state(&client.snapshot().await?)?,
+        [command, rest @ ..] if command == "overlay" => print_state(&overlay(&client, rest).await?)?,
         [command] if command == "game-status" => print_state(game_status(&client.snapshot().await?)?)?,
         [command, action] if command == "game-scheduler" => {
             let snapshot = match action.as_str() {
@@ -237,9 +239,45 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         },
-        _ => return Err("usage: LegionCLI [--mock] <status | game-status | game-scheduler on|off|pause|resume | game-discover | game-popup-test | memory-clean [--standby] | diagnose | host-settings | lenovo-startup pause|resume | agent-autostart on|off | conflict-suite vantage|zone|space pause|resume | automation-replace JSON_FILE | watch | set-mode MODE | battery-conservation on|off | always-on-usb off|sleep|always | instant-boot off|ac|usb-pd|both | night-charge on|off | flip-to-start on|off | logo-light on|off | fn-lock on|off | win-lock on|off | touchpad-lock on|off | custom-mode | power-limit pl1|pl2|peak|cross|cpu-temp|tgp|gpu-boost|gpu-temp|gpu-tpp|gpu-to-cpu VALUE | fan-full-speed on|off | fan-table RESET_OR_10_LEVELS | refresh-rate HZ | screen-brightness PERCENT | hdr on|off | overdrive on|off | graphics-mode hybrid|hybrid-igpu|hybrid-auto|discrete | gpu-restart | keyboard-color RRGGBB | keyboard-brightness LEVEL | plugins-reload | plugin ID enable|disable>".into()),
+        _ => return Err("usage: LegionCLI [--mock] <status | overlay status|show|hide|mode always|game|layout horizontal|vertical | game-status | game-scheduler on|off|pause|resume | game-discover | game-popup-test | memory-clean [--standby] | diagnose | host-settings | lenovo-startup pause|resume | agent-autostart on|off | conflict-suite vantage|zone|space pause|resume | automation-replace JSON_FILE | watch | set-mode MODE | battery-conservation on|off | always-on-usb off|sleep|always | instant-boot off|ac|usb-pd|both | night-charge on|off | flip-to-start on|off | logo-light on|off | fn-lock on|off | win-lock on|off | touchpad-lock on|off | custom-mode | power-limit pl1|pl2|peak|cross|cpu-temp|tgp|gpu-boost|gpu-temp|gpu-tpp|gpu-to-cpu VALUE | fan-full-speed on|off | fan-table RESET_OR_10_LEVELS | refresh-rate HZ | screen-brightness PERCENT | hdr on|off | overdrive on|off | graphics-mode hybrid|hybrid-igpu|hybrid-auto|discrete | gpu-restart | keyboard-color RRGGBB | keyboard-brightness LEVEL | plugins-reload | plugin ID enable|disable>".into()),
     }
     Ok(())
+}
+
+#[cfg(windows)]
+async fn overlay(
+    client: &legion_app::Client,
+    args: &[String],
+) -> Result<OverlayStatus, Box<dyn std::error::Error>> {
+    fn status(snapshot: &Snapshot) -> Result<OverlayStatus, Box<dyn std::error::Error>> {
+        snapshot
+            .extensions
+            .as_ref()
+            .and_then(|ext| ext.overlay)
+            .ok_or_else(|| "overlay unavailable; update Agent".into())
+    }
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    let snapshot = match args.as_slice() {
+        ["status"] => client.snapshot().await?,
+        ["show" | "hide"] => {
+            status(&client.snapshot().await?)?;
+            client.set_overlay_enabled(args[0] == "show").await?
+        }
+        ["mode", "always" | "game"] | ["layout", "horizontal" | "vertical"] => {
+            let revision = status(&client.snapshot().await?)?.config_revision;
+            let mut config = client.overlay_config().await?;
+            match args.as_slice() {
+                ["mode", "always"] => config.display_mode = OverlayDisplayMode::Always,
+                ["mode", "game"] => config.display_mode = OverlayDisplayMode::OnlyInGame,
+                ["layout", "horizontal"] => config.layout = OverlayLayout::Horizontal,
+                ["layout", "vertical"] => config.layout = OverlayLayout::Vertical,
+                _ => unreachable!(),
+            }
+            client.replace_overlay_config(revision, config).await?
+        }
+        _ => return Err("usage: LegionCLI [--mock] overlay <status | show | hide | mode always|game | layout horizontal|vertical>".into()),
+    };
+    status(&snapshot)
 }
 
 #[cfg(windows)]

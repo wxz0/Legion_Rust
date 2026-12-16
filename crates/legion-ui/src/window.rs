@@ -39,6 +39,7 @@ use crate::{
     AppWindow, Device, Page, Theme,
     bindings::{ViewState, show_dashboard, show_game_status},
     game_scheduler_editor::{self as game, Request as GameRequest, Response as GameResponse},
+    overlay_editor::{self as overlay, Request as OverlayRequest, Response as OverlayResponse},
 };
 
 enum Command {
@@ -49,6 +50,7 @@ enum Command {
     Plugin(String, bool),
     Automation(u32, Vec<AutomationRule>),
     Game(GameRequest),
+    Overlay(OverlayRequest),
     PowerPreset(Vec<PowerSetting>),
     RefreshHost,
     StopConflict(legion_common::ConflictSuite),
@@ -64,6 +66,7 @@ enum Event {
         automation: bool,
     },
     GameFinished(Result<GameResponse, IpcError>),
+    OverlayFinished(Result<OverlayResponse, IpcError>),
     Disconnected,
 }
 
@@ -77,9 +80,11 @@ enum Demand {
     Settings,
 }
 
-fn page_demand(page: Page) -> Demand {
+fn page_demand(page: Page, game_tab: bool, overlay_tab: bool) -> Demand {
     match page {
+        Page::Dashboard if overlay_tab => Demand::State,
         Page::Dashboard | Page::Gpu => Demand::Dashboard,
+        Page::Automation if game_tab => Demand::Game,
         Page::Battery | Page::Keyboard => Demand::Passive,
         Page::Settings => Demand::Settings,
         _ => Demand::State,
@@ -130,6 +135,11 @@ pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::
         game_commands.try_send(Command::Game(request)).is_ok()
     });
     let game_reads = commands.clone();
+    let overlay_commands = commands.clone();
+    overlay::bind(&window, &state, move |request| {
+        overlay_commands.try_send(Command::Overlay(request)).is_ok()
+    });
+    let overlay_reads = commands.clone();
     bind_commands(&window, commands, &state);
     bind_preferences(&window, &state);
     crate::editor::bind(&window, &state);
@@ -170,16 +180,19 @@ pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::
             .is_some_and(|events| events.event_data.dashboard_requested.replace(false))
         {
             device.set_page(Page::Dashboard);
+            device.set_dashboard_overlay_tab(false);
             restore_settings_on_disconnect = false;
         }
         let active = if minimized.get()
             || native_handle.is_some_and(|handle| unsafe { IsIconic(handle) } != 0)
         {
             Demand::Dormant
-        } else if device.get_page() == Page::Automation && device.get_game_tab() {
-            Demand::Game
         } else {
-            page_demand(device.get_page())
+            page_demand(
+                device.get_page(),
+                device.get_game_tab(),
+                device.get_dashboard_overlay_tab(),
+            )
         };
         demand.send_if_modified(|value| {
             let changed = *value != active;
@@ -219,8 +232,14 @@ pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::
                         state.update(&window, *snapshot);
                     }
                 }
+                Event::OverlayFinished(result) => {
+                    if let Some(snapshot) = state.overlay_editor.finish(&device, result) {
+                        state.update(&window, *snapshot);
+                    }
+                }
                 Event::Disconnected => {
                     state.game_editor.disconnect();
+                    state.overlay_editor.observe(&device, None);
                     show_game_status(&device, None);
                     if device.get_connected() {
                         show_dashboard(&device, Default::default());
@@ -235,6 +254,12 @@ pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::
         }
         game::refresh(&mut state, &device, active == Demand::Game, |request| {
             game_reads.try_send(Command::Game(request)).is_ok()
+        });
+        let overlay_open = active == Demand::State
+            && device.get_page() == Page::Dashboard
+            && device.get_dashboard_overlay_tab();
+        overlay::refresh(&mut state, &device, overlay_open, |request| {
+            overlay_reads.try_send(Command::Overlay(request)).is_ok()
         });
         let mode = device.get_theme_mode();
         if mode != preference
@@ -689,11 +714,15 @@ async fn apply_commands(
                 let _ = events.send(Event::GameFinished(game::run(client, request).await));
                 continue;
             }
+            Command::Overlay(request) => {
+                let _ = events.send(Event::OverlayFinished(overlay::run(client, request).await));
+                continue;
+            }
             command => command,
         };
         let automation = matches!(command, Command::Automation(..));
         let result = match command {
-            Command::Game(_) => unreachable!(),
+            Command::Game(_) | Command::Overlay(_) => unreachable!(),
             Command::Mode(mode) => client.set_performance(mode).await,
             Command::Conservation(enabled) => client.set_battery_conservation(enabled).await,
             Command::Advanced(action) => client.apply(action).await,
@@ -919,6 +948,13 @@ fn save_path(owner: Option<HWND>, name: &str, extension: &str) -> io::Result<Opt
 mod battery_subscription_tests {
     use super::*;
 
+    #[test]
+    fn overlay_settings_uses_snapshot_only_demand() {
+        assert!(page_demand(Page::Dashboard, false, true) == Demand::State);
+        assert!(page_demand(Page::Dashboard, false, false) == Demand::Dashboard);
+        assert!(page_demand(Page::Gpu, false, true) == Demand::Dashboard);
+    }
+
     #[tokio::test]
     #[ignore = "82WM acceptance: requires an isolated, elevated real Agent with no dashboard clients"]
     async fn real_battery_page_streams_without_gpu_telemetry() {
@@ -930,7 +966,7 @@ mod battery_subscription_tests {
         let (events, updates) = ui_channel::channel();
         let mut view = ViewState::default();
         tokio::select! {
-            () = observe_while(&client, &events, page_demand(device.get_page())) => {
+            () = observe_while(&client, &events, page_demand(device.get_page(), false, false)) => {
                 panic!("battery observation exited early");
             }
             () = async {

@@ -35,7 +35,38 @@ export enum GameOption {
 export enum GameText { excluded, name, executable }
 export enum GameAction { apply, discard, preview, resume, discover, create, remove }
 
+export struct OverlayLive {
+    supported: bool, enabled: bool, visible: bool, drag-unlocked: bool,
+}
+export struct OverlayDraft {
+    game-only: bool, vertical: bool, font: int, anchor: int, x: int, y: int, opacity: int, refresh: int,
+    hotkey: bool, key-index: int,
+    clock: bool, fps: bool, one-percent-low: bool,
+    cpu-mhz: bool, cpu-percent: bool, cpu-celsius: bool, cpu-fan: bool,
+    gpu-mhz: bool, gpu-percent: bool, gpu-celsius: bool, gpu-power: bool, gpu-fan: bool, gpu-vram: bool,
+    memory-mhz: bool, memory-percent: bool,
+}
+export enum OverlayOption { game-only, vertical, font, anchor, x, y, opacity, refresh, hotkey, key-index }
+export enum OverlayMetric {
+    clock, fps, one-percent-low, cpu-mhz, cpu-percent, cpu-celsius, cpu-fan,
+    gpu-mhz, gpu-percent, gpu-celsius, gpu-power, gpu-fan, gpu-vram, memory-mhz, memory-percent,
+}
+
 export global Device {
+    in-out property <bool> dashboard-overlay-tab: false;
+    in property <OverlayLive> overlay-live;
+    in property <OverlayDraft> overlay-draft;
+    in property <bool> overlay-loaded;
+    in property <bool> overlay-busy;
+    in property <bool> overlay-dirty;
+    in property <string> overlay-error;
+    out property <bool> overlay-editable: connected && overlay-live.supported && overlay-loaded;
+    callback overlay-option(OverlayOption, int);
+    callback overlay-metric(OverlayMetric, bool);
+    callback overlay-set-enabled(bool);
+    callback overlay-set-drag(bool);
+    callback overlay-reload(bool);
+
     in-out property <bool> game-tab: true;
     in property <GameLive> game-live;
     in property <bool> game-loaded;

@@ -1,8 +1,9 @@
 import { Device } from "../model.slint";
 import { Theme } from "../theme/tokens.slint";
-import { Badge, Detail, Heading, Panel } from "../components/controls.slint";
+import { Action, Badge, Detail, Heading, Panel } from "../components/controls.slint";
 import { ModeSelector } from "../components/mode_selector.slint";
 import { StatCard } from "../components/stat_card.slint";
+import { OverlaySettingsPage } from "overlay_settings.slint";
 
 component FanReading inherits VerticalLayout {
     in property <string> label;
@@ -17,7 +18,7 @@ component FanReading inherits VerticalLayout {
     }
 }
 
-export component DashboardPage inherits VerticalLayout {
+component Overview inherits VerticalLayout {
     spacing: Theme.gap;
     if Device.conservation-supported || Device.rapid || Device.graphics >= 0 || Device.game-live.badge != "": HorizontalLayout {
         spacing: 7px; alignment: start;
@@ -61,4 +62,15 @@ export component DashboardPage inherits VerticalLayout {
             }
         }
     }
+}
+
+export component DashboardPage inherits VerticalLayout {
+    spacing: Theme.gap;
+    HorizontalLayout {
+        spacing: 8px; alignment: start;
+        Action { label: "实时概览"; selected: !Device.dashboard-overlay-tab; activated => { Device.dashboard-overlay-tab = false; } }
+        Action { label: "悬浮监控"; selected: Device.dashboard-overlay-tab; activated => { Device.dashboard-overlay-tab = true; } }
+    }
+    if Device.dashboard-overlay-tab: OverlaySettingsPage {}
+    if !Device.dashboard-overlay-tab: Overview {}
 }

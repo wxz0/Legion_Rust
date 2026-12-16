@@ -3,6 +3,7 @@
 mod bindings;
 mod editor;
 mod game_scheduler_editor;
+mod overlay_editor;
 mod presets;
 #[cfg(all(test, debug_assertions))]
 mod tests;

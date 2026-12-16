@@ -16,6 +16,7 @@ pub struct ViewState {
     pub latest: Option<Snapshot>,
     pub editor: crate::editor::Editor,
     pub(crate) game_editor: crate::game_scheduler_editor::Editor,
+    pub(crate) overlay_editor: crate::overlay_editor::Editor,
 }
 
 impl ViewState {
@@ -37,6 +38,8 @@ impl ViewState {
                 .render(&device, snapshot.advanced.custom_power.as_ref());
         }
         device.set_connected(true);
+        self.overlay_editor
+            .observe(&device, crate::overlay_editor::status(&snapshot));
         device.set_mock(snapshot.mock);
         device.set_writable(snapshot.conflicts.as_ref().is_some_and(Vec::is_empty));
         if previous.is_none_or(|old| old.conflicts != snapshot.conflicts) {

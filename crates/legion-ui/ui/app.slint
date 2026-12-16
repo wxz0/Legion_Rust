@@ -11,7 +11,9 @@ import { KeyboardPage } from "pages/keyboard.slint";
 import { AutomationPage } from "pages/automation.slint";
 import { PluginsPage } from "pages/plugins.slint";
 import { SettingsPage } from "pages/settings.slint";
+import { OverlayLive, OverlayDraft, OverlayOption, OverlayMetric } from "model.slint";
 export { Device, Theme, Page, GameLive, GamePolicyFields, GameProfileFields, GamePowerRow, GameFanPoint, GameOption, GameText, GameAction }
+export { OverlayLive, OverlayDraft, OverlayOption, OverlayMetric }
 
 export component AppWindow inherits Window {
     title: "Legion Rust";
@@ -23,6 +25,8 @@ export component AppWindow inherits Window {
     changed dark => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
     property <Page> current-page: Device.page;
     changed current-page => { scroll.content-y = 0px; Device.error = ""; Device.notice = ""; }
+    property <bool> overlay-tab: Device.dashboard-overlay-tab;
+    changed overlay-tab => { scroll.content-y = 0px; }
 
     HorizontalLayout {
         side := Sidebar {}
