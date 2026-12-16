@@ -124,8 +124,31 @@ mod windows {
 
         async fn dispatch_plugin_registry(&self, call: Call) -> Result<Outcome, ApiError> {
             let registry = self.discoveries.clone();
-            let settings = tokio::task::spawn_blocking(move || {
+            tokio::task::spawn_blocking(move || {
                 let id = match call {
+                    Call::PluginLocalStatus => {
+                        return Ok(Outcome::LocalPlugins(Box::new(registry.local_status()?)));
+                    }
+                    Call::PluginAllowUnsigned { allow } => {
+                        registry.allow_unsigned(allow)?;
+                        return Ok(Outcome::LocalPlugins(Box::new(registry.local_status()?)));
+                    }
+                    Call::PluginImportUnsigned { directory } => {
+                        registry.import_unsigned(&directory)?;
+                        return Ok(Outcome::LocalPlugins(Box::new(registry.local_status()?)));
+                    }
+                    Call::PluginApproveUnsigned { id, fingerprint } => {
+                        registry.approve_unsigned(&id, &fingerprint)?;
+                        return Ok(Outcome::LocalPlugins(Box::new(registry.local_status()?)));
+                    }
+                    Call::PluginRevokeUnsigned { id } => {
+                        registry.revoke_unsigned(&id, false)?;
+                        return Ok(Outcome::LocalPlugins(Box::new(registry.local_status()?)));
+                    }
+                    Call::PluginRemoveUnsigned { id } => {
+                        registry.revoke_unsigned(&id, true)?;
+                        return Ok(Outcome::LocalPlugins(Box::new(registry.local_status()?)));
+                    }
                     Call::PluginInstallLocal { id, version } => {
                         registry.register(&id, &version)?;
                         id
@@ -141,7 +164,9 @@ mod windows {
                     }
                     _ => return Err(DiscoveryError::Invalid),
                 };
-                registry.settings(&id)
+                Ok(Outcome::PluginDiscoverySettings(Box::new(
+                    registry.settings(&id)?,
+                )))
             })
             .await
             .map_err(|_| ApiError::Backend)?
@@ -150,10 +175,11 @@ mod windows {
                 match error {
                     DiscoveryError::Invalid => ApiError::InvalidValue,
                     DiscoveryError::Changed => ApiError::PluginSettingsChanged,
+                    DiscoveryError::FingerprintMismatch => ApiError::PluginFingerprintMismatch,
+                    DiscoveryError::ApprovalDenied => ApiError::AccessDenied,
                     _ => ApiError::Backend,
                 }
-            })?;
-            Ok(Outcome::PluginDiscoverySettings(Box::new(settings)))
+            })
         }
 
         async fn dispatch(&self, call: Call) -> Result<Snapshot, ApiError> {

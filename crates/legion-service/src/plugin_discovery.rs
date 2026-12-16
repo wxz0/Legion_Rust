@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -17,6 +17,9 @@ use legion_hal::backends::{app_data, game_store, interactive_user};
 use legion_plugin::discovery::{Host, Script, local};
 use legion_trust::{Version, is_plugin_id, require_newer, verify_package};
 
+mod unsigned;
+use unsigned::Approvals;
+
 const STATE_LIMIT: u64 = 32 * 1024;
 const MAX_PLUGINS: usize = 16;
 const MAX_ROOTS: usize = 24;
@@ -27,6 +30,7 @@ pub struct Registry {
     mock: bool,
     access: Mutex<()>,
     generation: AtomicU64,
+    confirming: AtomicBool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -41,6 +45,10 @@ pub enum Error {
     Invalid,
     #[error("plugin settings changed in another client")]
     Changed,
+    #[error("local plugin fingerprint differs from the approved files")]
+    FingerprintMismatch,
+    #[error("local unsigned plugins are disabled or the authorization was declined")]
+    ApprovalDenied,
 }
 
 impl Registry {
@@ -50,6 +58,7 @@ impl Registry {
             mock,
             access: Mutex::new(()),
             generation: AtomicU64::new(0),
+            confirming: AtomicBool::new(false),
         }
     }
 
@@ -58,6 +67,7 @@ impl Registry {
     }
 
     pub fn audit(&self) -> Result<(), Error> {
+        let approvals = self.scan_approvals();
         self.with_root(|root| {
             let directory = root.join("settings");
             let Some(_guard) = optional(local::lock_path(&directory, true))? else {
@@ -70,8 +80,11 @@ impl Registry {
                     && is_plugin_id(id)
                 {
                     let inspected = read_settings(root, id).and_then(|settings| {
-                        if let Some(version) = settings.version {
-                            read_script(root, id, &version)?;
+                        if let Some(version) = &settings.version {
+                            if settings.local_unsigned && !settings.enabled {
+                                return Ok(());
+                            }
+                            read_selected(root, id, version, &settings, &approvals)?;
                         }
                         Ok(())
                     });
@@ -89,6 +102,9 @@ impl Registry {
         self.update(|root| {
             let script = read_script(root, id, version)?;
             let mut settings = read_settings(root, id)?;
+            if settings.local_unsigned {
+                return Err(Error::Invalid);
+            }
             if let Some(current) = &settings.version {
                 require_newer(version, current)?;
             }
@@ -117,22 +133,29 @@ impl Registry {
 
     pub fn replace(&self, id: &str, revision: u32, mut settings: Settings) -> Result<(), Error> {
         let _guard = self.access.lock().map_err(|_| Error::Invalid)?;
+        let approvals = self.scan_approvals();
         self.update(|root| {
             let current = read_settings(root, id)?;
             if revision != current.revision {
                 return Err(Error::Changed);
             }
             let version = current.version.as_deref().ok_or(Error::Invalid)?;
-            let script = read_script(root, id, version)?;
             if settings.version != current.version
-                || settings
-                    .sources
-                    .keys()
-                    .any(|source| !script.manifest().sources.contains(source))
+                || settings.local_unsigned != current.local_unsigned
                 || (settings.enabled && settings.approved_permissions != [PERMISSION])
                 || settings.custom_directories.len() > MAX_ROOTS
             {
                 return Err(Error::Invalid);
+            }
+            if settings.enabled || !current.local_unsigned {
+                let script = read_selected(root, id, version, &current, &approvals)?;
+                if settings
+                    .sources
+                    .keys()
+                    .any(|source| !script.manifest().sources.contains(source))
+                {
+                    return Err(Error::Invalid);
+                }
             }
             for paths in settings
                 .approved_roots
@@ -163,7 +186,9 @@ impl Registry {
         if !generation.is_multiple_of(2) {
             return Ok(ScanResult::default());
         }
-        let scan = self.with_root(|root| self.scan_root(root, only_steam, generation))?;
+        let approvals = self.scan_approvals();
+        let scan =
+            self.with_root(|root| self.scan_root(root, only_steam, generation, &approvals))?;
         if self.generation.load(Ordering::Acquire) != generation {
             return Ok(ScanResult::default());
         }
@@ -179,6 +204,7 @@ impl Registry {
         root: &Path,
         only_steam: bool,
         generation: u64,
+        approvals: &Approvals,
     ) -> Result<ScanResult, Error> {
         let directory = root.join("settings");
         let Some(_guard) = optional(local::lock_path(&directory, true))? else {
@@ -206,7 +232,10 @@ impl Registry {
             let Some(version) = &settings.version else {
                 continue;
             };
-            let script = read_script(root, id, version);
+            let script = read_selected(root, id, version, &settings, approvals);
+            if let Err(error) = &script {
+                tracing::warn!(plugin = id, %error, "plugin skipped during game discovery");
+            }
             for (&source, &enabled) in &settings.sources {
                 if !enabled
                     || (only_steam && source != Source::Steam)
@@ -252,8 +281,12 @@ impl Registry {
     }
 
     fn update(&self, action: impl FnOnce(&Path) -> Result<(), Error>) -> Result<(), Error> {
+        self.changed(|| self.with_root(action))
+    }
+
+    fn changed<T>(&self, action: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
         self.generation.fetch_add(1, Ordering::AcqRel);
-        let result = self.with_root(action);
+        let result = action();
         self.generation.fetch_add(1, Ordering::AcqRel);
         result
     }
@@ -268,6 +301,19 @@ impl Registry {
             action(&root)
         })?
     }
+}
+
+fn read_selected(
+    root: &Path,
+    id: &str,
+    version: &str,
+    settings: &Settings,
+    approvals: &Approvals,
+) -> Result<Script, Error> {
+    if settings.local_unsigned {
+        return unsigned::read_approved(root, id, version, approvals);
+    }
+    read_script(root, id, version)
 }
 
 fn read_script(root: &Path, id: &str, version: &str) -> Result<Script, Error> {

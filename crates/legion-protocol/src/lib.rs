@@ -127,6 +127,18 @@ pub enum Call {
     PluginInstallLocal { id: String, version: String },
     #[serde(rename = "plugins.get_discovery_settings")]
     PluginGetDiscoverySettings { id: String },
+    #[serde(rename = "plugins.local_status")]
+    PluginLocalStatus,
+    #[serde(rename = "plugins.allow_unsigned")]
+    PluginAllowUnsigned { allow: bool },
+    #[serde(rename = "plugins.import_unsigned")]
+    PluginImportUnsigned { directory: String },
+    #[serde(rename = "plugins.approve_unsigned")]
+    PluginApproveUnsigned { id: String, fingerprint: String },
+    #[serde(rename = "plugins.revoke_unsigned")]
+    PluginRevokeUnsigned { id: String },
+    #[serde(rename = "plugins.remove_unsigned")]
+    PluginRemoveUnsigned { id: String },
     #[serde(rename = "plugins.replace_discovery_settings")]
     PluginReplaceDiscoverySettings {
         id: String,
@@ -182,6 +194,7 @@ impl Call {
                 | Self::GameSchedulerDiscoverGames
                 | Self::OverlayGetConfig
                 | Self::PluginGetDiscoverySettings { .. }
+                | Self::PluginLocalStatus
         )
     }
 
@@ -191,6 +204,12 @@ impl Call {
             Self::PluginInstallLocal { .. }
                 | Self::PluginGetDiscoverySettings { .. }
                 | Self::PluginReplaceDiscoverySettings { .. }
+                | Self::PluginLocalStatus
+                | Self::PluginAllowUnsigned { .. }
+                | Self::PluginImportUnsigned { .. }
+                | Self::PluginApproveUnsigned { .. }
+                | Self::PluginRevokeUnsigned { .. }
+                | Self::PluginRemoveUnsigned { .. }
         )
     }
 
@@ -240,6 +259,7 @@ pub enum Outcome {
     DiscoveredGames(Vec<legion_common::game_scheduler::DiscoveredGame>),
     DiscoveryReport(Box<legion_common::plugin_discovery::ScanResult>),
     PluginDiscoverySettings(Box<legion_common::plugin_discovery::Settings>),
+    LocalPlugins(Box<legion_common::plugin_discovery::LocalPlugins>),
     OverlayConfig(Box<legion_common::overlay::OverlayConfig>),
     Error(ApiError),
 }
@@ -283,6 +303,8 @@ pub enum ApiError {
     OverlayChanged,
     #[error("plugin authorization changed in another client")]
     PluginSettingsChanged,
+    #[error("local plugin files do not match the approved SHA-256 fingerprints")]
+    PluginFingerprintMismatch,
     #[error("hardware operation failed; see agent logs")]
     Backend,
 }

@@ -42,8 +42,12 @@ export component PluginsPage inherits VerticalLayout {
             padding: 16px; spacing: 10px;
             HorizontalLayout {
                 spacing: 8px;
-                Heading { text: "游戏库扫描"; horizontal-stretch: 1; vertical-alignment: center; }
+                Heading { text: Device.library-target == "game-library-scanner" ? "游戏库扫描" : Device.library-target; horizontal-stretch: 1; vertical-alignment: center; }
                 if Device.library-version != "": Detail { text: Device.library-version; }
+                if Device.library-target != "game-library-scanner": Action {
+                    label: "官方扫描器"; enabled: Device.connected && !Device.registry-busy;
+                    activated => { Device.library-configure("game-library-scanner"); }
+                }
                 Action {
                     label: "重新读取"; enabled: Device.connected && !Device.registry-busy;
                     activated => { Device.release-action(ReleaseAction.library-refresh); }
@@ -109,6 +113,52 @@ export component PluginsPage inherits VerticalLayout {
                 }
             }
             for error in Device.library-errors: Detail { text: error; wrap: word-wrap; }
+        }
+    }
+    if !root.show-log: Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 10px;
+            HorizontalLayout {
+                spacing: 8px;
+                Heading { text: "本地插件"; horizontal-stretch: 1; vertical-alignment: center; }
+                Action {
+                    label: "导入本地插件"; enabled: Device.connected && Device.local-allowed && !Device.local-busy;
+                    activated => { Device.local-import(); }
+                }
+            }
+            ToggleRow {
+                title: "允许本地未签名插件"; checked: Device.local-allowed;
+                enabled: Device.connected && !Device.local-busy;
+                toggled(value) => { Device.local-allow(value); }
+            }
+            if Device.local-status != "": Detail { text: Device.local-status; wrap: word-wrap; }
+            for item in Device.local-items: VerticalLayout {
+                spacing: 6px;
+                HorizontalLayout {
+                    alignment: start; spacing: 8px;
+                    Heading { text: item.id + " · " + item.version; }
+                    Badge { label: "本地未签名"; tint: Theme.warning; }
+                }
+                Detail { text: item.permissions; }
+                if item.fingerprint != "": Detail { text: "SHA-256 (" + item.file-count + " 个文件) " + item.fingerprint; wrap: char-wrap; }
+                if item.error != "": Detail { text: item.error; color: Theme.warning; wrap: word-wrap; }
+                HorizontalLayout {
+                    alignment: start; spacing: 8px;
+                    Action {
+                        label: item.enabled ? "撤销授权" : "确认并启用";
+                        enabled: Device.connected && Device.local-allowed && !Device.local-busy && item.fingerprint != "" && (item.enabled || item.error == "");
+                        activated => { Device.local-toggle(item.id, item.fingerprint, !item.enabled); }
+                    }
+                    Action {
+                        label: "库目录设置"; enabled: Device.connected && item.enabled && !Device.registry-busy;
+                        activated => { Device.library-configure(item.id); }
+                    }
+                    Action {
+                        label: "卸载"; danger: true; enabled: Device.connected && !Device.local-busy;
+                        activated => { Device.local-remove(item.id); }
+                    }
+                }
+            }
         }
     }
     if !root.show-log: Panel {

@@ -16,6 +16,7 @@ use legion_hal::backends::{
     interactive_user::{as_user, launch_desktop, require_same_account_elevation, wide},
     lenovo_startup,
     processes::{self, MatchIndex},
+    protected_data,
 };
 use windows_sys::{
     Win32::{
@@ -80,6 +81,7 @@ pub async fn run(args: &[String]) -> Result<i32, Box<dyn std::error::Error>> {
             if command == "clean-user" && matches!(mode.as_str(), "keep" | "delete") =>
         {
             as_user(|| clean_user(mode == "delete"))??;
+            protected_data::remove_approvals()?;
         }
         _ => return Err("unknown setup operation".into()),
     }

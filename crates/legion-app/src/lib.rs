@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use legion_common::game_scheduler::{DiscoveredGame, GameSchedulerConfig, MemoryCleanupMode};
 use legion_common::overlay::OverlayConfig;
-use legion_common::plugin_discovery::{Candidate, ScanResult, Settings};
+use legion_common::plugin_discovery::{Candidate, LocalPlugins, ScanResult, Settings};
 use legion_common::{AdvancedAction, AutomationRule, PerformanceMode, PowerSetting, Snapshot};
 pub use legion_ipc::IpcError;
 use legion_ipc::{Endpoint, Subscription};
@@ -18,6 +18,15 @@ pub struct Client {
     endpoint: Endpoint,
     sequence: AtomicU64,
     guard_controls: bool,
+}
+
+pub enum LocalPluginAction {
+    Status,
+    Allow(bool),
+    Import(String),
+    Approve { id: String, fingerprint: String },
+    Revoke(String),
+    Remove(String),
 }
 
 impl Client {
@@ -211,6 +220,24 @@ impl Client {
         self.check_control(&call).await?;
         match legion_ipc::request_outcome(&self.endpoint, self.next_id(), call).await? {
             Outcome::PluginDiscoverySettings(settings) => Ok(*settings),
+            _ => Err(IpcError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn local_plugins(&self, action: LocalPluginAction) -> Result<LocalPlugins, IpcError> {
+        let call = match action {
+            LocalPluginAction::Status => Call::PluginLocalStatus,
+            LocalPluginAction::Allow(allow) => Call::PluginAllowUnsigned { allow },
+            LocalPluginAction::Import(directory) => Call::PluginImportUnsigned { directory },
+            LocalPluginAction::Approve { id, fingerprint } => {
+                Call::PluginApproveUnsigned { id, fingerprint }
+            }
+            LocalPluginAction::Revoke(id) => Call::PluginRevokeUnsigned { id },
+            LocalPluginAction::Remove(id) => Call::PluginRemoveUnsigned { id },
+        };
+        self.check_control(&call).await?;
+        match legion_ipc::request_outcome(&self.endpoint, self.next_id(), call).await? {
+            Outcome::LocalPlugins(status) => Ok(*status),
             _ => Err(IpcError::UnexpectedResponse),
         }
     }

@@ -9,6 +9,7 @@ export struct RegistryRow { id: string, name: string, version: string, summary: 
 export struct LibrarySource { id: string, name: string, enabled: bool }
 export struct LibraryDirectory { path: string, enabled: bool }
 export struct LibraryPath { plugin: string, source: string, label: string, path: string }
+export struct LocalPluginRow { id: string, version: string, permissions: string, fingerprint: string, file-count: int, enabled: bool, error: string }
 export enum ReleaseAction { check, download, install, cancel, catalog, library-refresh, add-directory, scan }
 export struct ConflictRow { id: int, name: string, status: string, can-stop: bool }
 export struct RuleRow { label: string, enabled: bool }
@@ -64,6 +65,11 @@ export global Device {
     in property <bool> release-busy;
     in property <bool> registry-busy;
     in property <string> registry-status;
+    in property <string> library-target: "game-library-scanner";
+    in property <bool> local-allowed;
+    in property <bool> local-busy;
+    in property <string> local-status;
+    in property <[LocalPluginRow]> local-items;
     in property <[RegistryRow]> registry-items;
     in property <string> library-version;
     in property <bool> library-enabled;
@@ -76,6 +82,11 @@ export global Device {
     in property <[string]> library-errors;
     callback release-action(ReleaseAction);
     callback registry-download(string);
+    callback library-configure(string);
+    callback local-allow(bool);
+    callback local-import();
+    callback local-toggle(string, string, bool);
+    callback local-remove(string);
     callback library-enable(bool);
     callback library-auto(bool);
     callback library-source(string, bool);

@@ -77,6 +77,7 @@ impl Script {
         let text = std::str::from_utf8(bytes).map_err(|_| PluginError::InvalidManifest)?;
         let manifest: Manifest = toml::from_str(text)?;
         if !legion_trust::is_plugin_id(&manifest.id)
+            || manifest.version.len() > 64
             || legion_trust::Version::parse(&manifest.version).is_err()
             || manifest.host_version != HOST_VERSION
             || manifest.kind != "game_discovery"
@@ -102,10 +103,15 @@ impl Script {
     pub fn validate_directory(path: &Path) -> Result<Manifest, PluginError> {
         let files = local::read_package(path)?;
         let script = Self::from_files(files.contents, "plugin.lua")?;
-        for source in &script.manifest.sources {
-            script.run(*source, &mut EmptyHost)?;
-        }
+        script.validate()?;
         Ok(script.manifest)
+    }
+
+    pub fn validate(&self) -> Result<(), PluginError> {
+        for source in &self.manifest.sources {
+            self.run(*source, &mut EmptyHost)?;
+        }
+        Ok(())
     }
 
     pub fn run(&self, source: Source, host: &mut impl Host) -> Result<(), PluginError> {

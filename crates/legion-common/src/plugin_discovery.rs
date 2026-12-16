@@ -37,6 +37,25 @@ pub struct Settings {
     pub rejected_roots: BTreeMap<Source, Vec<String>>,
     pub custom_directories: Vec<CustomDirectory>,
     pub scan_on_open: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_unsigned: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct LocalPlugins {
+    pub allowed: bool,
+    pub items: Vec<LocalPlugin>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct LocalPlugin {
+    pub id: String,
+    pub version: String,
+    pub permissions: Vec<String>,
+    pub fingerprint: Option<String>,
+    pub file_count: usize,
+    pub enabled: bool,
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

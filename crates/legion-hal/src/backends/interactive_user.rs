@@ -100,6 +100,25 @@ pub fn require_same_account_elevation() -> io::Result<()> {
     Ok(())
 }
 
+pub fn confirm_unsigned_plugin(id: &str, fingerprint: &str, files: usize) -> io::Result<bool> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MessageBoxW,
+    };
+    require_same_account_elevation()?;
+    let detail = format!(
+        "允许本地未签名插件 {id} 以只读权限扫描已授权游戏库？\n\n文件数：{files}\nSHA-256：{fingerprint}"
+    );
+    let body = wide(std::ffi::OsStr::new(&detail));
+    Ok(unsafe {
+        MessageBoxW(
+            null_mut(),
+            body.as_ptr(),
+            windows_sys::w!("Legion Rust · 授权本地插件"),
+            MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST,
+        ) == IDYES
+    })
+}
+
 fn limited(kind: TOKEN_TYPE, access: u32) -> io::Result<Option<OwnedHandle>> {
     let Some(shell) = desktop_token()? else {
         return Ok(None);

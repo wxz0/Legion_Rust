@@ -6,10 +6,10 @@ use std::{
     thread,
 };
 
-use legion_app::Client;
+use legion_app::{Client, LocalPluginAction};
 use legion_common::{
     game_scheduler::GameSchedulerPhase,
-    plugin_discovery::{CustomDirectory, ScanResult, Settings, Source},
+    plugin_discovery::{CustomDirectory, LocalPlugins, ScanResult, Settings, Source},
 };
 use legion_hal::backends::app_data;
 use legion_update::{Catalog, Downloads, PreparedInstaller, Update};
@@ -32,8 +32,8 @@ use windows_sys::{
 };
 
 use crate::{
-    AppWindow, Device, LibraryDirectory, LibraryPath, LibrarySource, Page, RegistryRow,
-    ReleaseAction, bindings::model, game_scheduler_editor::status, window::hwnd,
+    AppWindow, Device, LibraryDirectory, LibraryPath, LibrarySource, LocalPluginRow, Page,
+    RegistryRow, ReleaseAction, bindings::model, game_scheduler_editor::status, window::hwnd,
 };
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -43,6 +43,7 @@ const HOST_VERSION: u32 = legion_plugin_sdk::HOST_VERSION as u32;
 const RELEASE: usize = 0;
 const REGISTRY: usize = 1;
 const SCAN: usize = 2;
+const LOCAL: usize = 3;
 
 type SettingsEdit = Box<dyn FnOnce(&mut Settings) + Send>;
 type Result = std::result::Result<Output, String>;
@@ -55,6 +56,7 @@ enum Job {
     Install(Arc<Catalog>, String),
     Settings(String, Option<SettingsEdit>),
     Scan,
+    Local(LocalPluginAction),
 }
 
 enum Output {
@@ -64,6 +66,7 @@ enum Output {
     Catalog(Catalog),
     Settings(String, Settings),
     Scan(ScanResult),
+    Local(LocalPlugins),
 }
 
 impl Job {
@@ -136,6 +139,9 @@ impl Job {
                     Output::Settings(id, settings)
                 }
                 Self::Scan => Output::Scan(Client::for_desktop(mock)?.discovery_report().await?),
+                Self::Local(action) => {
+                    Output::Local(Client::for_desktop(mock)?.local_plugins(action).await?)
+                }
             })
         };
         work.await.map_err(|error| {
@@ -152,7 +158,7 @@ pub(crate) struct Controls {
     update: RefCell<Option<Update>>,
     installer: RefCell<Option<PreparedInstaller>>,
     catalog: RefCell<Option<Arc<Catalog>>>,
-    working: RefCell<[Option<oneshot::Sender<()>>; 3]>,
+    working: RefCell<[Option<oneshot::Sender<()>>; 4]>,
     entered_library: Cell<bool>,
     was_connected: Cell<bool>,
     output: mpsc::Sender<(usize, Result)>,
@@ -195,6 +201,7 @@ impl Controls {
         match slot {
             RELEASE => device.set_release_busy(true),
             REGISTRY => device.set_registry_busy(true),
+            LOCAL => device.set_local_busy(true),
             _ => device.set_library_scan_busy(true),
         }
     }
@@ -203,6 +210,7 @@ impl Controls {
         match slot {
             RELEASE => device.set_release_status(text.into()),
             REGISTRY => device.set_registry_status(text.into()),
+            LOCAL => device.set_local_status(text.into()),
             _ => device.set_library_scan_status(text.into()),
         }
     }
@@ -217,8 +225,16 @@ impl Controls {
             self.start(
                 &device,
                 REGISTRY,
-                Job::Settings(SCANNER.into(), None),
+                Job::Settings(device.get_library_target().to_string(), None),
                 "正在读取插件状态…",
+            );
+        }
+        if in_library && !was_in_library {
+            self.start(
+                &device,
+                LOCAL,
+                Job::Local(LocalPluginAction::Status),
+                "正在读取本地插件…",
             );
         }
         for (slot, result) in self.incoming.try_iter() {
@@ -226,6 +242,7 @@ impl Controls {
             match slot {
                 RELEASE => device.set_release_busy(false),
                 REGISTRY => device.set_registry_busy(false),
+                LOCAL => device.set_local_busy(false),
                 _ => device.set_library_scan_busy(false),
             }
             match result {
@@ -285,7 +302,7 @@ impl Controls {
                     self.catalog.replace(Some(Arc::new(catalog)));
                 }
                 Ok(Output::Settings(id, settings)) => {
-                    if id == SCANNER {
+                    if device.get_library_target() == id {
                         render_settings(&device, &settings);
                     }
                     let remaining = device
@@ -314,6 +331,35 @@ impl Controls {
                     self.message(&device, REGISTRY, "");
                 }
                 Ok(Output::Scan(report)) => show_scan(&device, &report),
+                Ok(Output::Local(status)) => {
+                    device.set_local_allowed(status.allowed);
+                    let items = status
+                        .items
+                        .into_iter()
+                        .map(|item| LocalPluginRow {
+                            id: item.id.into(),
+                            version: item.version.into(),
+                            permissions: if item.permissions == [PERMISSION] {
+                                "权限：只读游戏库"
+                            } else {
+                                "权限未知"
+                            }
+                            .into(),
+                            fingerprint: item.fingerprint.unwrap_or_default().into(),
+                            file_count: item.file_count as i32,
+                            enabled: item.enabled,
+                            error: item.error.unwrap_or_default().into(),
+                        })
+                        .collect::<Vec<_>>();
+                    let target = device.get_library_target();
+                    if target != SCANNER
+                        && !items.iter().any(|item| item.id == target && item.enabled)
+                    {
+                        device.invoke_library_configure(SCANNER.into());
+                    }
+                    device.set_local_items(slint::ModelRc::new(slint::VecModel::from(items)));
+                    self.message(&device, LOCAL, "");
+                }
                 Err(error) => self.message(&device, slot, &error),
             }
         }
@@ -392,30 +438,100 @@ pub(crate) fn bind(window: &AppWindow, mock: bool) -> Rc<Controls> {
             ReleaseAction::LibraryRefresh => control.start(
                 &device,
                 REGISTRY,
-                Job::Settings(SCANNER.into(), None),
+                Job::Settings(device.get_library_target().to_string(), None),
                 "正在读取插件状态…",
             ),
             ReleaseAction::Scan => control.start(&device, SCAN, Job::Scan, "正在扫描游戏库…"),
             ReleaseAction::AddDirectory => {
                 if let Some(path) = pick_directory(&window) {
-                    control.change(&device, SCANNER, move |settings| {
-                        if !settings
-                            .custom_directories
-                            .iter()
-                            .any(|entry| entry.path.eq_ignore_ascii_case(&path))
-                        {
-                            settings.custom_directories.push(CustomDirectory {
-                                path,
-                                enabled: true,
-                            });
-                        }
-                        if let Some(enabled) = settings.sources.get_mut(&Source::CustomDir) {
-                            *enabled = true;
-                        }
-                    });
+                    control.change(
+                        &device,
+                        device.get_library_target().as_str(),
+                        move |settings| {
+                            if !settings
+                                .custom_directories
+                                .iter()
+                                .any(|entry| entry.path.eq_ignore_ascii_case(&path))
+                            {
+                                settings.custom_directories.push(CustomDirectory {
+                                    path,
+                                    enabled: true,
+                                });
+                            }
+                            if let Some(enabled) = settings.sources.get_mut(&Source::CustomDir) {
+                                *enabled = true;
+                            }
+                        },
+                    );
                 }
             }
             _ => {}
+        }
+    });
+    let control = controls.clone();
+    let handle = window.as_weak();
+    device.on_library_configure(move |id| {
+        if let Some(window) = handle.upgrade() {
+            let device = window.global::<Device>();
+            if !device.get_registry_busy() {
+                render_settings(&device, &Settings::default());
+                device.set_library_target(id.clone());
+                control.start(
+                    &device,
+                    REGISTRY,
+                    Job::Settings(id.to_string(), None),
+                    "正在读取插件状态…",
+                );
+            }
+        }
+    });
+    let bind_local = |view: Weak<AppWindow>, controls: Rc<Controls>| {
+        move |action: LocalPluginAction, message: &str| {
+            if let Some(window) = view.upgrade() {
+                controls.start(
+                    &window.global::<Device>(),
+                    LOCAL,
+                    Job::Local(action),
+                    message,
+                );
+            }
+        }
+    };
+    let local = bind_local(window.as_weak(), controls.clone());
+    device.on_local_allow(move |allow| local(LocalPluginAction::Allow(allow), "正在保存侧载设置…"));
+    let local = bind_local(window.as_weak(), controls.clone());
+    let handle = window.as_weak();
+    device.on_local_import(move || {
+        if let Some(window) = handle.upgrade()
+            && let Some(path) = pick_directory(&window)
+        {
+            local(LocalPluginAction::Import(path), "正在校验并导入本地插件…");
+        }
+    });
+    let local = bind_local(window.as_weak(), controls.clone());
+    device.on_local_toggle(move |id, fingerprint, enable| {
+        if enable {
+            local(
+                LocalPluginAction::Approve {
+                    id: id.to_string(),
+                    fingerprint: fingerprint.to_string(),
+                },
+                "请在后台服务的授权窗口中核对指纹并确认。",
+            );
+        } else {
+            local(LocalPluginAction::Revoke(id.to_string()), "正在撤销授权…");
+        }
+    });
+    let local = bind_local(window.as_weak(), controls.clone());
+    let handle = window.as_weak();
+    device.on_local_remove(move |id| {
+        if let Some(window) = handle.upgrade()
+            && confirm(&window, &format!("卸载本地插件 {id} 并清除批准指纹？"))
+        {
+            local(
+                LocalPluginAction::Remove(id.to_string()),
+                "正在卸载本地插件…",
+            );
         }
     });
     let control = controls.clone();
@@ -441,25 +557,31 @@ pub(crate) fn bind(window: &AppWindow, mock: bool) -> Rc<Controls> {
                     "授权游戏库扫描插件只读访问已允许的库目录和平台注册表项？",
                 ))
         {
-            control.change(&window.global::<Device>(), SCANNER, move |settings| {
-                settings.enabled = enabled;
-                if enabled {
-                    settings.approved_permissions = vec![PERMISSION.into()];
-                    if settings.sources.values().all(|enabled| !enabled)
-                        && let Some(steam) = settings.sources.get_mut(&Source::Steam)
-                    {
-                        *steam = true;
+            let device = window.global::<Device>();
+            control.change(
+                &device,
+                device.get_library_target().as_str(),
+                move |settings| {
+                    settings.enabled = enabled;
+                    if enabled {
+                        settings.approved_permissions = vec![PERMISSION.into()];
+                        if settings.sources.values().all(|enabled| !enabled)
+                            && let Some(steam) = settings.sources.get_mut(&Source::Steam)
+                        {
+                            *steam = true;
+                        }
+                    } else {
+                        settings.approved_permissions.clear();
                     }
-                } else {
-                    settings.approved_permissions.clear();
-                }
-            });
+                },
+            );
         }
     });
     let change = |view: Weak<AppWindow>, controls: Rc<Controls>| {
         move |edit: SettingsEdit| {
             if let Some(window) = view.upgrade() {
-                controls.change(&window.global::<Device>(), SCANNER, edit);
+                let device = window.global::<Device>();
+                controls.change(&device, device.get_library_target().as_str(), edit);
             }
         }
     };

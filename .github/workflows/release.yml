@@ -28,7 +28,7 @@ jobs:
       LEGION_PLUGIN_PUBLIC_KEY: ${{ vars.LEGION_PLUGIN_PUBLIC_KEY }}
       LEGION_INSTALLER_APP_ID: ${{ vars.LEGION_INSTALLER_APP_ID }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6.0.3
         with:
           ref: refs/tags/${{ inputs.tag || github.ref_name }}
           persist-credentials: false

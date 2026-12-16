@@ -301,7 +301,9 @@ async fn connect(
     .map_err(|_| IpcError::Timeout)??;
     let mut pipe = BufStream::new(pipe);
     // Only Windows management requests may wait for multiple system transitions.
-    let response_timeout = if matches!(
+    let response_timeout = if matches!(call, Call::PluginApproveUnsigned { .. }) {
+        Duration::from_secs(150)
+    } else if matches!(
         call,
         Call::ManageConflictSuite { .. } | Call::ManageLenovoStartup { .. }
     ) {
