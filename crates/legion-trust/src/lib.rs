@@ -1,6 +1,10 @@
 //! Offline validation for signed Legion Rust releases and plugin packages.
 
 mod package;
+#[cfg(windows)]
+mod windows_path;
+#[cfg(windows)]
+pub use windows_path::lock_path;
 
 pub use package::{
     MAX_ARCHIVE_SIZE, MAX_FILE_SIZE, MAX_FILES, MAX_UNPACKED_SIZE, PackageFile, PackageManifest,

@@ -29,12 +29,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
-    if let [command, dir] = args
+    if let [command, dir, flags @ ..] = args
         && command == "plugin-validate"
     {
         let dir = std::path::absolute(dir)?;
-        legion_plugin::discovery::Script::validate_directory(&dir)?;
-        println!("Plugin manifest, Lua source and sandbox checks passed.");
+        let info = legion_plugin::discovery::Script::validate_directory(&dir)?;
+        match flags {
+            [] => println!("Plugin manifest, Lua source and sandbox checks passed."),
+            [flag] if flag == "--json" => print_state(&info)?,
+            _ => return Err("usage: plugin-validate <directory> [--json]".into()),
+        }
         return Ok(());
     }
     let client = legion_app::Client::new(mock)?;

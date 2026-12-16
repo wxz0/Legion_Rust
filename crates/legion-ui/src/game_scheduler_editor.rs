@@ -7,9 +7,10 @@ use legion_common::{
     Snapshot,
     game_scheduler::{
         CustomThermalProfile, DiscoveredGame, GameFanStrategy, GameMatchTarget, GameProfile,
-        GameSchedulerConfig, GameSchedulerStatus, GameTargetMode, MemoryCleanupMode,
+        GameSchedulerConfig, GameSchedulerStatus, GameSource, GameTargetMode, MemoryCleanupMode,
         TriStateAction,
     },
+    plugin_discovery::ScanResult,
 };
 use slint::{ComponentHandle, Model, SharedString, VecModel};
 
@@ -39,7 +40,7 @@ pub(crate) enum Request {
 pub(crate) enum Response {
     Read(Versioned, Box<Snapshot>),
     Applied(Versioned, Box<Snapshot>),
-    Discover(Vec<DiscoveredGame>),
+    Discover(ScanResult),
     Updated(Box<Snapshot>, &'static str),
 }
 
@@ -99,7 +100,7 @@ pub(crate) async fn run(client: &Client, request: Request) -> Result<Response, I
                 Box::new(snapshot),
             )
         }
-        Request::Discover => Response::Discover(client.discover_games().await?),
+        Request::Discover => Response::Discover(client.discovery_report().await?),
         Request::Resume => Response::Updated(
             Box::new(client.pause_game_scheduler(false).await?),
             "已恢复游戏自动调度。",
@@ -203,10 +204,27 @@ impl Editor {
                 message(device, "配置已应用。", false);
                 snapshot = Some(latest);
             }
-            Ok(Response::Discover(games)) => {
-                self.discoveries = games;
+            Ok(Response::Discover(report)) => {
+                crate::release_controls::show_scan(device, &report);
+                self.discoveries = report
+                    .candidates
+                    .into_iter()
+                    .map(|candidate| candidate.game)
+                    .collect();
                 device.set_game_discoveries(model(self.discoveries.iter().map(|game| {
-                    crate::bindings::format_game_label(&game.display_name, &game.executable)
+                    let label =
+                        crate::bindings::format_game_label(&game.display_name, &game.executable);
+                    let source = match game.source {
+                        GameSource::Steam => "Steam",
+                        GameSource::Epic => "Epic Games Store",
+                        GameSource::Ea => "EA app",
+                        GameSource::Ubisoft => "Ubisoft Connect",
+                        GameSource::CustomDir => "自选目录",
+                        GameSource::GameConfigStore => "Windows",
+                        GameSource::Profile => "已有配置",
+                        GameSource::DiscreteGpu => "独显",
+                    };
+                    format!("{label} · {source}").into()
                 })));
                 device.set_game_discovered(true);
                 message(device, "", false);
@@ -761,6 +779,9 @@ pub(crate) fn bind(
                     if let Err(error) = editor.create(None) {
                         message(&device, error, true);
                     }
+                    if device.get_library_enabled() && device.get_library_auto_scan() {
+                        submit(&device, &send, Request::Discover);
+                    }
                 } else {
                     editor.remove();
                 }
@@ -803,10 +824,28 @@ pub(crate) fn bind(
             editor.selected = Some(index);
         }
     });
+    let import_view = window.as_weak();
     edit!(on_game_import, |editor, live, device, index| {
         if let Ok(index) = usize::try_from(index)
             && let Some(game) = editor.discoveries.get(index).cloned()
         {
+            if !device.get_mock()
+                && let Some(path) = &game.full_path
+            {
+                let Some(window) = import_view.upgrade() else {
+                    return;
+                };
+                if !crate::release_controls::confirm(
+                    &window,
+                    &format!("确认导入此启动程序？\n\n{path}"),
+                ) {
+                    return;
+                }
+                if legion_trust::lock_path(std::path::Path::new(path), false).is_err() {
+                    message(&device, "游戏路径已更改或不可访问，请重新扫描。", true);
+                    return;
+                }
+            }
             match editor.create(Some(game)) {
                 Ok(()) => message(&device, "已导入，点击「应用配置」后生效。", false),
                 Err(error) => message(&device, error, true),

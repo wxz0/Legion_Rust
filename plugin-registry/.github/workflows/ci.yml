@@ -1,0 +1,44 @@
+name: Validate plugins
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: wxz0/Legion_Rust
+          ref: game-scheduler-release
+          path: host
+          persist-credentials: false
+      - name: Build SDK checker
+        working-directory: host
+        run: cargo build --locked -p legion-cli
+      - name: Validate text, Lua sandbox and deterministic packages
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cli = (Resolve-Path host/target/debug/LegionCLI.exe).Path
+          foreach ($tier in 'official','community') {
+            foreach ($plugin in (Get-ChildItem "plugins/$tier" -Directory)) {
+              $first = "dist/$tier/$($plugin.Name)/a"
+              $second = "dist/$tier/$($plugin.Name)/b"
+              $info = ./scripts/pack-plugin.ps1 -Directory $plugin.FullName -CLI $cli -Output $first
+              if ($info.trust_tier -cne $tier) { throw 'Plugin directory and trust tier must match.' }
+              ./scripts/pack-plugin.ps1 -Directory $plugin.FullName -CLI $cli -Output $second | Out-Null
+              ./scripts/verify-artifacts.ps1 -Directory $first -Unsigned
+              $name = "$($info.id)-$($info.version).zip"
+              if ((Get-FileHash "$first/$name").Hash -ne (Get-FileHash "$second/$name").Hash) { throw 'Plugin packaging is not reproducible.' }
+            }
+          }
+      - name: Run the game scanner sample tests
+        env:
+          LEGION_SCANNER_FIXTURE_DIR: ${{ github.workspace }}/plugins/official/game-library-scanner
+        working-directory: host
+        run: cargo test --locked -p legion-plugin discovery::tests

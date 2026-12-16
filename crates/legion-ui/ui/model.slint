@@ -5,6 +5,11 @@ export struct Choice { label: string, value: int }
 export struct PowerControl { name: string, id: int, watts: int, low: int, high: int, step: int, unit: string, thermal: bool, choices: [int], choice-index: int }
 export struct Curve { label: string, plot: string, points: string }
 export struct PluginRow { id: string, enabled: bool, can-enable: bool, permissions: string, trust: string }
+export struct RegistryRow { id: string, name: string, version: string, summary: string, trust: string }
+export struct LibrarySource { id: string, name: string, enabled: bool }
+export struct LibraryDirectory { path: string, enabled: bool }
+export struct LibraryPath { plugin: string, source: string, label: string, path: string }
+export enum ReleaseAction { check, download, install, cancel, catalog, library-refresh, add-directory, scan }
 export struct ConflictRow { id: int, name: string, status: string, can-stop: bool }
 export struct RuleRow { label: string, enabled: bool }
 export struct RuleFields { trigger: int, executable: string, celsius: int, cooldown: int }
@@ -53,6 +58,31 @@ export enum OverlayMetric {
 }
 
 export global Device {
+    in property <string> release-status;
+    in property <bool> release-available;
+    in property <bool> release-prepared;
+    in property <bool> release-busy;
+    in property <bool> registry-busy;
+    in property <string> registry-status;
+    in property <[RegistryRow]> registry-items;
+    in property <string> library-version;
+    in property <bool> library-enabled;
+    in property <bool> library-auto-scan;
+    in property <[LibrarySource]> library-sources;
+    in property <[LibraryDirectory]> library-directories;
+    in property <[LibraryPath]> library-pending;
+    in property <string> library-scan-status;
+    in property <bool> library-scan-busy;
+    in property <[string]> library-errors;
+    callback release-action(ReleaseAction);
+    callback registry-download(string);
+    callback library-enable(bool);
+    callback library-auto(bool);
+    callback library-source(string, bool);
+    callback library-path(string, string, string, bool);
+    callback library-directory(string, bool);
+    callback library-remove-directory(string);
+
     in-out property <bool> overlay-detail: false;
     in property <OverlayLive> overlay-live;
     in property <OverlayDraft> overlay-draft;

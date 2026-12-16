@@ -1,9 +1,29 @@
-import { Device } from "../model.slint";
+import { Device, ReleaseAction } from "../model.slint";
 import { Theme } from "../theme/tokens.slint";
 import { Action, Detail, Divider, Heading, InfoRow, Panel, SettingRow, ToggleRow } from "../components/controls.slint";
 
 export component SettingsPage inherits VerticalLayout {
     spacing: Theme.gap;
+    Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 10px;
+            Heading { text: "主程序更新"; }
+            if Device.release-status != "": Detail { text: Device.release-status; wrap: word-wrap; }
+            HorizontalLayout {
+                alignment: start; spacing: 8px;
+                Action { label: "检查更新"; enabled: !Device.release-busy; activated => { Device.release-action(ReleaseAction.check); } }
+                if Device.release-available && !Device.release-prepared: Action {
+                    label: "下载安装包"; enabled: !Device.release-busy; activated => { Device.release-action(ReleaseAction.download); }
+                }
+                if Device.release-prepared: Action {
+                    label: "安装更新"; enabled: !Device.release-busy; activated => { Device.release-action(ReleaseAction.install); }
+                }
+                if Device.release-busy: Action {
+                    label: "取消"; activated => { Device.release-action(ReleaseAction.cancel); }
+                }
+            }
+        }
+    }
     Panel {
         VerticalLayout {
             padding: 16px; spacing: 10px;

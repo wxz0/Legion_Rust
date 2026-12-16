@@ -58,28 +58,24 @@ impl Host for Fixture {
 }
 
 fn package() -> Files {
-    [
-        (
-            "manifest.toml",
-            include_bytes!("../../../../plugins/game-library-scanner/manifest.toml").as_slice(),
-        ),
-        (
-            "plugin.lua",
-            include_bytes!("../../../../plugins/game-library-scanner/plugin.lua").as_slice(),
-        ),
-        (
-            "lib/steam.lua",
-            include_bytes!("../../../../plugins/game-library-scanner/lib/steam.lua").as_slice(),
-        ),
-        (
-            "lib/custom_dir.lua",
-            include_bytes!("../../../../plugins/game-library-scanner/lib/custom_dir.lua")
-                .as_slice(),
-        ),
-    ]
-    .into_iter()
-    .map(|(path, bytes)| (path.into(), bytes.to_vec()))
-    .collect()
+    use std::{fs, path::PathBuf};
+    let directory = std::env::var_os("LEGION_SCANNER_FIXTURE_DIR").map_or_else(
+        || {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../plugin-registry/plugins/official/game-library-scanner")
+        },
+        PathBuf::from,
+    );
+    let mut files = Files::new();
+    for path in ["manifest.toml", "plugin.lua"] {
+        files.insert(path.into(), fs::read(directory.join(path)).unwrap());
+    }
+    for entry in fs::read_dir(directory.join("lib")).unwrap() {
+        let file = entry.unwrap();
+        let path = format!("lib/{}", file.file_name().to_str().unwrap());
+        files.insert(path, fs::read(file.path()).unwrap());
+    }
+    files
 }
 
 #[test]

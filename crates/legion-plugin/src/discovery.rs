@@ -9,7 +9,7 @@ use legion_common::plugin_discovery::Source;
 use legion_plugin_sdk::{HOST_VERSION, Permission, TrustTier};
 use legion_trust::VerifiedPackage;
 use mlua::{ChunkMode, Function, StdLib, Value};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{PluginError, runtime::sandbox};
 
@@ -20,7 +20,7 @@ pub mod local;
 #[cfg(test)]
 mod tests;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
     pub id: String,
@@ -99,13 +99,13 @@ impl Script {
     }
 
     #[cfg(windows)]
-    pub fn validate_directory(path: &Path) -> Result<(), PluginError> {
+    pub fn validate_directory(path: &Path) -> Result<Manifest, PluginError> {
         let files = local::read_package(path)?;
         let script = Self::from_files(files.contents, "plugin.lua")?;
         for source in &script.manifest.sources {
             script.run(*source, &mut EmptyHost)?;
         }
-        Ok(())
+        Ok(script.manifest)
     }
 
     pub fn run(&self, source: Source, host: &mut impl Host) -> Result<(), PluginError> {

@@ -1,6 +1,6 @@
-import { Device } from "../model.slint";
+import { Device, ReleaseAction } from "../model.slint";
 import { Theme } from "../theme/tokens.slint";
-import { Action, Detail, Heading, Panel, ToggleSwitch } from "../components/controls.slint";
+import { Action, Badge, Detail, Heading, Panel, ToggleRow, ToggleSwitch } from "../components/controls.slint";
 
 export component PluginsPage inherits VerticalLayout {
     property <bool> show-log;
@@ -9,6 +9,107 @@ export component PluginsPage inherits VerticalLayout {
         spacing: 8px; alignment: start;
         Action { label: "插件与规则"; selected: !root.show-log; activated => { root.show-log = false; } }
         Action { label: "运行日志"; selected: root.show-log; activated => { root.show-log = true; } }
+    }
+    if !root.show-log: Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 10px;
+            HorizontalLayout {
+                spacing: 8px;
+                Heading { text: "插件仓库"; horizontal-stretch: 1; vertical-alignment: center; }
+                Action {
+                    label: "刷新目录"; enabled: !Device.registry-busy;
+                    activated => { Device.release-action(ReleaseAction.catalog); }
+                }
+            }
+            if Device.registry-status != "": Detail { text: Device.registry-status; wrap: word-wrap; }
+            for item in Device.registry-items: HorizontalLayout {
+                spacing: 8px;
+                VerticalLayout {
+                    horizontal-stretch: 1; spacing: 4px;
+                    Heading { text: item.name + " · " + item.version; }
+                    Badge { label: item.trust; horizontal-stretch: 0; }
+                    Detail { text: item.summary; wrap: word-wrap; }
+                }
+                Action {
+                    label: "下载"; enabled: Device.connected && !Device.registry-busy && (item.id != "game-library-scanner" || item.version != Device.library-version);
+                    activated => { Device.registry-download(item.id); }
+                }
+            }
+        }
+    }
+    if !root.show-log: Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 10px;
+            HorizontalLayout {
+                spacing: 8px;
+                Heading { text: "游戏库扫描"; horizontal-stretch: 1; vertical-alignment: center; }
+                if Device.library-version != "": Detail { text: Device.library-version; }
+                Action {
+                    label: "重新读取"; enabled: Device.connected && !Device.registry-busy;
+                    activated => { Device.release-action(ReleaseAction.library-refresh); }
+                }
+            }
+            if Device.library-version == "": Detail { text: "请从插件仓库下载游戏库扫描插件。"; }
+            if Device.library-version != "": VerticalLayout {
+                spacing: 8px;
+                ToggleRow {
+                    title: "允许读取游戏库"; checked: Device.library-enabled;
+                    enabled: Device.connected && !Device.registry-busy;
+                    toggled(value) => { Device.library-enable(value); }
+                }
+                ToggleRow {
+                    title: "打开添加游戏时自动扫描"; checked: Device.library-auto-scan;
+                    enabled: Device.connected && !Device.registry-busy;
+                    toggled(value) => { Device.library-auto(value); }
+                }
+                for source in Device.library-sources: ToggleRow {
+                    title: source.name; checked: source.enabled;
+                    enabled: Device.connected && Device.library-enabled && !Device.registry-busy;
+                    toggled(value) => { Device.library-source(source.id, value); }
+                }
+                for directory in Device.library-directories: HorizontalLayout {
+                    spacing: 8px;
+                    Detail { text: directory.path; wrap: char-wrap; horizontal-stretch: 1; }
+                    ToggleSwitch {
+                        label: "扫描"; checked: directory.enabled; enabled: Device.connected && !Device.registry-busy;
+                        toggled(value) => { Device.library-directory(directory.path, value); }
+                    }
+                    Action {
+                        label: "移除"; enabled: Device.connected && !Device.registry-busy;
+                        activated => { Device.library-remove-directory(directory.path); }
+                    }
+                }
+                HorizontalLayout {
+                    alignment: start; spacing: 8px;
+                    Action {
+                        label: "添加目录"; enabled: Device.connected && !Device.registry-busy;
+                        activated => { Device.release-action(ReleaseAction.add-directory); }
+                    }
+                    Action {
+                        label: "立即扫描"; enabled: Device.connected && Device.library-enabled && !Device.game-busy && !Device.library-scan-busy;
+                        activated => { Device.release-action(ReleaseAction.scan); }
+                    }
+                }
+            }
+            if Device.library-scan-status != "": Detail { text: Device.library-scan-status; }
+            for row in Device.library-pending: VerticalLayout {
+                spacing: 3px;
+                Detail { text: row.label; }
+                Detail { text: row.path; wrap: char-wrap; }
+                HorizontalLayout {
+                    alignment: start; spacing: 8px;
+                    Action {
+                        label: "授权此目录"; enabled: Device.connected && Device.library-enabled && !Device.registry-busy;
+                        activated => { Device.library-path(row.plugin, row.source, row.path, true); }
+                    }
+                    Action {
+                        label: "拒绝"; enabled: Device.connected && !Device.registry-busy;
+                        activated => { Device.library-path(row.plugin, row.source, row.path, false); }
+                    }
+                }
+            }
+            for error in Device.library-errors: Detail { text: error; wrap: word-wrap; }
+        }
     }
     if !root.show-log: Panel {
         VerticalLayout {

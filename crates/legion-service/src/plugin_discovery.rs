@@ -106,6 +106,9 @@ impl Registry {
             settings
                 .sources
                 .retain(|source, _| script.manifest().sources.contains(source));
+            for &source in &script.manifest().sources {
+                settings.sources.entry(source).or_insert(false);
+            }
             settings.version = Some(version.into());
             write_settings(root, id, settings)
         })?;

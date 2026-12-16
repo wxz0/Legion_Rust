@@ -159,6 +159,7 @@ pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::
     bind_preferences(&window, &state);
     crate::editor::bind(&window, &state);
     crate::presets::bind(&window, &state);
+    let releases = crate::release_controls::bind(&window, mock);
     let close_demand = demand.clone();
     window.window().on_close_requested(move || {
         close_demand.send_replace(Demand::Dormant);
@@ -208,6 +209,7 @@ pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::
                 device.get_overlay_detail(),
             )
         };
+        releases.poll(&window);
         demand.send_if_modified(|value| {
             let changed = *value != active;
             *value = active;
@@ -908,7 +910,7 @@ pub(crate) fn command_error(error: IpcError) -> String {
     .into()
 }
 
-fn hwnd(window: &AppWindow) -> Option<HWND> {
+pub(crate) fn hwnd(window: &AppWindow) -> Option<HWND> {
     let handle = window.window().window_handle();
     match handle.window_handle().ok()?.as_raw() {
         RawWindowHandle::Win32(handle) => Some(handle.hwnd.get() as HWND),
