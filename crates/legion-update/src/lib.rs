@@ -296,8 +296,45 @@ fn check_redirect(url: &Url, repo: &str, asset_name: &str) -> Result<(), Error> 
             validate_github_url(url.as_str(), repo, "releases/download/")?;
         }
         Some("release-assets.githubusercontent.com" | "objects.githubusercontent.com")
-            if url.path().starts_with("/github-production-release-asset-") => {}
+            if url.path().starts_with("/github-production-release-asset/")
+                || url.path().starts_with("/github-production-release-asset-") => {}
         _ => return Err(TrustError::Url.into()),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_github_release_asset_redirects() {
+        for target in [
+            "https://release-assets.githubusercontent.com/github-production-release-asset/123/asset-id?token=example",
+            "https://release-assets.githubusercontent.com/github-production-release-asset-2e65be/123/asset-id?token=example",
+            "https://objects.githubusercontent.com/github-production-release-asset-2e65be/123/asset-id?token=example",
+        ] {
+            let url = Url::parse(target).unwrap();
+            assert!(
+                check_redirect(&url, PLUGIN_REPO, "catalog.json").is_ok(),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_redirects_outside_github_release_assets() {
+        for target in [
+            "https://release-assets.githubusercontent.com/github-production-release-assets/123/asset-id",
+            "https://release-assets.githubusercontent.com/other/123/asset-id",
+            "https://release-assets.githubusercontent.com.example.org/github-production-release-asset/123/asset-id",
+            "http://release-assets.githubusercontent.com/github-production-release-asset/123/asset-id",
+        ] {
+            let url = Url::parse(target).unwrap();
+            assert!(
+                check_redirect(&url, PLUGIN_REPO, "catalog.json").is_err(),
+                "{url}"
+            );
+        }
+    }
 }
