@@ -27,8 +27,42 @@ impl GameDetector {
         self.store.invalidate();
     }
 
-    pub fn discover_games(&mut self) -> io::Result<&[DiscoveredGame]> {
-        self.store.refresh()
+    pub fn discover_games(&mut self, include_steam: bool) -> io::Result<Vec<DiscoveredGame>> {
+        let windows = self.store.refresh();
+        if !include_steam {
+            return windows.map(<[DiscoveredGame]>::to_vec);
+        }
+        let mut games = match game_store::discover_steam_games() {
+            Ok(games) => games,
+            Err(error) => {
+                tracing::debug!(%error, "Steam game catalog unavailable");
+                return windows.map(<[DiscoveredGame]>::to_vec);
+            }
+        };
+        let windows = match windows {
+            Ok(windows) => windows,
+            Err(error) if games.is_empty() => return Err(error),
+            Err(error) => {
+                tracing::debug!(%error, "Windows game catalog unavailable");
+                return Ok(games);
+            }
+        };
+        let steam_paths: std::collections::HashSet<_> = games
+            .iter()
+            .filter_map(|game| game.full_path.clone())
+            .collect();
+        games.extend(
+            windows
+                .iter()
+                .filter(|game| {
+                    !game
+                        .full_path
+                        .as_ref()
+                        .is_some_and(|path| steam_paths.contains(path))
+                })
+                .cloned(),
+        );
+        Ok(games)
     }
 
     /// This is a blocking, read-only pass. Run it from the caller's blocking worker.

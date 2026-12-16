@@ -30,6 +30,9 @@ use windows_sys::{
 
 use super::interactive_user;
 
+mod steam;
+pub use steam::discover_steam_games;
+
 const MAX_ENTRIES: u32 = 4096;
 const MAX_VERSION_INFO_BYTES: u32 = 4 * 1024 * 1024;
 const REFRESH: Duration = Duration::from_secs(30);
@@ -297,19 +300,26 @@ fn read_exe_display_name(path: &Path) -> Option<String> {
 }
 
 fn regular_local_file(path: &str) -> bool {
+    regular_local_path(path, true)
+}
+
+fn regular_local_path(path: &str, file: bool) -> bool {
     use std::os::windows::fs::MetadataExt;
+    let Some(path) = normalize_local(path) else {
+        return false;
+    };
     let root: Vec<_> = path[..3].encode_utf16().chain([0]).collect();
     if unsafe { GetDriveTypeW(root.as_ptr()) } != DRIVE_FIXED {
         return false;
     }
-    let path = Path::new(path);
+    let path = Path::new(&path);
     let components: Vec<_> = path.ancestors().collect();
     // Reject junctions and symbolic links starting at the root: don't follow a registry
     // entry to an unrelated share or device. Query only as the interactive user.
     components.into_iter().rev().all(|component| {
         component.symlink_metadata().is_ok_and(|info| {
             info.file_attributes() & 0x400 == 0
-                && if component == path {
+                && if component == path && file {
                     info.is_file()
                 } else {
                     info.is_dir()

@@ -36,8 +36,16 @@ use tokio::{
 pub(super) struct SchedulerHandle(mpsc::Sender<Command>);
 
 impl SchedulerHandle {
-    pub(super) async fn request(&self, call: Call) -> Result<Outcome, ApiError> {
-        self.send(Operation::Call(call)).await
+    pub(super) async fn request(
+        &self,
+        call: Call,
+        include_steam: bool,
+    ) -> Result<Outcome, ApiError> {
+        self.send(Operation::Call {
+            call,
+            include_steam,
+        })
+        .await
     }
 
     pub(super) async fn toggle_pause(&self) -> Result<(), ApiError> {
@@ -60,7 +68,7 @@ struct Command {
 }
 
 enum Operation {
-    Call(Call),
+    Call { call: Call, include_steam: bool },
     TogglePause,
 }
 
@@ -339,12 +347,18 @@ impl<H: Hardware> Runtime<H> {
     async fn handle(&mut self, operation: Operation) -> Result<Outcome, ApiError> {
         self.drain_events();
         match operation {
-            Operation::Call(Call::GameSchedulerGetConfig) => {
+            Operation::Call {
+                call: Call::GameSchedulerGetConfig,
+                ..
+            } => {
                 return Ok(Outcome::GameSchedulerConfig(Box::new(
                     self.scheduler.config().clone(),
                 )));
             }
-            Operation::Call(Call::GameSchedulerReplaceConfig { revision, config }) => {
+            Operation::Call {
+                call: Call::GameSchedulerReplaceConfig { revision, config },
+                ..
+            } => {
                 if self.scheduler.status().config_revision != revision {
                     return Err(ApiError::AutomationChanged);
                 }
@@ -364,19 +378,24 @@ impl<H: Hardware> Runtime<H> {
                 self.detector.lock().map_err(backend)?.config_changed();
                 self.tick().await;
             }
-            Operation::Call(Call::GameSchedulerSetPaused { paused }) => self.pause(paused).await?,
+            Operation::Call {
+                call: Call::GameSchedulerSetPaused { paused },
+                ..
+            } => self.pause(paused).await?,
             Operation::TogglePause => self.pause(!self.scheduler.status().paused).await?,
-            Operation::Call(Call::GameSchedulerDiscoverGames) => {
+            Operation::Call {
+                call: Call::GameSchedulerDiscoverGames,
+                include_steam,
+            } => {
                 let games = if self.mock {
                     vec![mock_game()]
                 } else {
                     let detector = self.detector.clone();
                     tokio::task::spawn_blocking(move || -> io::Result<_> {
-                        Ok(detector
+                        detector
                             .lock()
                             .map_err(|_| io::Error::other("game detector lock poisoned"))?
-                            .discover_games()?
-                            .to_vec())
+                            .discover_games(include_steam)
                     })
                     .await
                     .map_err(backend)?
@@ -384,10 +403,14 @@ impl<H: Hardware> Runtime<H> {
                 };
                 return Ok(Outcome::DiscoveredGames(bounded_discovery(games)));
             }
-            Operation::Call(Call::GameSchedulerTestPopup) => {
-                self.popup.preview(self.scheduler.config())?
-            }
-            Operation::Call(Call::GameSchedulerCleanMemory { mode }) => {
+            Operation::Call {
+                call: Call::GameSchedulerTestPopup,
+                ..
+            } => self.popup.preview(self.scheduler.config())?,
+            Operation::Call {
+                call: Call::GameSchedulerCleanMemory { mode },
+                ..
+            } => {
                 if mode == MemoryCleanupMode::Disabled || self.scheduler.is_suspended() {
                     return Err(ApiError::InvalidValue);
                 }
@@ -418,7 +441,7 @@ impl<H: Hardware> Runtime<H> {
                         ApiError::from(&error)
                     })?;
             }
-            Operation::Call(_) => return Err(ApiError::Unsupported),
+            _ => return Err(ApiError::Unsupported),
         }
         self.publish();
         Ok(Outcome::Result(Box::new(self.service.snapshot())))

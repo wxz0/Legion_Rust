@@ -365,4 +365,5 @@ pub enum GameSource {
     Profile,
     GameConfigStore,
     DiscreteGpu,
+    Steam,
 }

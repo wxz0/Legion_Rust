@@ -50,11 +50,15 @@ mod windows {
             self.service.subscribe(poll_gpu)
         }
 
-        async fn dispatch_game(&self, call: Call) -> Result<Outcome, ApiError> {
+        async fn dispatch_game(
+            &self,
+            call: Call,
+            include_steam: bool,
+        ) -> Result<Outcome, ApiError> {
             self.scheduler
                 .as_ref()
                 .ok_or(ApiError::Unsupported)?
-                .request(call)
+                .request(call, include_steam)
                 .await
         }
 

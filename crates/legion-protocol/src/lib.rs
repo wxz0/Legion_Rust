@@ -80,6 +80,9 @@ pub struct Request {
     pub display_controls: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub peripheral_locks: bool,
+    /// Opt in to Steam candidates in game scheduler discovery replies.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_steam: bool,
     #[serde(flatten)]
     pub call: Call,
 }
@@ -490,6 +493,7 @@ mod game_scheduler_compatibility {
                 power_settings: true,
                 display_controls: true,
                 peripheral_locks: true,
+                include_steam: false,
                 call,
             })
             .unwrap();
@@ -520,6 +524,38 @@ mod game_scheduler_compatibility {
                 wire
             );
         }
+    }
+
+    #[test]
+    fn steam_discovery_is_opted_into_by_new_clients() {
+        let old = serde_json::json!({ "version": 1, "id": 42, "method": "game_scheduler.discover_games" });
+        let decoded: Request = serde_json::from_value(old.clone()).unwrap();
+        assert!(matches!(decoded.call, Call::GameSchedulerDiscoverGames));
+        assert!(!decoded.include_steam);
+
+        #[derive(Deserialize)]
+        struct LegacyRequest {
+            #[serde(flatten)]
+            call: LegacyCall,
+        }
+        #[derive(Deserialize)]
+        #[serde(tag = "method", content = "params")]
+        enum LegacyCall {
+            #[serde(rename = "game_scheduler.discover_games")]
+            Discover,
+        }
+        let new = serde_json::to_value(Request {
+            include_steam: true,
+            ..decoded
+        })
+        .unwrap();
+        let previous: LegacyRequest = serde_json::from_value(new.clone()).unwrap();
+        assert!(matches!(previous.call, LegacyCall::Discover));
+        assert!(
+            serde_json::from_value::<Request>(new)
+                .unwrap()
+                .include_steam
+        );
     }
 
     #[test]
@@ -606,6 +642,7 @@ fn overlay_methods_round_trip_in_v1_and_old_extensions_ignore_overlay() {
             power_settings: false,
             display_controls: false,
             peripheral_locks: false,
+            include_steam: false,
             call,
         };
         let json = serde_json::to_value(request).unwrap();

@@ -36,7 +36,11 @@ pub enum IpcError {
 pub trait Handler: Send + Sync + 'static {
     fn subscribe(&self, poll_gpu: bool) -> (watch::Receiver<Snapshot>, impl Send);
     fn dispatch(&self, call: Call) -> impl Future<Output = Result<Snapshot, ApiError>> + Send;
-    fn dispatch_game(&self, _call: Call) -> impl Future<Output = Result<Outcome, ApiError>> + Send {
+    fn dispatch_game(
+        &self,
+        _call: Call,
+        _include_steam: bool,
+    ) -> impl Future<Output = Result<Outcome, ApiError>> + Send {
         std::future::ready(Err(ApiError::Unsupported))
     }
     fn dispatch_overlay(
@@ -94,7 +98,9 @@ async fn serve_connection(pipe: NamedPipeServer, handler: &impl Handler) -> Resu
     let display_controls = request.display_controls;
     let peripheral_locks = request.peripheral_locks;
     let result = if request.version == VERSION && game_call {
-        handler.dispatch_game(request.call).await
+        handler
+            .dispatch_game(request.call, request.include_steam)
+            .await
     } else if request.version == VERSION && overlay_call {
         handler.dispatch_overlay(request.call).await
     } else if request.version == VERSION
@@ -278,6 +284,7 @@ async fn connect(
             power_settings: true,
             display_controls: true,
             peripheral_locks: true,
+            include_steam: matches!(call, Call::GameSchedulerDiscoverGames),
             call,
         },
     )
@@ -334,10 +341,16 @@ mod tests {
             Ok(self.0.borrow().clone())
         }
 
-        async fn dispatch_game(&self, call: Call) -> Result<Outcome, ApiError> {
+        async fn dispatch_game(
+            &self,
+            call: Call,
+            include_steam: bool,
+        ) -> Result<Outcome, ApiError> {
             match call {
                 Call::GameSchedulerGetConfig => Ok(Outcome::GameSchedulerConfig(Box::default())),
-                Call::GameSchedulerDiscoverGames => Ok(Outcome::DiscoveredGames(Vec::new())),
+                Call::GameSchedulerDiscoverGames if include_steam => {
+                    Ok(Outcome::DiscoveredGames(Vec::new()))
+                }
                 _ => Err(ApiError::Unsupported),
             }
         }
