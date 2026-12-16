@@ -295,6 +295,12 @@ impl Registry {
     }
 
     fn with_root<T>(&self, action: impl FnOnce(&Path) -> Result<T, Error>) -> Result<T, Error> {
+        #[cfg(test)]
+        if self.mock
+            && let Some(dir) = &self.isolated
+        {
+            return action(&dir.join("plugins"));
+        }
         interactive_user::as_user(|| {
             let root = match (&self.isolated, self.mock) {
                 (Some(path), _) => path.join("plugins"),
