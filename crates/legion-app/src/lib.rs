@@ -6,6 +6,7 @@ pub mod diagnose;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use legion_common::game_scheduler::{DiscoveredGame, GameSchedulerConfig, MemoryCleanupMode};
+use legion_common::overlay::OverlayConfig;
 use legion_common::{AdvancedAction, AutomationRule, PerformanceMode, PowerSetting, Snapshot};
 pub use legion_ipc::IpcError;
 use legion_ipc::{Endpoint, Subscription};
@@ -147,6 +148,35 @@ impl Client {
 
     pub async fn clean_game_memory(&self, mode: MemoryCleanupMode) -> Result<Snapshot, IpcError> {
         self.request(Call::GameSchedulerCleanMemory { mode }).await
+    }
+
+    pub async fn overlay_config(&self) -> Result<OverlayConfig, IpcError> {
+        match legion_ipc::request_outcome(&self.endpoint, self.next_id(), Call::OverlayGetConfig)
+            .await?
+        {
+            Outcome::OverlayConfig(config) => Ok(*config),
+            _ => Err(IpcError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn replace_overlay_config(
+        &self,
+        revision: u32,
+        config: OverlayConfig,
+    ) -> Result<Snapshot, IpcError> {
+        self.request(Call::OverlayReplaceConfig {
+            revision,
+            config: Box::new(config),
+        })
+        .await
+    }
+
+    pub async fn set_overlay_enabled(&self, enabled: bool) -> Result<Snapshot, IpcError> {
+        self.request(Call::OverlaySetEnabled { enabled }).await
+    }
+
+    pub async fn set_overlay_drag_mode(&self, unlocked: bool) -> Result<Snapshot, IpcError> {
+        self.request(Call::OverlaySetDragMode { unlocked }).await
     }
 
     async fn request(&self, call: Call) -> Result<Snapshot, IpcError> {

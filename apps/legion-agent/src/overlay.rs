@@ -29,7 +29,10 @@ use windows_sys::{
                 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
                 SetThreadDpiAwarenessContext,
             },
-            Input::KeyboardAndMouse::{ReleaseCapture, SetCapture},
+            Input::KeyboardAndMouse::{
+                MOD_ALT, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, ReleaseCapture, SetCapture,
+                UnregisterHotKey,
+            },
             WindowsAndMessaging::*,
         },
     },
@@ -40,6 +43,8 @@ use self::paint::{Placement, Renderer};
 
 const CLASS: windows_sys::core::PCWSTR = w!("LegionRust.PerformanceOverlay");
 const UPDATE: u32 = WM_APP + 1;
+const SET_HOTKEY: u32 = WM_APP + 2;
+const HOTKEY_ID: i32 = 1;
 const EX_STYLE: u32 =
     WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT;
 
@@ -55,6 +60,7 @@ pub enum OverlayEvent {
     Position { x: i32, y: i32 },
     Lock,
     RenderFailed,
+    Toggle,
 }
 
 enum Update {
@@ -105,6 +111,11 @@ impl OverlayHost {
             return false;
         }
         true
+    }
+
+    pub fn set_hotkey(&self, key: Option<char>) {
+        let key = key.map_or(0, |key| key as usize);
+        unsafe { PostMessageW(self.hwnd as HWND, SET_HOTKEY, key, 0) };
     }
 }
 
@@ -214,6 +225,26 @@ unsafe extern "system" fn window_proc(
     let context = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const Context;
     if let Some(context) = unsafe { context.as_ref() } {
         match message {
+            SET_HOTKEY => {
+                unsafe { UnregisterHotKey(hwnd, HOTKEY_ID) };
+                if wparam != 0
+                    && unsafe {
+                        RegisterHotKey(
+                            hwnd,
+                            HOTKEY_ID,
+                            MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
+                            wparam as u32,
+                        )
+                    } == 0
+                {
+                    tracing::debug!(error = %io::Error::last_os_error(), "overlay hotkey unavailable");
+                }
+                return 0;
+            }
+            WM_HOTKEY if wparam == HOTKEY_ID as usize => {
+                let _ = context.events.send(OverlayEvent::Toggle);
+                return 0;
+            }
             UPDATE => {
                 let update = context
                     .pending
@@ -260,7 +291,10 @@ unsafe extern "system" fn window_proc(
                 set_unlocked(hwnd, context, false);
                 let _ = context.events.send(OverlayEvent::Lock);
             }
-            WM_DESTROY => unsafe { PostQuitMessage(0) },
+            WM_DESTROY => unsafe {
+                UnregisterHotKey(hwnd, HOTKEY_ID);
+                PostQuitMessage(0);
+            },
             _ => return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
         }
         return 0;

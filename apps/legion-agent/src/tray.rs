@@ -42,6 +42,7 @@ pub enum TrayAction {
     Mode(PerformanceMode),
     ToggleConservation,
     ToggleGameSchedulerPause,
+    ToggleOverlay,
     Exit,
 }
 
@@ -52,6 +53,7 @@ pub struct Tray {
 struct Context {
     sender: mpsc::Sender<TrayAction>,
     scheduler_paused: watch::Receiver<Option<bool>>,
+    overlay_enabled: watch::Receiver<bool>,
     taskbar_created: u32,
 }
 
@@ -60,6 +62,7 @@ impl Tray {
     pub fn start(
         sender: mpsc::Sender<TrayAction>,
         scheduler_paused: watch::Receiver<Option<bool>>,
+        overlay_enabled: watch::Receiver<bool>,
     ) -> io::Result<Self> {
         let (ready, result) = std::sync::mpsc::sync_channel(1);
         let worker = thread::Builder::new()
@@ -68,6 +71,7 @@ impl Tray {
                 let mut data = Box::new(Context {
                     sender,
                     scheduler_paused,
+                    overlay_enabled,
                     taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
                 });
                 let hwnd = window(&mut data);
@@ -235,7 +239,8 @@ unsafe extern "system" fn window_proc(
                 WM_RBUTTONUP | WM_CONTEXTMENU => {
                     // Copy the status before TrackPopupMenu can dispatch nested messages.
                     let paused = unsafe { *(*context).scheduler_paused.borrow() };
-                    menu(hwnd, paused)
+                    let overlay_enabled = unsafe { *(*context).overlay_enabled.borrow() };
+                    menu(hwnd, paused, overlay_enabled)
                 }
                 _ => None,
             };
@@ -248,7 +253,7 @@ unsafe extern "system" fn window_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-fn menu(hwnd: HWND, scheduler_paused: Option<bool>) -> Option<TrayAction> {
+fn menu(hwnd: HWND, scheduler_paused: Option<bool>, overlay_enabled: bool) -> Option<TrayAction> {
     unsafe {
         let menu = CreatePopupMenu();
         if menu.is_null() {
@@ -266,6 +271,12 @@ fn menu(hwnd: HWND, scheduler_paused: Option<bool>) -> Option<TrayAction> {
             None => (MF_STRING | MF_GRAYED, w!("游戏调度：未启用")),
         };
         AppendMenuW(menu, flags, 7, label);
+        let (flags, label) = if overlay_enabled {
+            (MF_STRING | MF_CHECKED, w!("隐藏悬浮监控"))
+        } else {
+            (MF_STRING, w!("显示悬浮监控"))
+        };
+        AppendMenuW(menu, flags, 8, label);
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, 6, w!("退出后台 Agent"));
         let mut point = POINT::default();
@@ -290,6 +301,7 @@ fn menu(hwnd: HWND, scheduler_paused: Option<bool>) -> Option<TrayAction> {
             5 => Some(TrayAction::ToggleConservation),
             6 => Some(TrayAction::Exit),
             7 if scheduler_paused.is_some() => Some(TrayAction::ToggleGameSchedulerPause),
+            8 => Some(TrayAction::ToggleOverlay),
             _ => None,
         }
     }

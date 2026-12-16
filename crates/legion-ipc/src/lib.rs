@@ -39,6 +39,12 @@ pub trait Handler: Send + Sync + 'static {
     fn dispatch_game(&self, _call: Call) -> impl Future<Output = Result<Outcome, ApiError>> + Send {
         std::future::ready(Err(ApiError::Unsupported))
     }
+    fn dispatch_overlay(
+        &self,
+        _call: Call,
+    ) -> impl Future<Output = Result<Outcome, ApiError>> + Send {
+        std::future::ready(Err(ApiError::Unsupported))
+    }
 }
 
 pub struct Server {
@@ -81,6 +87,7 @@ async fn serve_connection(pipe: NamedPipeServer, handler: &impl Handler) -> Resu
     let request: Request = receive(&mut pipe, IO_TIMEOUT).await?;
     let id = request.id;
     let game_call = request.call.is_game_scheduler();
+    let overlay_call = request.call.is_overlay();
     let mut subscription = None;
     let godmode_v2 = request.godmode_v2;
     let power_settings = request.power_settings;
@@ -88,6 +95,8 @@ async fn serve_connection(pipe: NamedPipeServer, handler: &impl Handler) -> Resu
     let peripheral_locks = request.peripheral_locks;
     let result = if request.version == VERSION && game_call {
         handler.dispatch_game(request.call).await
+    } else if request.version == VERSION && overlay_call {
+        handler.dispatch_overlay(request.call).await
     } else if request.version == VERSION
         && matches!(request.call, Call::Subscribe | Call::SubscribePassive)
     {
@@ -116,7 +125,7 @@ async fn serve_connection(pipe: NamedPipeServer, handler: &impl Handler) -> Resu
         id,
         outcome,
     });
-    if game_call
+    if (game_call || overlay_call)
         && serde_json::to_vec(&response)
             .map_err(io::Error::other)?
             .len()

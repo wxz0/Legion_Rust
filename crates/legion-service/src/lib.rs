@@ -1,11 +1,17 @@
 mod arbitration;
 mod automation;
 pub mod game_scheduler;
+#[cfg(windows)]
+pub mod overlay_config;
 mod presets;
+#[cfg(any(windows, test))]
+mod user_config;
 
 use legion_common::{
     AdvancedAction, AutomationRule, ControlAction, HalError, PerformanceMode, PluginInfo,
-    PowerSetting, Snapshot, game_scheduler::GameSchedulerStatus, overlay::OverlayStatus,
+    PowerSetting, Snapshot,
+    game_scheduler::{GameSchedulerPhase, GameSchedulerStatus},
+    overlay::OverlayStatus,
 };
 use legion_hal::Hardware;
 use tokio::{
@@ -33,6 +39,7 @@ pub struct LegionService<H> {
     #[cfg(windows)]
     background_sampling: watch::Sender<bool>,
     gpu_clients: std::sync::Arc<watch::Sender<usize>>,
+    game_active: watch::Sender<bool>,
 }
 
 pub struct SamplingInterest(Option<std::sync::Arc<watch::Sender<usize>>>);
@@ -61,6 +68,7 @@ impl<H: Hardware> LegionService<H> {
             #[cfg(windows)]
             background_sampling: watch::channel(false).0,
             gpu_clients: std::sync::Arc::new(watch::channel(0).0),
+            game_active: watch::channel(false).0,
         }
     }
 
@@ -251,6 +259,7 @@ impl<H: Hardware> LegionService<H> {
     }
 
     pub fn update_game_scheduler_status(&self, status: GameSchedulerStatus) {
+        let active = status.phase == GameSchedulerPhase::Active;
         self.state.send_if_modified(|state| {
             let extensions = state.extensions.get_or_insert_with(Default::default);
             if extensions.game_scheduler.as_ref() == Some(&status) {
@@ -259,6 +268,17 @@ impl<H: Hardware> LegionService<H> {
             extensions.game_scheduler = Some(status);
             true
         });
+        self.game_active.send_if_modified(|previous| {
+            if *previous == active {
+                return false;
+            }
+            *previous = active;
+            true
+        });
+    }
+
+    pub fn game_activity(&self) -> watch::Receiver<bool> {
+        self.game_active.subscribe()
     }
 
     pub fn update_overlay_status(&self, status: OverlayStatus) {

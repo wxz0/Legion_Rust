@@ -5,6 +5,8 @@ mod game_runtime;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
+mod overlay_runtime;
+#[cfg(windows)]
 mod tray;
 
 #[cfg(windows)]
@@ -15,6 +17,7 @@ mod windows {
     use crate::{
         game_runtime::{MockPower, Runtime as GameRuntime, SchedulerHandle},
         host::Host,
+        overlay_runtime::{Handle as OverlayHandle, Runtime as OverlayRuntime},
         tray::{Desktop, Tray, TrayAction},
     };
     use legion_common::{Snapshot, Trigger};
@@ -27,6 +30,7 @@ mod windows {
     use legion_plugin::{Manager, PluginError};
     use legion_protocol::{ApiError, Call, Outcome};
     use legion_service::game_scheduler::InteractiveGameFiles;
+    use legion_service::overlay_config::OverlayFiles;
     use legion_service::{AutomationEvent, ControlOrigin, LegionService, Pipelines};
     use tokio::sync::{Mutex, broadcast, mpsc, oneshot, watch};
 
@@ -38,6 +42,7 @@ mod windows {
         automation_path: PathBuf,
         host: Mutex<Host>,
         scheduler: Option<SchedulerHandle>,
+        overlay: OverlayHandle,
     }
 
     impl<H: Hardware> Handler for Agent<H> {
@@ -51,6 +56,10 @@ mod windows {
                 .ok_or(ApiError::Unsupported)?
                 .request(call)
                 .await
+        }
+
+        async fn dispatch_overlay(&self, call: Call) -> Result<Outcome, ApiError> {
+            self.overlay.request(call).await
         }
 
         async fn dispatch(&self, call: Call) -> Result<Snapshot, ApiError> {
@@ -231,8 +240,9 @@ mod windows {
         let plugins = Arc::new(Mutex::new(manager));
         let events = service.events();
         let exe = std::env::current_exe()?;
-        let settings = match options.mock_game_dir {
-            Some(path) => InteractiveGameFiles::isolated_mock(std::path::absolute(path)?),
+        let mock_dir = options.mock_game_dir.map(std::path::absolute).transpose()?;
+        let settings = match &mock_dir {
+            Some(path) => InteractiveGameFiles::isolated_mock(path.clone()),
             None => InteractiveGameFiles::new(mock),
         };
         let (runtime, scheduler, scheduler_menu) = match GameRuntime::initialize(
@@ -259,11 +269,16 @@ mod windows {
                 }
             }
         });
+        let (overlay_runtime, overlay, overlay_menu) =
+            OverlayRuntime::initialize(service.clone(), OverlayFiles::new(mock, mock_dir), mock)
+                .await;
+        let (stop_overlay, overlay_stopped) = oneshot::channel();
+        let overlay_task = tokio::spawn(overlay_runtime.run(overlay_stopped));
         let (tray_sender, tray_actions) = mpsc::channel(8);
         let tray = if mock {
             None
         } else {
-            Tray::start(tray_sender, scheduler_menu)
+            Tray::start(tray_sender, scheduler_menu, overlay_menu)
                 .inspect_err(|error| tracing::warn!(%error, "tray unavailable"))
                 .ok()
         };
@@ -276,25 +291,28 @@ mod windows {
                 task_finished = true;
                 result.map_err(std::io::Error::other)
             }
-            result = server.run(Agent { service: service.clone(), plugins: plugins.clone(), pipelines: pipelines.clone(), games, automation_path, host: Mutex::new(host), scheduler: scheduler.clone() }) => result,
+            result = server.run(Agent { service: service.clone(), plugins: plugins.clone(), pipelines: pipelines.clone(), games, automation_path, host: Mutex::new(host), scheduler: scheduler.clone(), overlay: overlay.clone() }) => result,
             () = service.monitor(mock) => Ok(()),
             () = service.listen() => Ok(()),
-            () = handle_tray(&service, scheduler.as_ref(), Desktop::next_to(&exe), tray_actions) => Ok(()),
+            () = handle_tray(&service, scheduler.as_ref(), &overlay, Desktop::next_to(&exe), tray_actions) => Ok(()),
             () = service.watch_games(watched_games) => Ok(()),
             () = service.expire_leases() => Ok(()),
             () = automate(&service, plugins, pipelines, events) => Ok(()),
             result = tokio::signal::ctrl_c() => result,
         };
+        let _ = stop_overlay.send(());
         let _ = shutdown.send(());
         if !task_finished {
             let _ = game_task.await;
         }
+        let _ = overlay_task.await;
         Ok(result?)
     }
 
     async fn handle_tray<H: Hardware>(
         service: &LegionService<H>,
         scheduler: Option<&SchedulerHandle>,
+        overlay: &OverlayHandle,
         desktop: Desktop,
         mut events: mpsc::Receiver<TrayAction>,
     ) {
@@ -302,6 +320,12 @@ mod windows {
         while let Some(action) = events.recv().await {
             let result = match action {
                 TrayAction::Exit => return,
+                TrayAction::ToggleOverlay => {
+                    if let Err(error) = overlay.toggle().await {
+                        tracing::warn!(%error, "tray overlay command rejected");
+                    }
+                    continue;
+                }
                 TrayAction::ToggleGameSchedulerPause => {
                     if let Some(scheduler) = scheduler
                         && let Err(error) = scheduler.toggle_pause().await

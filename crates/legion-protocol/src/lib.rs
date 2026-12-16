@@ -138,6 +138,17 @@ pub enum Call {
     GameSchedulerCleanMemory {
         mode: legion_common::game_scheduler::MemoryCleanupMode,
     },
+    #[serde(rename = "overlay.get_config")]
+    OverlayGetConfig,
+    #[serde(rename = "overlay.replace_config")]
+    OverlayReplaceConfig {
+        revision: u32,
+        config: Box<legion_common::overlay::OverlayConfig>,
+    },
+    #[serde(rename = "overlay.set_enabled")]
+    OverlaySetEnabled { enabled: bool },
+    #[serde(rename = "overlay.set_drag_mode")]
+    OverlaySetDragMode { unlocked: bool },
 }
 
 impl Call {
@@ -150,6 +161,16 @@ impl Call {
                 | Self::GameSchedulerDiscoverGames
                 | Self::GameSchedulerTestPopup
                 | Self::GameSchedulerCleanMemory { .. }
+        )
+    }
+
+    pub fn is_overlay(&self) -> bool {
+        matches!(
+            self,
+            Self::OverlayGetConfig
+                | Self::OverlayReplaceConfig { .. }
+                | Self::OverlaySetEnabled { .. }
+                | Self::OverlaySetDragMode { .. }
         )
     }
 }
@@ -175,6 +196,7 @@ pub enum Outcome {
     Result(Box<Snapshot>),
     GameSchedulerConfig(Box<legion_common::game_scheduler::GameSchedulerConfig>),
     DiscoveredGames(Vec<legion_common::game_scheduler::DiscoveredGame>),
+    OverlayConfig(Box<legion_common::overlay::OverlayConfig>),
     Error(ApiError),
 }
 
@@ -213,6 +235,8 @@ pub enum ApiError {
     NoActiveGame,
     #[error("settings changed in another client")]
     AutomationChanged,
+    #[error("overlay settings changed in another client")]
+    OverlayChanged,
     #[error("hardware operation failed; see agent logs")]
     Backend,
 }
@@ -549,4 +573,72 @@ fn overlay_fields_are_optional_in_legacy_snapshots() {
     let json = serde_json::to_value(snapshot).unwrap();
     assert!(json["telemetry"].get("gpu_power_mw").is_none());
     assert!(json["extensions"].get("overlay").is_none());
+}
+
+#[test]
+fn overlay_methods_round_trip_in_v1_and_old_extensions_ignore_overlay() {
+    use legion_common::{
+        Extensions,
+        overlay::{OverlayConfig, OverlayStatus},
+    };
+    for (method, call) in [
+        ("overlay.get_config", Call::OverlayGetConfig),
+        (
+            "overlay.replace_config",
+            Call::OverlayReplaceConfig {
+                revision: 3,
+                config: Box::default(),
+            },
+        ),
+        (
+            "overlay.set_enabled",
+            Call::OverlaySetEnabled { enabled: true },
+        ),
+        (
+            "overlay.set_drag_mode",
+            Call::OverlaySetDragMode { unlocked: true },
+        ),
+    ] {
+        let request = Request {
+            version: VERSION,
+            id: 1,
+            godmode_v2: false,
+            power_settings: false,
+            display_controls: false,
+            peripheral_locks: false,
+            call,
+        };
+        let json = serde_json::to_value(request).unwrap();
+        assert_eq!(json["version"], 1);
+        assert_eq!(json["method"], method);
+        assert!(
+            serde_json::from_value::<Request>(json)
+                .unwrap()
+                .call
+                .is_overlay()
+        );
+    }
+
+    let result = Outcome::OverlayConfig(Box::default());
+    let json = serde_json::to_value(result).unwrap();
+    let Outcome::OverlayConfig(config) = serde_json::from_value(json).unwrap() else {
+        panic!("missing typed overlay response");
+    };
+    assert_eq!(*config, OverlayConfig::default());
+
+    #[derive(Deserialize)]
+    struct OldExtensions {
+        automation_revision: u32,
+    }
+    let extensions = Extensions {
+        automation_revision: 9,
+        overlay: Some(OverlayStatus {
+            enabled: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let old: OldExtensions =
+        serde_json::from_value(serde_json::to_value(extensions).unwrap()).unwrap();
+    assert_eq!(old.automation_revision, 9);
 }
