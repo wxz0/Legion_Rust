@@ -1,0 +1,249 @@
+export enum Page { dashboard, performance, gpu, battery, keyboard, automation, plugins, settings }
+export struct Info { label: string, value: string }
+export struct Metric { name: string, value: string, detail: string, fill: float, rows: [Info] }
+export struct Choice { label: string, value: int }
+export struct PowerControl { name: string, id: int, watts: int, low: int, high: int, step: int, unit: string, thermal: bool, choices: [int], choice-index: int }
+export struct Curve { label: string, plot: string, points: string }
+export struct PluginRow { id: string, enabled: bool, can-enable: bool, permissions: string }
+export struct ConflictRow { id: int, name: string, status: string, can-stop: bool }
+export struct RuleRow { label: string, enabled: bool }
+export struct RuleFields { trigger: int, executable: string, celsius: int, cooldown: int }
+
+export struct GameLive {
+    supported: bool, enabled: bool, paused: bool, power-blocked: bool,
+    phase: string, badge: string, memory: string, profile: string, games: [string], events: [string],
+}
+export struct GamePolicyFields {
+    enabled: bool, target: int, popup: bool, popup-seconds: int, memory-mode: int,
+    memory-percent: int, fn-lock: int, touchpad-lock: int, win-lock: int,
+    delay: int, battery-safe: bool, pause-manual: bool, game-store: bool, gpu-detection: bool, excluded: string,
+}
+export struct GameProfileFields {
+    enabled: bool, name: string, target: int, path-match: bool, executable: string,
+    memory-mode: int, fn-lock: int, touchpad-lock: int, win-lock: int,
+}
+export struct GamePowerRow {
+    id: int, label: string, included: bool, editable: bool, value: int,
+    low: int, high: int, step: int, choices: [string], choice-index: int,
+}
+export struct GameFanPoint { value: int, low: int }
+export enum GameOption {
+    enabled, target, popup, popup-seconds, memory, standby, memory-percent,
+    fn-lock, touchpad-lock, win-lock, delay, battery-safe, pause-manual, game-store, gpu-detection,
+    profile-enabled, profile-target, path-match, profile-memory, profile-fn, profile-touchpad, profile-win,
+}
+export enum GameText { excluded, name, executable }
+export enum GameAction { apply, discard, preview, resume, discover, create, remove }
+
+export struct OverlayLive {
+    supported: bool, enabled: bool, visible: bool, drag-unlocked: bool, exclusive-fullscreen: bool,
+}
+export struct OverlayDraft {
+    game-only: bool, vertical: bool, font: int, anchor: int, x: int, y: int, opacity: int, refresh: int,
+    hotkey: bool, key-index: int,
+    clock: bool, fps: bool, one-percent-low: bool,
+    cpu-mhz: bool, cpu-percent: bool, cpu-celsius: bool, cpu-fan: bool,
+    gpu-mhz: bool, gpu-percent: bool, gpu-celsius: bool, gpu-power: bool, gpu-fan: bool, gpu-vram: bool,
+    memory-mhz: bool, memory-percent: bool,
+}
+export enum OverlayOption { game-only, vertical, font, anchor, x, y, opacity, refresh, hotkey, key-index }
+export enum OverlayMetric {
+    clock, fps, one-percent-low, cpu-mhz, cpu-percent, cpu-celsius, cpu-fan,
+    gpu-mhz, gpu-percent, gpu-celsius, gpu-power, gpu-fan, gpu-vram, memory-mhz, memory-percent,
+}
+
+export global Device {
+    in-out property <bool> overlay-detail: false;
+    in property <OverlayLive> overlay-live;
+    in property <OverlayDraft> overlay-draft;
+    in property <bool> overlay-loaded;
+    in property <bool> overlay-busy;
+    in property <bool> overlay-dirty;
+    in property <string> overlay-error;
+    out property <bool> overlay-editable: connected && overlay-live.supported && overlay-loaded;
+    callback overlay-option(OverlayOption, int);
+    callback overlay-metric(OverlayMetric, bool);
+    callback overlay-set-enabled(bool);
+    callback overlay-set-drag(bool);
+    callback overlay-reload(bool);
+
+    in-out property <bool> game-tab: true;
+    in property <GameLive> game-live;
+    in property <bool> game-loaded;
+    in property <bool> game-dirty;
+    in property <bool> game-stale;
+    in property <bool> game-busy;
+    in property <string> game-message;
+    in property <bool> game-error;
+    in property <GamePolicyFields> game-policy;
+    in property <GameProfileFields> game-profile;
+    in property <int> game-index: -1;
+    in property <[string]> game-profiles;
+    in property <[string]> game-discoveries;
+    in property <bool> game-discovered;
+    in property <bool> game-can-copy;
+    in property <[GamePowerRow]> game-power;
+    in property <[GameFanPoint]> game-fan-points;
+    in property <int> game-fan;
+    in property <int> game-default-fan;
+    out property <bool> game-editable: connected && game-live.supported && game-loaded && !game-busy;
+    callback game-option(GameOption, int);
+    callback game-text(GameText, string);
+    callback game-action(GameAction);
+    callback game-select(int);
+    callback game-import(int);
+    callback game-copy-custom(bool);
+    callback game-set-power(int, bool, int);
+    callback game-set-fan(bool, int);
+    callback game-set-fan-point(int, int);
+
+    in-out property <Page> page: Page.dashboard;
+    in property <bool> connected;
+    in property <bool> host-supported;
+    in property <[ConflictRow]> conflict-suites;
+    in property <bool> can-stop-all-conflicts;
+    in property <bool> conflict-warning;
+    in property <int> agent-autostart: -1;
+    in property <string> agent-autostart-blocker;
+    out property <bool> agent-autostart-can-toggle: agent-autostart == 1 || (agent-autostart == 0 && agent-autostart-blocker == "");
+    in property <bool> tray-available;
+    in property <bool> lenovo-startup-known;
+    in property <bool> lenovo-startup-can-pause;
+    in property <bool> lenovo-startup-can-resume;
+    in property <[Info]> lenovo-startup-items;
+    callback manage-lenovo-startup(bool);
+    callback refresh-host-settings();
+    callback stop-conflict-suite(int);
+    callback stop-all-conflicts();
+    callback set-agent-autostart(bool);
+    in property <bool> mock;
+    in property <bool> writable;
+    in-out property <bool> busy;
+    in property <string> model: "Legion Rust";
+    in property <string> identity;
+    in property <string> warning;
+    in-out property <string> error;
+    in-out property <string> notice;
+    in property <int> mode: -1;
+    in property <[int]> modes;
+    in property <bool> custom-mode;
+    in property <[PowerControl]> limits;
+    in property <[Curve]> fans;
+    in property <string> custom-warning;
+    in property <bool> has-power-limits;
+    in property <bool> has-thermal-limits;
+    in property <int> fan-full-speed: -1;
+    in property <[int]> fan-committed;
+    in property <[int]> fan-draft;
+    in property <string> fan-plot;
+    in property <bool> fan-dirty;
+    in property <int> graphics: -1;
+    in property <[Choice]> graphics-modes;
+    in property <bool> graphics-reboot;
+    in property <string> panel-name;
+    in property <bool> hdr-supported;
+    in property <bool> hdr;
+    in property <bool> overdrive-supported;
+    in property <bool> overdrive;
+    in property <string> gpu-state;
+    in property <[Info]> gpu-processes;
+    in property <bool> gpu-processes-known;
+    in property <bool> gpu-can-restart;
+    in property <[int]> screen-levels;
+    in property <int> screen-level-index;
+    callback set-hdr(bool);
+    callback set-overdrive(bool);
+    callback restart-gpu();
+    callback set-screen-level(int);
+    in property <int> refresh;
+    in property <int> screen-brightness: -1;
+    out property <bool> display-visible: graphics >= 0 || refresh > 0 || screen-brightness >= 0 || hdr-supported || overdrive-supported;
+    in property <[Choice]> rates;
+    in property <bool> conservation-supported;
+    in property <[Info]> battery-readings;
+    out property <bool> battery-visible: battery-readings.length > 0 || conservation-supported || rapid-supported
+        || always-on-usb >= 0 || night-charge-supported || flip-to-start-supported || instant-boot >= 0;
+    in property <int> always-on-usb: -1;
+    in property <bool> night-charge-supported;
+    in property <bool> night-charge;
+    in property <bool> flip-to-start-supported;
+    in property <bool> flip-to-start;
+    in property <int> instant-boot: -1;
+    in property <bool> conservation;
+    in property <bool> rapid-supported;
+    in property <bool> rapid;
+    in property <bool> presets-supported;
+    in property <[string]> power-presets;
+    in property <int> keyboard;
+    in property <bool> logo-supported;
+    in property <bool> logo-enabled;
+    in property <int> fn-lock: -1;
+    in property <int> win-key-lock: -1;
+    in property <int> touchpad-lock: -1;
+    in property <bool> touchpad-firmware-lock;
+    out property <bool> peripheral-locks-visible: fn-lock >= 0 || win-key-lock >= 0 || touchpad-lock >= 0;
+    out property <bool> keyboard-visible: keyboard > 0 || logo-supported || peripheral-locks-visible;
+    callback set-fn-lock(bool);
+    callback set-win-key-lock(bool);
+    callback set-touchpad-lock(bool);
+    callback set-logo(bool);
+    in property <int> brightness: -1;
+    in property <int> white-keyboard-max-level;
+    in property <[string]> keyboard-zones: ["", "", "", ""];
+    in property <Metric> cpu-metric;
+    in property <Metric> gpu-metric;
+    in property <Metric> memory-metric;
+    in property <string> fan1-rpm: "—";
+    in property <string> fan2-rpm: "—";
+    in property <[Info]> drivers;
+    in property <[string]> quirks;
+    in property <[PluginRow]> plugins;
+    in property <[string]> plugin-log;
+    in property <bool> plugins-configured;
+    in-out property <int> theme-mode;
+    in property <bool> autostart;
+    in property <bool> automation-supported;
+    in property <bool> automation-dirty;
+    in property <[RuleRow]> rules;
+    in property <int> rule-index: -1;
+    in property <RuleFields> rule-fields;
+    in property <[string]> rule-actions;
+    in property <[string]> action-options;
+    callback set-mode(int);
+    callback set-conservation(bool);
+    callback set-rapid(bool);
+    callback set-always-on-usb(int);
+    callback set-night-charge(bool);
+    callback set-flip-to-start(bool);
+    callback set-instant-boot(int);
+    callback save-preset(string);
+    callback apply-preset(string);
+    callback delete-preset(string);
+    callback set-refresh(int);
+    callback set-graphics(int);
+    callback set-power(int, int);
+    callback edit-fan-point(int, int);
+    callback apply-fan-table();
+    callback reset-fan-table();
+    callback toggle-fan-full-speed(bool);
+    callback set-brightness(int);
+    callback set-zones(string, string, string, string);
+    callback set-theme(int);
+    callback export-report();
+    callback reload-plugins();
+    callback toggle-plugin(string, bool);
+    callback open-services();
+    callback set-autostart(bool);
+    callback select-rule(int);
+    callback new-rule();
+    callback toggle-rule(int);
+    callback move-rule(int, int);
+    callback delete-rule(int);
+    callback update-trigger(int, string, int, int);
+    callback add-rule-action(int);
+    callback move-rule-action(int, int);
+    callback delete-rule-action(int);
+    callback apply-automation();
+    callback discard-automation();
+    callback export-automation();
+}

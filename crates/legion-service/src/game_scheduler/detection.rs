@@ -1,0 +1,337 @@
+//! Windows data sources for the scheduler. The Agent decides when to poll in WP-G4.
+use std::io;
+
+use legion_common::game_scheduler::{
+    DiscoveredGame, GameMatchTarget, GameSchedulerConfig, GameSource,
+};
+use legion_hal::backends::{
+    game_store::{self, GameStoreCache},
+    gpu,
+    processes::{self, MatchIndex, ProcessInfo},
+};
+
+use super::GameObservation;
+
+#[derive(Default)]
+pub struct GameDetector {
+    store: GameStoreCache,
+}
+
+pub struct Detection {
+    pub games: Vec<GameObservation>,
+    pub foreground_pid: Option<u32>,
+}
+
+impl GameDetector {
+    pub fn config_changed(&mut self) {
+        self.store.invalidate();
+    }
+
+    pub fn discover_games(&mut self, include_steam: bool) -> io::Result<Vec<DiscoveredGame>> {
+        let windows = self.store.refresh();
+        if !include_steam {
+            return windows.map(<[DiscoveredGame]>::to_vec);
+        }
+        let mut games = match game_store::discover_steam_games() {
+            Ok(games) => games,
+            Err(error) => {
+                tracing::debug!(%error, "Steam game catalog unavailable");
+                return windows.map(<[DiscoveredGame]>::to_vec);
+            }
+        };
+        let windows = match windows {
+            Ok(windows) => windows,
+            Err(error) if games.is_empty() => return Err(error),
+            Err(error) => {
+                tracing::debug!(%error, "Windows game catalog unavailable");
+                return Ok(games);
+            }
+        };
+        let steam_paths: std::collections::HashSet<_> = games
+            .iter()
+            .filter_map(|game| game.full_path.clone())
+            .collect();
+        games.extend(
+            windows
+                .iter()
+                .filter(|game| {
+                    !game
+                        .full_path
+                        .as_ref()
+                        .is_some_and(|path| steam_paths.contains(path))
+                })
+                .cloned(),
+        );
+        Ok(games)
+    }
+
+    /// This is a blocking, read-only pass. Run it from the caller's blocking worker.
+    pub fn poll(&mut self, config: &GameSchedulerConfig) -> io::Result<Detection> {
+        if !config.enabled {
+            return Ok(Detection {
+                games: Vec::new(),
+                foreground_pid: None,
+            });
+        }
+        if config.detection.use_game_config_store
+            && let Err(error) = self.store.refresh()
+        {
+            tracing::debug!(%error, "using the last available GameConfigStore index");
+        }
+        let catalog = if config.detection.use_game_config_store {
+            self.store.cached()
+        } else {
+            &[]
+        };
+        let mut index = MatchIndex::default();
+        index
+            .executables
+            .extend(catalog.iter().map(|game| game.executable.to_lowercase()));
+        for profile in config.profiles.iter().filter(|profile| profile.enabled) {
+            let name = match &profile.match_target {
+                GameMatchTarget::Executable(name) => name,
+                GameMatchTarget::FullPath(path) => path.rsplit(['\\', '/']).next().unwrap_or(path),
+            };
+            index.executables.insert(name.to_lowercase());
+        }
+        if config.detection.use_discrete_gpu_processes {
+            index.pids.extend(
+                gpu::active_processes_without_wake()
+                    .into_iter()
+                    .flatten()
+                    .map(|p| p.pid),
+            );
+        }
+        let windows = if index.pids.is_empty() {
+            None
+        } else {
+            game_store::windows_directory().ok()
+        };
+        let candidates = processes::enumerate_matching(&index)?;
+        let games: Vec<_> = candidates
+            .into_iter()
+            .filter_map(|process| classify(config, catalog, &index, windows.as_deref(), process))
+            .collect();
+        let distinct: std::collections::BTreeSet<_> = games
+            .iter()
+            .map(|entry| {
+                entry
+                    .game
+                    .full_path
+                    .as_deref()
+                    .unwrap_or(&entry.game.executable)
+            })
+            .collect();
+        let foreground_pid = (distinct.len() > 1)
+            .then(processes::foreground_pid)
+            .flatten();
+        Ok(Detection {
+            games,
+            foreground_pid,
+        })
+    }
+}
+
+fn classify(
+    config: &GameSchedulerConfig,
+    catalog: &[DiscoveredGame],
+    index: &MatchIndex,
+    windows: Option<&str>,
+    process: ProcessInfo,
+) -> Option<GameObservation> {
+    let exe = process.exe_name;
+    if config
+        .excluded_executables
+        .iter()
+        .any(|name| name.to_lowercase() == exe)
+    {
+        return None;
+    }
+    let full_path = process
+        .full_path
+        .as_ref()
+        .and_then(|path| game_store::normalize_process_path(&path.to_string_lossy()));
+    let explicit = config
+        .profiles
+        .iter()
+        .filter(|profile| profile.match_target.matches(&exe, full_path.as_deref()))
+        .min_by_key(|profile| matches!(profile.match_target, GameMatchTarget::Executable(_)));
+    let (source, display_name) = if let Some(profile) = explicit {
+        if !profile.enabled {
+            return None;
+        } // An explicit opt-out wins over automatic sources.
+        (GameSource::Profile, profile.name.clone())
+    } else if let Some(game) = catalog
+        .iter()
+        .find(|game| full_path.is_some() && game.full_path == full_path)
+    {
+        (GameSource::GameConfigStore, game.display_name.clone())
+    } else if index.pids.contains(&process.pid)
+        && windows
+            .zip(full_path.as_deref())
+            .is_some_and(|(windows, path)| game_store::eligible_path(path, windows).is_some())
+        && !gpu_excluded(&exe)
+    {
+        (
+            GameSource::DiscreteGpu,
+            game_store::stem_display_name(process.full_path.as_deref(), &exe),
+        )
+    } else {
+        return None;
+    };
+    Some(GameObservation {
+        pid: process.pid,
+        game: DiscoveredGame {
+            display_name,
+            executable: exe,
+            full_path,
+            source,
+        },
+    })
+}
+
+fn gpu_excluded(exe: &str) -> bool {
+    legion_hal::backends::memory::protected_executable(exe)
+        || matches!(
+            exe,
+            "obs64.exe"
+                | "obs32.exe"
+                | "chrome.exe"
+                | "msedge.exe"
+                | "firefox.exe"
+                | "brave.exe"
+                | "opera.exe"
+                | "discord.exe"
+                | "steam.exe"
+                | "steamwebhelper.exe"
+                | "epicgameslauncher.exe"
+                | "epicwebhelper.exe"
+                | "wallpaper32.exe"
+                | "wallpaper64.exe"
+                | "blender.exe"
+                | "code.exe"
+                | "ms-teams.exe"
+                | "textinputhost.exe"
+                | "searchhost.exe"
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use legion_common::game_scheduler::{GameProfile, GameProfileOverride};
+
+    fn process(name: &str, path: Option<&str>) -> ProcessInfo {
+        ProcessInfo {
+            pid: 42,
+            exe_name: name.into(),
+            full_path: path.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn store_requires_full_path_and_gpu_excludes_background_renderers() {
+        let config = GameSchedulerConfig::default();
+        let catalog = [DiscoveredGame {
+            display_name: "Game".into(),
+            executable: "game.exe".into(),
+            full_path: Some(r"c:\games\game.exe".into()),
+            source: GameSource::GameConfigStore,
+        }];
+        let index = MatchIndex::default();
+        assert!(
+            classify(
+                &config,
+                &catalog,
+                &index,
+                Some(r"c:\windows"),
+                process("game.exe", None)
+            )
+            .is_none()
+        );
+        assert!(
+            classify(
+                &config,
+                &catalog,
+                &index,
+                Some(r"c:\windows"),
+                process("game.exe", Some(r"D:\Apps\game.exe"))
+            )
+            .is_none()
+        );
+        let hit = classify(
+            &config,
+            &catalog,
+            &index,
+            Some(r"c:\windows"),
+            process("game.exe", Some(r"C:\Games\GAME.EXE")),
+        )
+        .unwrap();
+        assert_eq!(hit.game.source, GameSource::GameConfigStore);
+        let index = MatchIndex {
+            pids: [42].into(),
+            ..Default::default()
+        };
+        assert!(
+            classify(
+                &config,
+                &[],
+                &index,
+                Some(r"c:\windows"),
+                process("obs64.exe", Some(r"C:\Apps\obs64.exe"))
+            )
+            .is_none()
+        );
+        let hit = classify(
+            &config,
+            &[],
+            &index,
+            Some(r"c:\windows"),
+            process("game.exe", Some(r"C:\Games\game.exe")),
+        )
+        .unwrap();
+        assert_eq!(hit.game.source, GameSource::DiscreteGpu);
+    }
+
+    #[test]
+    fn full_path_profile_overrides_basename_and_can_opt_out() {
+        let build = |id: &str, enabled, match_target| GameProfile {
+            id: id.into(),
+            name: id.into(),
+            enabled,
+            match_target,
+            overrides: GameProfileOverride::default(),
+        };
+        let config = GameSchedulerConfig {
+            profiles: vec![
+                build("base", true, GameMatchTarget::Executable("game.exe".into())),
+                build(
+                    "excluded",
+                    false,
+                    GameMatchTarget::FullPath(r"C:\Games\game.exe".into()),
+                ),
+            ],
+            ..Default::default()
+        };
+        let index = MatchIndex::default();
+        assert!(
+            classify(
+                &config,
+                &[],
+                &index,
+                Some(r"c:\windows"),
+                process("game.exe", Some(r"C:\Games\game.exe"))
+            )
+            .is_none()
+        );
+        let hit = classify(
+            &config,
+            &[],
+            &index,
+            Some(r"c:\windows"),
+            process("game.exe", Some(r"D:\Game\game.exe")),
+        )
+        .unwrap();
+        assert_eq!(hit.game.source, GameSource::Profile);
+    }
+}

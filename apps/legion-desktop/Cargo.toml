@@ -1,0 +1,12 @@
+[package]
+name = "legion-desktop"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "LegionUI"
+path = "src/main.rs"
+
+[target.'cfg(windows)'.dependencies]
+legion-ui.workspace = true

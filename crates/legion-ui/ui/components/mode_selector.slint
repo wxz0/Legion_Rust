@@ -1,0 +1,30 @@
+import { Device } from "../model.slint";
+import { Theme } from "../theme/tokens.slint";
+import { Panel, Detail, Action } from "controls.slint";
+
+global Modes {
+public pure function mode-name(mode: int) -> string {
+    return mode == 0 ? "安静" : mode == 1 ? "均衡" : mode == 2 ? "野兽" : mode == 3 ? "自定义" : "未知";
+}
+public pure function mode-color(mode: int) -> color {
+    return mode == 0 ? Theme.quiet : mode == 1 ? Theme.balanced : mode == 2 ? Theme.performance : mode == 3 ? Theme.custom : Theme.muted;
+}
+}
+export component ModeSelector inherits Panel {
+    HorizontalLayout {
+        padding: 16px; spacing: Theme.gap;
+        VerticalLayout {
+            spacing: 4px; horizontal-stretch: 1;
+            Detail { text: "性能模式"; }
+            Text { text: Modes.mode-name(Device.mode); color: Modes.mode-color(Device.mode); font-size: 21px; font-weight: 700; }
+        }
+        HorizontalLayout {
+            spacing: 6px; alignment: end;
+            for mode in Device.modes: Action {
+                label: Modes.mode-name(mode); selected: Device.mode == mode; tint: Modes.mode-color(mode);
+                enabled: Device.connected && Device.writable && !Device.busy;
+                activated => { if (Device.mode != mode) { Device.set-mode(mode); } }
+            }
+        }
+    }
+}

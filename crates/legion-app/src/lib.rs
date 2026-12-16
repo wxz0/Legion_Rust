@@ -1,0 +1,189 @@
+#![cfg(windows)]
+
+pub mod config;
+pub mod diagnose;
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use legion_common::game_scheduler::{DiscoveredGame, GameSchedulerConfig, MemoryCleanupMode};
+use legion_common::overlay::OverlayConfig;
+use legion_common::{AdvancedAction, AutomationRule, PerformanceMode, PowerSetting, Snapshot};
+pub use legion_ipc::IpcError;
+use legion_ipc::{Endpoint, Subscription};
+pub use legion_protocol::ApiError;
+use legion_protocol::{Call, Outcome};
+
+pub struct Client {
+    endpoint: Endpoint,
+    sequence: AtomicU64,
+}
+
+impl Client {
+    pub fn new(mock: bool) -> Result<Self, IpcError> {
+        Ok(Self {
+            endpoint: Endpoint::current(mock)?,
+            sequence: AtomicU64::new(1),
+        })
+    }
+
+    pub async fn snapshot(&self) -> Result<Snapshot, IpcError> {
+        self.request(Call::GetState).await
+    }
+
+    pub async fn refresh_host_settings(&self) -> Result<Snapshot, IpcError> {
+        self.request(Call::RefreshHostSettings).await
+    }
+    pub async fn manage_conflict_suite(
+        &self,
+        suite: legion_common::ConflictSuite,
+        disable: bool,
+    ) -> Result<Snapshot, IpcError> {
+        self.request(Call::ManageConflictSuite { suite, disable })
+            .await
+    }
+    pub async fn manage_lenovo_startup(&self, pause: bool) -> Result<Snapshot, IpcError> {
+        self.request(Call::ManageLenovoStartup { pause }).await
+    }
+    pub async fn set_agent_autostart(&self, enabled: bool) -> Result<Snapshot, IpcError> {
+        self.request(Call::SetAgentAutostart { enabled }).await
+    }
+
+    pub async fn set_performance(&self, mode: PerformanceMode) -> Result<Snapshot, IpcError> {
+        self.request(Call::SetPerformance { mode }).await
+    }
+
+    pub async fn set_battery_conservation(&self, enabled: bool) -> Result<Snapshot, IpcError> {
+        self.request(Call::SetBatteryConservation { enabled }).await
+    }
+
+    pub async fn apply(&self, action: AdvancedAction) -> Result<Snapshot, IpcError> {
+        self.request(Call::Apply(action)).await
+    }
+
+    pub async fn reload_plugins(&self) -> Result<Snapshot, IpcError> {
+        self.request(Call::ReloadPlugins).await
+    }
+
+    pub async fn replace_automation(
+        &self,
+        revision: u32,
+        rules: Vec<AutomationRule>,
+    ) -> Result<Snapshot, IpcError> {
+        self.request(Call::ReplaceAutomation { revision, rules })
+            .await
+    }
+
+    pub async fn apply_power_preset(
+        &self,
+        limits: Vec<PowerSetting>,
+    ) -> Result<Snapshot, IpcError> {
+        self.request(Call::ApplyPowerPreset { limits }).await
+    }
+
+    pub async fn set_plugin_enabled(
+        &self,
+        id: String,
+        enabled: bool,
+    ) -> Result<Snapshot, IpcError> {
+        self.request(Call::SetPluginEnabled { id, enabled }).await
+    }
+
+    // Calling again after a disconnect always retrieves a fresh snapshot first.
+    pub async fn subscribe(&self) -> Result<(Snapshot, Subscription), IpcError> {
+        legion_ipc::subscribe(&self.endpoint, self.next_id()).await
+    }
+
+    pub async fn subscribe_with_gpu(
+        &self,
+        poll_gpu: bool,
+    ) -> Result<(Snapshot, Subscription), IpcError> {
+        legion_ipc::subscribe_with_gpu(&self.endpoint, self.next_id(), poll_gpu).await
+    }
+
+    pub async fn game_scheduler_config(&self) -> Result<GameSchedulerConfig, IpcError> {
+        match legion_ipc::request_outcome(
+            &self.endpoint,
+            self.next_id(),
+            Call::GameSchedulerGetConfig,
+        )
+        .await?
+        {
+            Outcome::GameSchedulerConfig(config) => Ok(*config),
+            _ => Err(IpcError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn replace_game_scheduler_config(
+        &self,
+        revision: u32,
+        config: GameSchedulerConfig,
+    ) -> Result<Snapshot, IpcError> {
+        self.request(Call::GameSchedulerReplaceConfig {
+            revision,
+            config: Box::new(config),
+        })
+        .await
+    }
+
+    pub async fn pause_game_scheduler(&self, paused: bool) -> Result<Snapshot, IpcError> {
+        self.request(Call::GameSchedulerSetPaused { paused }).await
+    }
+
+    pub async fn discover_games(&self) -> Result<Vec<DiscoveredGame>, IpcError> {
+        match legion_ipc::request_outcome(
+            &self.endpoint,
+            self.next_id(),
+            Call::GameSchedulerDiscoverGames,
+        )
+        .await?
+        {
+            Outcome::DiscoveredGames(games) => Ok(games),
+            _ => Err(IpcError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn test_game_popup(&self) -> Result<Snapshot, IpcError> {
+        self.request(Call::GameSchedulerTestPopup).await
+    }
+
+    pub async fn clean_game_memory(&self, mode: MemoryCleanupMode) -> Result<Snapshot, IpcError> {
+        self.request(Call::GameSchedulerCleanMemory { mode }).await
+    }
+
+    pub async fn overlay_config(&self) -> Result<OverlayConfig, IpcError> {
+        match legion_ipc::request_outcome(&self.endpoint, self.next_id(), Call::OverlayGetConfig)
+            .await?
+        {
+            Outcome::OverlayConfig(config) => Ok(*config),
+            _ => Err(IpcError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn replace_overlay_config(
+        &self,
+        revision: u32,
+        config: OverlayConfig,
+    ) -> Result<Snapshot, IpcError> {
+        self.request(Call::OverlayReplaceConfig {
+            revision,
+            config: Box::new(config),
+        })
+        .await
+    }
+
+    pub async fn set_overlay_enabled(&self, enabled: bool) -> Result<Snapshot, IpcError> {
+        self.request(Call::OverlaySetEnabled { enabled }).await
+    }
+
+    pub async fn set_overlay_drag_mode(&self, unlocked: bool) -> Result<Snapshot, IpcError> {
+        self.request(Call::OverlaySetDragMode { unlocked }).await
+    }
+
+    async fn request(&self, call: Call) -> Result<Snapshot, IpcError> {
+        legion_ipc::request(&self.endpoint, self.next_id(), call).await
+    }
+
+    fn next_id(&self) -> u64 {
+        self.sequence.fetch_add(1, Ordering::Relaxed)
+    }
+}

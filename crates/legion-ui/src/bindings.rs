@@ -1,0 +1,768 @@
+use std::{fmt::Write, rc::Rc};
+
+use legion_common::game_scheduler::{GameSchedulerPhase, GameSchedulerStatus};
+use legion_common::{
+    AlwaysOnUsbMode, BatteryHealth, DriverStatus, GraphicsMode, InstantBootMode, KeyboardKind,
+    PerformanceMode, PowerLimit, Snapshot, Telemetry,
+};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
+
+use crate::{
+    AppWindow, Choice, Curve, Device, GameLive, Info, Metric, Page, PluginRow, PowerControl,
+};
+
+#[derive(Default)]
+pub struct ViewState {
+    pub latest: Option<Snapshot>,
+    pub editor: crate::editor::Editor,
+    pub(crate) game_editor: crate::game_scheduler_editor::Editor,
+    pub(crate) overlay_editor: crate::overlay_editor::Editor,
+}
+
+impl ViewState {
+    pub fn update(&mut self, window: &AppWindow, snapshot: Snapshot) {
+        let previous = self.latest.as_ref();
+        let device = window.global::<Device>();
+        if !device.get_connected() || previous.is_none_or(|old| old.telemetry != snapshot.telemetry)
+        {
+            show_dashboard(&device, snapshot.telemetry);
+        }
+        let game_status = crate::game_scheduler_editor::status(&snapshot);
+        if !device.get_connected()
+            || previous.and_then(crate::game_scheduler_editor::status) != game_status
+        {
+            show_game_status(&device, game_status);
+        }
+        if previous.is_none_or(|old| old.advanced.custom_power != snapshot.advanced.custom_power) {
+            self.game_editor
+                .render(&device, snapshot.advanced.custom_power.as_ref());
+        }
+        device.set_connected(true);
+        self.overlay_editor
+            .observe(&device, crate::overlay_editor::status(&snapshot));
+        device.set_mock(snapshot.mock);
+        device.set_writable(snapshot.conflicts.as_ref().is_some_and(Vec::is_empty));
+        if previous.is_none_or(|old| old.conflicts != snapshot.conflicts) {
+            let (warning, conflict_warning) = match &snapshot.conflicts {
+                Some(names) if names.is_empty() => (String::new(), false),
+                Some(_) => (
+                    "检测到联想官方软件正在运行，暂无法修改硬件设置。".into(),
+                    true,
+                ),
+                None => (
+                    "无法检查联想官方软件状态，暂无法修改硬件设置。".into(),
+                    true,
+                ),
+            };
+            device.set_warning(warning.into());
+            device.set_conflict_warning(conflict_warning);
+        }
+        if previous.is_none_or(|old| old.machine != snapshot.machine) {
+            let machine = snapshot.machine.as_ref();
+            device.set_model(
+                machine
+                    .and_then(|m| m.model.as_deref())
+                    .unwrap_or(if snapshot.mock {
+                        "Legion 模拟设备"
+                    } else {
+                        "Legion Rust"
+                    })
+                    .into(),
+            );
+            let identity = machine.map_or_else(String::new, |m| {
+                [
+                    m.machine_type.clone(),
+                    m.bios_version
+                        .as_ref()
+                        .map(|bios| format!("BIOS {}", bios.raw)),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join("   ·   ")
+            });
+            device.set_identity(identity.into());
+            device.set_drivers(model(machine.into_iter().flat_map(|m| {
+                [
+                    Info {
+                        label: "联想控制驱动 (WMI)".into(),
+                        value: driver_label(m.drivers.lenovo_wmi).into(),
+                    },
+                    Info {
+                        label: "电源驱动 (EnergyDrv)".into(),
+                        value: driver_label(m.drivers.energy_drv).into(),
+                    },
+                ]
+            })));
+            device.set_quirks(model(
+                machine
+                    .into_iter()
+                    .flat_map(|m| m.applied_quirks.iter().map(|v| v.as_str().into())),
+            ));
+        }
+
+        let custom = snapshot.advanced.custom_power.as_ref();
+        let tuning_warning = snapshot
+            .advanced
+            .custom_power_conflicts
+            .as_ref()
+            .filter(|names| !names.is_empty());
+        device.set_custom_warning(
+            tuning_warning
+                .map(|_| "联想官方软件正在运行，请先前往「设置与诊断」关闭。")
+                .unwrap_or_default()
+                .into(),
+        );
+        let adjustable =
+            custom.filter(|power| !power.limits.is_empty() || power.fan_full_speed.is_some());
+        let active = snapshot
+            .performance_mode
+            .map(mode_index)
+            .or_else(|| custom.filter(|power| power.active).map(|_| 3));
+        device.set_mode(active.unwrap_or(-1));
+        if previous.is_none_or(|old| {
+            old.performance_modes != snapshot.performance_modes
+                || old
+                    .advanced
+                    .custom_power
+                    .as_ref()
+                    .is_some_and(|power| !power.limits.is_empty() || power.fan_full_speed.is_some())
+                    != adjustable.is_some()
+        }) {
+            device.set_modes(model(
+                snapshot
+                    .performance_modes
+                    .iter()
+                    .copied()
+                    .map(mode_index)
+                    .chain(adjustable.map(|_| 3)),
+            ));
+        }
+        device.set_custom_mode(custom.is_some());
+        if previous.is_none_or(|old| old.advanced.custom_power != snapshot.advanced.custom_power) {
+            device.set_limits(model(custom.into_iter().flat_map(|power| {
+                power.limits.iter().map(|value| {
+                    let id = PowerLimit::ALL
+                        .iter()
+                        .position(|&key| key == value.limit)
+                        .expect("known limit") as i32;
+                    PowerControl {
+                        name: value.limit.label().into(),
+                        unit: value.limit.unit().into(),
+                        thermal: value.limit.is_temperature(),
+                        choices: model(value.steps.iter().map(|&step| step as i32)),
+                        choice_index: value
+                            .steps
+                            .iter()
+                            .position(|&step| step == value.watts)
+                            .unwrap_or_default() as i32,
+                        id,
+                        watts: value.watts as i32,
+                        low: value.min_watts as i32,
+                        high: value.max_watts as i32,
+                        step: value.step_watts as i32,
+                    }
+                })
+            })));
+            device.set_fans(model(custom.into_iter().flat_map(|power| {
+                power.firmware_fans.iter().filter_map(|fan| {
+                    let n = fan.temperatures.len().min(fan.speeds.len());
+                    if n < 2 {
+                        return None;
+                    }
+                    let low = i32::from(fan.min_speed);
+                    let range = (i32::from(fan.max_speed) - low).max(1);
+                    let points = (0..n)
+                        .map(|index| {
+                            format!("{}° / {}", fan.temperatures[index], fan.speeds[index])
+                        })
+                        .collect::<Vec<_>>()
+                        .join("   ");
+                    let mut plot = String::new();
+                    for (index, speed) in fan.speeds[..n].iter().enumerate() {
+                        let x = index * 100 / (n - 1);
+                        let y = 100 - (i32::from(*speed) - low).clamp(0, range) * 100 / range;
+                        let _ = write!(plot, "{}{x} {y} ", if index == 0 { 'M' } else { 'L' });
+                    }
+                    Some(Curve {
+                        label: format!("风扇 {} · {} 个温度点", fan.fan, n).into(),
+                        plot: plot.into(),
+                        points: points.into(),
+                    })
+                })
+            })));
+        }
+
+        let fan_speed = custom.and_then(|power| power.fan_full_speed);
+        device.set_fan_full_speed(fan_speed.map_or(-1, i32::from));
+        let fan_table = custom.and_then(|power| power.fan_table);
+        let old_table = previous
+            .and_then(|old| old.advanced.custom_power.as_ref())
+            .and_then(|power| power.fan_table);
+        if previous.is_none()
+            || old_table != fan_table
+            || (active != Some(3) && device.get_fan_dirty())
+        {
+            device.set_fan_committed(model(fan_table.into_iter().flatten().map(i32::from)));
+            set_fan_draft(&device, fan_table);
+        }
+        let limits = custom.into_iter().flat_map(|power| &power.limits);
+        device.set_has_power_limits(limits.clone().any(|value| !value.limit.is_temperature()));
+        device.set_has_thermal_limits(limits.clone().any(|value| value.limit.is_temperature()));
+
+        let advanced = &snapshot.advanced;
+        device.set_graphics(
+            advanced
+                .graphics
+                .map_or(-1, |mode| graphics_choice(mode).value),
+        );
+        if previous.is_none_or(|old| {
+            old.advanced.graphics_modes != advanced.graphics_modes
+                || old.advanced.graphics != advanced.graphics
+        }) {
+            let modes = if advanced.graphics_modes.is_empty() && advanced.graphics.is_some() {
+                &[GraphicsMode::Hybrid, GraphicsMode::Discrete][..]
+            } else {
+                &advanced.graphics_modes
+            };
+            device.set_graphics_modes(model(modes.iter().copied().map(graphics_choice)));
+        }
+        device.set_graphics_reboot(advanced.graphics_requires_reboot);
+        device.set_panel_name(advanced.panel.as_deref().unwrap_or_default().into());
+        device.set_hdr_supported(advanced.hdr.is_some());
+        device.set_hdr(advanced.hdr.unwrap_or(false));
+        device.set_overdrive_supported(advanced.overdrive.is_some());
+        device.set_overdrive(advanced.overdrive.unwrap_or(false));
+        if previous.is_none_or(|old| old.advanced.discrete_gpu != advanced.discrete_gpu) {
+            use legion_common::GpuRuntimeState::*;
+            let gpu = advanced.discrete_gpu.as_ref();
+            device.set_gpu_state(
+                match gpu.map(|gpu| gpu.state) {
+                    Some(MonitorConnected) => "独显连接显示器",
+                    Some(Active) => "独显活跃",
+                    Some(Inactive) => "独显空闲",
+                    Some(PoweredOff) => "独显已休眠",
+                    Some(Unavailable) => "无法安全读取独显状态",
+                    None => "",
+                }
+                .into(),
+            );
+            let processes = gpu.and_then(|gpu| gpu.processes.as_ref());
+            device.set_gpu_processes_known(processes.is_some());
+            device.set_gpu_processes(model(
+                processes
+                    .into_iter()
+                    .flatten()
+                    .map(|proc| info(&proc.name, Some(proc.pid), "PID")),
+            ));
+        }
+        device.set_gpu_can_restart(
+            advanced.gpu_restart_supported
+                && !advanced.graphics_requires_reboot
+                && matches!(
+                    advanced.graphics,
+                    Some(GraphicsMode::Hybrid | GraphicsMode::HybridAuto)
+                )
+                && advanced.discrete_gpu.as_ref().is_some_and(|gpu| {
+                    matches!(
+                        gpu.state,
+                        legion_common::GpuRuntimeState::Active
+                            | legion_common::GpuRuntimeState::Inactive
+                    )
+                }),
+        );
+        if previous.is_none_or(|old| old.advanced.display != snapshot.advanced.display) {
+            let display = snapshot.advanced.display.as_ref();
+            device.set_refresh(display.map_or(0, |display| display.refresh_hz as i32));
+            device.set_rates(model(display.into_iter().flat_map(|display| {
+                display.rates_hz.iter().map(|hz| Choice {
+                    label: format!("{hz} Hz").into(),
+                    value: *hz as i32,
+                })
+            })));
+        }
+        device.set_screen_brightness(
+            snapshot
+                .advanced
+                .screen_brightness
+                .as_ref()
+                .map_or(-1, |screen| i32::from(screen.percent)),
+        );
+        if previous.is_none_or(|old| old.advanced.screen_brightness != advanced.screen_brightness) {
+            let screen = advanced.screen_brightness.as_ref();
+            device.set_screen_levels(model(
+                screen
+                    .into_iter()
+                    .flat_map(|screen| screen.levels.iter().copied().map(i32::from)),
+            ));
+            let index = screen.and_then(|screen| {
+                screen
+                    .levels
+                    .iter()
+                    .position(|level| *level == screen.percent)
+            });
+            device.set_screen_level_index(index.map_or(0, |index| index as i32));
+        }
+        device.set_conservation_supported(snapshot.battery_conservation.is_some());
+        if previous
+            .is_none_or(|old| old.advanced.battery_health != snapshot.advanced.battery_health)
+        {
+            device.set_battery_readings(model(
+                snapshot
+                    .advanced
+                    .battery_health
+                    .as_ref()
+                    .into_iter()
+                    .flat_map(battery_rows),
+            ));
+        }
+        device.set_conservation(snapshot.battery_conservation.unwrap_or(false));
+        device.set_rapid_supported(snapshot.advanced.rapid_charge.is_some());
+        device.set_rapid(snapshot.advanced.rapid_charge.unwrap_or(false));
+        device.set_always_on_usb(match snapshot.advanced.always_on_usb {
+            None => -1,
+            Some(AlwaysOnUsbMode::Off) => 0,
+            Some(AlwaysOnUsbMode::OnWhenSleeping) => 1,
+            Some(AlwaysOnUsbMode::OnAlways) => 2,
+        });
+        device.set_night_charge_supported(snapshot.advanced.battery_night_charge.is_some());
+        device.set_night_charge(snapshot.advanced.battery_night_charge.unwrap_or(false));
+        device.set_flip_to_start_supported(snapshot.advanced.flip_to_start.is_some());
+        device.set_flip_to_start(snapshot.advanced.flip_to_start.unwrap_or(false));
+        device.set_instant_boot(match snapshot.advanced.instant_boot {
+            None => -1,
+            Some(InstantBootMode::Off) => 0,
+            Some(InstantBootMode::AcAdapter) => 1,
+            Some(InstantBootMode::UsbPowerDelivery) => 2,
+            Some(InstantBootMode::AcAdapterAndUsbPowerDelivery) => 3,
+        });
+        let preset_target = crate::presets::target(&snapshot);
+        if previous.and_then(crate::presets::target) != preset_target {
+            crate::presets::refresh(&device, preset_target.as_deref());
+        }
+        device.set_fn_lock(snapshot.advanced.fn_lock.map_or(-1, i32::from));
+        device.set_win_key_lock(snapshot.advanced.win_key_lock.map_or(-1, i32::from));
+        device.set_touchpad_lock(snapshot.advanced.touchpad_lock.map_or(-1, i32::from));
+        device.set_touchpad_firmware_lock(
+            snapshot.advanced.touchpad_lock_backend
+                == Some(legion_common::FeatureBackend::LenovoWmi),
+        );
+        let host = snapshot
+            .extensions
+            .as_ref()
+            .and_then(|ext| ext.host_settings.as_ref());
+        if host
+            != previous
+                .and_then(|old| old.extensions.as_ref())
+                .and_then(|ext| ext.host_settings.as_ref())
+        {
+            device.set_host_supported(host.is_some());
+            let startup = host.and_then(|host| host.lenovo_startup.as_ref());
+            device.set_lenovo_startup_known(startup.is_some());
+            let startup = startup.map(Vec::as_slice).unwrap_or_default();
+            device.set_lenovo_startup_can_pause(startup.iter().any(|item| item.enabled));
+            device.set_lenovo_startup_can_resume(startup.iter().any(|item| item.paused_by_us));
+            let items = startup
+                .iter()
+                .map(|item| crate::Info {
+                    label: item.label.as_str().into(),
+                    value: if item.paused_by_us {
+                        "已禁用"
+                    } else if item.enabled {
+                        "已启用"
+                    } else {
+                        "未启用"
+                    }
+                    .into(),
+                })
+                .collect::<Vec<_>>();
+            device.set_lenovo_startup_items(slint::ModelRc::new(slint::VecModel::from(items)));
+            device.set_agent_autostart(
+                host.and_then(|settings| settings.agent_autostart)
+                    .map_or(-1, i32::from),
+            );
+            use legion_common::AgentAutostartBlocker;
+            device.set_agent_autostart_blocker(
+                match host.and_then(|settings| settings.agent_autostart_blocker) {
+                    Some(AgentAutostartBlocker::NotInstalled) => {
+                        "仅安装版支持开机自启，请运行 Program Files 下的安装程序。"
+                    }
+                    Some(AgentAutostartBlocker::UnsafeInstall) => {
+                        "安装目录权限异常，无法开启开机自启。"
+                    }
+                    Some(AgentAutostartBlocker::InstallPathUnavailable) => {
+                        "无法读取系统安装路径，暂时无法开启开机自启。"
+                    }
+                    None => "",
+                }
+                .into(),
+            );
+            device.set_tray_available(host.is_some_and(|settings| settings.tray_available));
+            let rows = host
+                .into_iter()
+                .flat_map(|settings| &settings.conflict_suites)
+                .filter(|suite| suite.installed)
+                .filter_map(|suite| {
+                    use legion_common::ConflictSuite;
+                    let index = ConflictSuite::ALL
+                        .iter()
+                        .position(|&candidate| candidate == suite.suite)?;
+                    let managed = suite.suite != ConflictSuite::FnKeys;
+                    let running =
+                        !suite.running_services.is_empty() || !suite.running_processes.is_empty();
+                    let status = if !managed {
+                        if suite.active {
+                            "运行中（保留）"
+                        } else {
+                            "未运行"
+                        }
+                    } else if running {
+                        "运行中"
+                    } else {
+                        "已停止"
+                    };
+                    Some(crate::ConflictRow {
+                        id: index as i32,
+                        name: suite.display_name.as_str().into(),
+                        status: status.into(),
+                        can_stop: managed && running,
+                    })
+                })
+                .collect::<Vec<_>>();
+            device.set_can_stop_all_conflicts(rows.iter().any(|row| row.can_stop));
+            device.set_conflict_suites(slint::ModelRc::new(slint::VecModel::from(rows)));
+        }
+        device.set_logo_supported(snapshot.advanced.logo_light.is_some());
+        device.set_logo_enabled(snapshot.advanced.logo_light.unwrap_or(false));
+        device.set_keyboard(match snapshot.advanced.keyboard {
+            Some(KeyboardKind::FourZone) => 1,
+            Some(KeyboardKind::Spectrum) => 2,
+            Some(KeyboardKind::White) => 3,
+            None => 0,
+        });
+        device.set_brightness(snapshot.advanced.keyboard_brightness.map_or(-1, i32::from));
+        device.set_white_keyboard_max_level(i32::from(
+            snapshot
+                .advanced
+                .white_keyboard_max_level
+                .unwrap_or_default(),
+        ));
+        if previous.is_none_or(|old| {
+            old.advanced.keyboard_zones != snapshot.advanced.keyboard_zones
+                || old.advanced.keyboard_color != snapshot.advanced.keyboard_color
+        }) {
+            let colors = snapshot
+                .advanced
+                .keyboard_zones
+                .or_else(|| snapshot.advanced.keyboard_color.map(|color| [color; 4]));
+            device.set_keyboard_zones(model((0..4).map(|index| {
+                colors.map_or_else(SharedString::default, |colors| {
+                    let color = colors[index];
+                    format!("#{:02X}{:02X}{:02X}", color.red, color.green, color.blue).into()
+                })
+            })));
+        }
+        if previous.is_none_or(|old| {
+            old.extensions != snapshot.extensions || old.active_plugins != snapshot.active_plugins
+        }) {
+            if let Some(extensions) = &snapshot.extensions {
+                device.set_plugins_configured(extensions.plugins.is_some());
+                device.set_plugins(model(extensions.plugins.iter().flatten().map(|plugin| {
+                    PluginRow {
+                        id: plugin.id.as_str().into(),
+                        enabled: plugin.enabled,
+                        can_enable: plugin.can_enable,
+                        permissions: if !plugin.can_enable {
+                            "清单未授权执行".into()
+                        } else if plugin.permissions.is_empty() {
+                            "未申请设备权限".into()
+                        } else {
+                            plugin.permissions.join("、").into()
+                        },
+                    }
+                })));
+                device.set_plugin_log(model(
+                    extensions
+                        .plugin_log
+                        .iter()
+                        .map(|entry| entry.as_str().into()),
+                ));
+            } else {
+                device.set_plugins_configured(!snapshot.active_plugins.is_empty());
+                device.set_plugins(model(snapshot.active_plugins.iter().map(|id| PluginRow {
+                    id: id.as_str().into(),
+                    enabled: true,
+                    can_enable: false,
+                    permissions: "已加载".into(),
+                })));
+                device.set_plugin_log(model([]));
+            }
+            self.editor.sync(window, &snapshot);
+        } else if previous.is_none_or(|old| {
+            old.advanced != snapshot.advanced
+                || old.performance_modes != snapshot.performance_modes
+                || old.battery_conservation != snapshot.battery_conservation
+        }) {
+            self.editor.sync(window, &snapshot);
+        }
+        match device.get_page() {
+            Page::Performance if !device.get_custom_mode() => device.set_page(Page::Dashboard),
+            Page::Gpu if !device.get_display_visible() => device.set_page(Page::Dashboard),
+            Page::Battery if !device.get_battery_visible() => device.set_page(Page::Dashboard),
+            Page::Keyboard if !device.get_keyboard_visible() => device.set_page(Page::Dashboard),
+            _ => {}
+        }
+        self.latest = Some(snapshot);
+    }
+}
+
+pub(crate) fn show_game_status(device: &Device, status: Option<&GameSchedulerStatus>) {
+    let Some(status) = status else {
+        device.set_game_live(GameLive::default());
+        return;
+    };
+    let (phase, badge) = match status.phase {
+        GameSchedulerPhase::Disabled => ("未启用".into(), String::new()),
+        GameSchedulerPhase::Idle => ("空闲".into(), String::new()),
+        GameSchedulerPhase::Active => ("游戏中".into(), "游戏中".into()),
+        GameSchedulerPhase::RestorePending { remaining_secs } => (
+            format!("等待恢复 · {remaining_secs} 秒"),
+            format!("{remaining_secs} 秒后恢复"),
+        ),
+        GameSchedulerPhase::PausedByUser => ("用户已暂停".into(), "调度暂停".into()),
+    };
+    device.set_game_live(GameLive {
+        supported: true,
+        enabled: status.enabled,
+        paused: status.paused,
+        power_blocked: status.power_blocked,
+        phase: phase.into(),
+        badge: badge.into(),
+        memory: status
+            .last_memory_reclaimed_mb
+            .map_or_else(|| "—".into(), |mb| format!("{mb} MB").into()),
+        profile: status
+            .active_profile_name
+            .as_deref()
+            .unwrap_or_default()
+            .into(),
+        games: model(
+            status
+                .active_games
+                .iter()
+                .map(|game| format_game_label(&game.display_name, &game.executable)),
+        ),
+        events: model(
+            status
+                .recent_events
+                .iter()
+                .rev()
+                .map(|event| event.as_str().into()),
+        ),
+    });
+}
+
+pub(crate) fn format_game_label(display_name: &str, executable: &str) -> SharedString {
+    let stem = executable
+        .strip_suffix(".exe")
+        .or_else(|| executable.strip_suffix(".EXE"))
+        .unwrap_or(executable);
+    if display_name.eq_ignore_ascii_case(executable) || display_name.eq_ignore_ascii_case(stem) {
+        display_name.into()
+    } else {
+        format!("{display_name} · {executable}").into()
+    }
+}
+
+fn graphics_choice(mode: GraphicsMode) -> Choice {
+    let (value, label) = match mode {
+        GraphicsMode::Hybrid => (0, "混合显卡"),
+        GraphicsMode::Discrete => (1, "独显直连"),
+        GraphicsMode::HybridIGpuOnly => (2, "仅核显"),
+        GraphicsMode::HybridAuto => (3, "自动混合"),
+    };
+    Choice {
+        value,
+        label: label.into(),
+    }
+}
+
+fn battery_rows(health: &BatteryHealth) -> Vec<Info> {
+    let mut rows = Vec::new();
+    if let Some((full, design)) = health.full_charge_mwh.zip(health.designed_mwh)
+        && design > 0
+    {
+        rows.push(info(
+            "健康度",
+            Some(format!(
+                "{:.1}",
+                f64::from(full) * 100.0 / f64::from(design)
+            )),
+            "%",
+        ));
+    }
+    if let Some(capacity) = health.full_charge_mwh {
+        rows.push(info(
+            "满充容量",
+            Some(format!("{:.1}", f64::from(capacity) / 1000.0)),
+            "Wh",
+        ));
+    }
+    if let Some(capacity) = health.designed_mwh {
+        rows.push(info(
+            "设计容量",
+            Some(format!("{:.1}", f64::from(capacity) / 1000.0)),
+            "Wh",
+        ));
+    }
+    if let Some(temp) = health.temp_deci_c {
+        rows.push(info(
+            "电池温度",
+            Some(format!("{:.1}", f64::from(temp) / 10.0)),
+            "°C",
+        ));
+    }
+    if let Some(date) = health.manufacture_date.as_deref() {
+        rows.push(info("出厂日期", Some(date), ""));
+    }
+    if let Some(date) = health.first_use_date.as_deref() {
+        rows.push(info("首用日期", Some(date), ""));
+    }
+    if let Some(cycles) = health.cycle_count {
+        rows.push(info("循环次数", Some(cycles), "次"));
+    }
+    if let Some(rate) = health.rate_mw {
+        let label = match rate.cmp(&0) {
+            std::cmp::Ordering::Greater => "充电功率",
+            std::cmp::Ordering::Less => "放电功率",
+            std::cmp::Ordering::Equal => "充放电功率",
+        };
+        rows.push(info(
+            label,
+            Some(format!("{:.1}", f64::from(rate.unsigned_abs()) / 1000.0)),
+            "W",
+        ));
+    }
+    rows
+}
+
+pub(crate) fn show_dashboard(device: &Device<'_>, sample: Telemetry) {
+    device.set_cpu_metric(metric(
+        "CPU",
+        reading(sample.cpu_celsius, "°C"),
+        sample.cpu_percent,
+        "",
+        [
+            info("利用率", sample.cpu_percent, "%"),
+            info("平均频率", sample.cpu_mhz, "MHz"),
+        ],
+    ));
+    device.set_gpu_metric(metric(
+        "GPU",
+        reading(sample.gpu_celsius, "°C"),
+        sample.gpu_percent,
+        "",
+        [
+            info("利用率", sample.gpu_percent, "%"),
+            info("核心频率", sample.gpu_mhz, "MHz"),
+        ],
+    ));
+    let memory_usage = match (sample.memory_used_mb, sample.memory_total_mb) {
+        (Some(used), Some(total)) if total > 0 => Some(format!(
+            "{:.1} / {:.1}",
+            f64::from(used) / 1024.0,
+            f64::from(total) / 1024.0
+        )),
+        _ => None,
+    };
+    device.set_memory_metric(metric(
+        "内存",
+        reading(sample.memory_percent, "%"),
+        sample.memory_percent,
+        "",
+        [
+            info("已用容量", memory_usage, "GB"),
+            info("运行频率", sample.memory_mhz, "MHz"),
+        ],
+    ));
+    let rpm =
+        |speed: Option<u32>| speed.map_or_else(|| "—".into(), |value| value.to_string().into());
+    device.set_fan1_rpm(rpm(sample.fan1_rpm));
+    device.set_fan2_rpm(rpm(sample.fan2_rpm));
+}
+
+pub(crate) fn set_fan_draft(device: &Device, levels: Option<[u16; 10]>) {
+    let mut plot = String::new();
+    if let Some(levels) = levels {
+        for (i, level) in levels.into_iter().enumerate() {
+            let x = i * 100 / 9;
+            let y = 100 - i32::from(level.clamp(1, 10) - 1) * 100 / 9;
+            let _ = write!(plot, "{}{x} {y} ", if i == 0 { 'M' } else { 'L' });
+        }
+    }
+    device.set_fan_draft(model(levels.into_iter().flatten().map(i32::from)));
+    device.set_fan_plot(plot.into());
+    device.set_fan_dirty(
+        device
+            .get_fan_draft()
+            .iter()
+            .ne(device.get_fan_committed().iter()),
+    );
+}
+
+pub fn model<T: Clone + 'static>(items: impl IntoIterator<Item = T>) -> ModelRc<T> {
+    ModelRc::from(Rc::new(VecModel::from_iter(items)))
+}
+
+fn metric(
+    name: &str,
+    value: SharedString,
+    percent: Option<u8>,
+    detail: &str,
+    rows: impl IntoIterator<Item = Info>,
+) -> Metric {
+    Metric {
+        name: name.into(),
+        value,
+        detail: detail.into(),
+        fill: percent.map_or(-1.0, |value| f32::from(value.min(100)) / 100.0),
+        rows: model(rows),
+    }
+}
+
+fn info(label: &str, value: Option<impl std::fmt::Display>, unit: &str) -> Info {
+    Info {
+        label: label.into(),
+        value: reading(value, unit),
+    }
+}
+
+fn reading(value: Option<impl std::fmt::Display>, unit: &str) -> SharedString {
+    value.map_or_else(
+        || "—".into(),
+        |value| {
+            if unit.is_empty() {
+                value.to_string().into()
+            } else {
+                format!("{value} {unit}").into()
+            }
+        },
+    )
+}
+
+fn mode_index(mode: PerformanceMode) -> i32 {
+    match mode {
+        PerformanceMode::Quiet => 0,
+        PerformanceMode::Balanced => 1,
+        PerformanceMode::Performance => 2,
+    }
+}
+
+fn driver_label(status: DriverStatus) -> &'static str {
+    match status {
+        DriverStatus::Ready => "正常",
+        DriverStatus::Unavailable => "未安装",
+        DriverStatus::AccessDenied => "无权限",
+        DriverStatus::Failed => "异常",
+    }
+}

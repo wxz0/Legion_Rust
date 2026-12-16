@@ -1,0 +1,226 @@
+import { ComboBox, SpinBox } from "std-widgets.slint";
+import { Device, OverlayMetric, OverlayOption } from "../model.slint";
+import { Action, Badge, Detail, Heading, Panel, SettingRow, ToggleRow, ToggleSwitch } from "../components/controls.slint";
+import { Theme } from "../theme/tokens.slint";
+
+component CheckItem inherits Rectangle {
+    in property <string> label;
+    in property <string> description;
+    in property <bool> checked;
+    callback toggled(bool);
+    horizontal-stretch: 1; preferred-width: 0px; height: 34px;
+    border-radius: 6px; border-width: 1px;
+    border-color: focus.has-focus || root.checked ? Theme.accent : Theme.border;
+    background: root.checked ? Theme.selected : touch.has-hover ? Theme.hover : Theme.card;
+    accessible-role: checkbox;
+    accessible-label: root.description;
+    accessible-checked: root.checked;
+    accessible-action-default => { root.toggled(!root.checked); }
+    forward-focus: focus;
+    HorizontalLayout {
+        padding-left: 9px; padding-right: 9px; spacing: 7px;
+        Text { width: 14px; text: root.checked ? "✓" : ""; color: Theme.accent; vertical-alignment: center; }
+        Text { text: root.label; color: Theme.primary; font-size: 13px; overflow: elide; vertical-alignment: center; }
+    }
+    focus := FocusScope {
+        key-pressed(event) => {
+            if (event.text == " " || event.text == Key.Return) {
+                root.toggled(!root.checked);
+                return accept;
+            }
+            return reject;
+        }
+    }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { focus.focus(); root.toggled(!root.checked); } }
+}
+
+export component OverlaySettingsPage inherits VerticalLayout {
+    spacing: Theme.gap;
+    Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 10px;
+            HorizontalLayout {
+                spacing: 10px;
+                Heading { text: "悬浮性能监控"; horizontal-stretch: 1; vertical-alignment: center; }
+                if Device.overlay-live.supported && Device.connected: Badge {
+                    label: Device.overlay-live.exclusive-fullscreen ? "独占全屏受限" :
+                        Device.overlay-live.visible ? "运行中" :
+                        !Device.overlay-live.enabled ? "已关闭" :
+                        Device.overlay-loaded && Device.overlay-draft.game-only ? "等待游戏" : "未显示";
+                    tint: Device.overlay-live.exclusive-fullscreen ? Theme.warning :
+                        Device.overlay-live.visible ? Theme.positive : Theme.muted;
+                    dot: true;
+                    y: (parent.height - self.height) / 2;
+                }
+                if Device.overlay-live.supported: ToggleSwitch {
+                    label: "启用悬浮监控"; checked: Device.overlay-live.enabled;
+                    enabled: Device.connected && !Device.overlay-busy;
+                    toggled(value) => { Device.overlay-set-enabled(value); }
+                }
+            }
+            if !Device.connected: Detail { text: "正在等待 Agent 连接。"; }
+            if Device.connected && !Device.overlay-live.supported: Detail { text: "当前版本的 Agent 暂不支持悬浮监控。升级 Agent 后即可使用。"; }
+            if Device.connected && Device.overlay-live.supported && !Device.overlay-loaded && Device.overlay-error == "":
+                Detail { text: "正在读取悬浮监控设置…"; }
+            if Device.overlay-error != "": VerticalLayout {
+                spacing: 8px;
+                Detail { text: Device.overlay-error; color: Theme.warning; }
+                if Device.connected && Device.overlay-live.supported: HorizontalLayout {
+                    spacing: 8px; alignment: start;
+                    Action {
+                        label: "重新读取"; enabled: !Device.overlay-busy;
+                        activated => { Device.overlay-reload(false); }
+                    }
+                    if Device.overlay-dirty: Action {
+                        label: "保留修改并重试"; enabled: !Device.overlay-busy;
+                        activated => { Device.overlay-reload(true); }
+                    }
+                }
+            }
+            if Device.connected && Device.overlay-live.supported && Device.overlay-live.exclusive-fullscreen: Detail {
+                text: "最近检测到独占全屏，悬浮窗可能被遮挡。请在游戏内切换到无边框全屏。";
+                color: Theme.warning;
+            }
+            if Device.overlay-editable: SettingRow {
+                title: "显示模式";
+                ComboBox {
+                    accessible-label: "显示模式"; model: ["始终显示", "仅游戏时自动显示"];
+                    current-index: Device.overlay-draft.game-only ? 1 : 0;
+                    selected => { Device.overlay-option(OverlayOption.game-only, self.current-index); }
+                }
+            }
+            if Device.overlay-editable: ToggleRow {
+                title: "允许快捷键切换";
+                checked: Device.overlay-draft.hotkey;
+                toggled(value) => { Device.overlay-option(OverlayOption.hotkey, value ? 1 : 0); }
+            }
+            if Device.overlay-editable && Device.overlay-draft.hotkey: SettingRow {
+                title: "快捷键";
+                Detail { text: "Alt + Shift +"; vertical-alignment: center; }
+                ComboBox {
+                    accessible-label: "快捷键按键"; model: ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+                    current-index: Device.overlay-draft.key-index;
+                    selected => { Device.overlay-option(OverlayOption.key-index, self.current-index); }
+                }
+            }
+        }
+    }
+    if Device.overlay-editable: Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 9px;
+            Heading { text: "监控内容"; }
+                Detail { text: "基本"; }
+                HorizontalLayout {
+                    spacing: 10px;
+                    CheckItem { label: "时间"; description: "基本 时间"; checked: Device.overlay-draft.clock; toggled(value) => { Device.overlay-metric(OverlayMetric.clock, value); } }
+                    CheckItem { label: "FPS"; description: "基本 FPS"; checked: Device.overlay-draft.fps; toggled(value) => { Device.overlay-metric(OverlayMetric.fps, value); } }
+                    CheckItem { label: "1% Low FPS"; description: "基本 1% Low FPS"; checked: Device.overlay-draft.one-percent-low; toggled(value) => { Device.overlay-metric(OverlayMetric.one-percent-low, value); } }
+                }
+                Detail { text: "CPU"; }
+                HorizontalLayout {
+                    spacing: 10px;
+                    CheckItem { label: "频率"; description: "CPU 频率"; checked: Device.overlay-draft.cpu-mhz; toggled(value) => { Device.overlay-metric(OverlayMetric.cpu-mhz, value); } }
+                    CheckItem { label: "占用率"; description: "CPU 占用率"; checked: Device.overlay-draft.cpu-percent; toggled(value) => { Device.overlay-metric(OverlayMetric.cpu-percent, value); } }
+                    CheckItem { label: "温度"; description: "CPU 温度"; checked: Device.overlay-draft.cpu-celsius; toggled(value) => { Device.overlay-metric(OverlayMetric.cpu-celsius, value); } }
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    CheckItem { label: "风扇转速"; description: "CPU 风扇转速"; checked: Device.overlay-draft.cpu-fan; toggled(value) => { Device.overlay-metric(OverlayMetric.cpu-fan, value); } }
+                    Rectangle { horizontal-stretch: 1; preferred-width: 0px; }
+                    Rectangle { horizontal-stretch: 1; preferred-width: 0px; }
+                }
+                Detail { text: "GPU"; }
+                HorizontalLayout {
+                    spacing: 10px;
+                    CheckItem { label: "频率"; description: "GPU 频率"; checked: Device.overlay-draft.gpu-mhz; toggled(value) => { Device.overlay-metric(OverlayMetric.gpu-mhz, value); } }
+                    CheckItem { label: "占用率"; description: "GPU 占用率"; checked: Device.overlay-draft.gpu-percent; toggled(value) => { Device.overlay-metric(OverlayMetric.gpu-percent, value); } }
+                    CheckItem { label: "温度"; description: "GPU 温度"; checked: Device.overlay-draft.gpu-celsius; toggled(value) => { Device.overlay-metric(OverlayMetric.gpu-celsius, value); } }
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    CheckItem { label: "功耗"; description: "GPU 功耗"; checked: Device.overlay-draft.gpu-power; toggled(value) => { Device.overlay-metric(OverlayMetric.gpu-power, value); } }
+                    CheckItem { label: "风扇转速"; description: "GPU 风扇转速"; checked: Device.overlay-draft.gpu-fan; toggled(value) => { Device.overlay-metric(OverlayMetric.gpu-fan, value); } }
+                    CheckItem { label: "显存占用"; description: "GPU 显存占用"; checked: Device.overlay-draft.gpu-vram; toggled(value) => { Device.overlay-metric(OverlayMetric.gpu-vram, value); } }
+                }
+                Detail { text: "内存"; }
+                HorizontalLayout {
+                    spacing: 10px;
+                    CheckItem { label: "内存频率"; description: "内存 内存频率"; checked: Device.overlay-draft.memory-mhz; toggled(value) => { Device.overlay-metric(OverlayMetric.memory-mhz, value); } }
+                    CheckItem { label: "内存占用"; description: "内存 内存占用"; checked: Device.overlay-draft.memory-percent; toggled(value) => { Device.overlay-metric(OverlayMetric.memory-percent, value); } }
+                    Rectangle { horizontal-stretch: 1; preferred-width: 0px; }
+                }
+            if Device.overlay-draft.fps || Device.overlay-draft.one-percent-low:
+                Detail { text: "帧率来自 Windows 系统事件。旧版独占全屏下，悬浮条可能被遮挡。"; }
+        }
+    }
+    if Device.overlay-editable: Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 10px;
+            Heading { text: "样式与位置"; }
+            SettingRow {
+                title: "样式";
+                Action {
+                    label: "横向样式"; selected: !Device.overlay-draft.vertical;
+                    activated => { Device.overlay-option(OverlayOption.vertical, 0); }
+                }
+                Action {
+                    label: "竖向样式"; selected: Device.overlay-draft.vertical;
+                    activated => { Device.overlay-option(OverlayOption.vertical, 1); }
+                }
+            }
+            SettingRow {
+                title: "字体大小";
+                ComboBox {
+                    accessible-label: "字体大小"; model: ["较小", "标准", "较大"];
+                    current-index: Device.overlay-draft.font;
+                    selected => { Device.overlay-option(OverlayOption.font, self.current-index); }
+                }
+            }
+            SettingRow {
+                title: "显示位置";
+                ComboBox {
+                    accessible-label: "显示位置"; model: ["左上角", "右上角", "左下角", "右下角", "自定义"];
+                    current-index: Device.overlay-draft.anchor;
+                    selected => { Device.overlay-option(OverlayOption.anchor, self.current-index); }
+                }
+            }
+            if Device.overlay-draft.anchor == 4: HorizontalLayout {
+                spacing: 10px; alignment: start;
+                Detail { text: "X 坐标"; vertical-alignment: center; }
+                SpinBox {
+                    accessible-label: "X 坐标"; minimum: -2147483647 - 1; maximum: 2147483647;
+                    value: Device.overlay-draft.x;
+                    edited(value) => { Device.overlay-option(OverlayOption.x, value); }
+                }
+                Detail { text: "Y 坐标"; vertical-alignment: center; }
+                SpinBox {
+                    accessible-label: "Y 坐标"; minimum: -2147483647 - 1; maximum: 2147483647;
+                    value: Device.overlay-draft.y;
+                    edited(value) => { Device.overlay-option(OverlayOption.y, value); }
+                }
+                Action {
+                    label: Device.overlay-live.drag-unlocked ? "锁定位置" : "解锁拖动位置";
+                    enabled: Device.overlay-live.visible && !Device.overlay-busy
+                        && (!Device.overlay-dirty || Device.overlay-live.drag-unlocked);
+                    activated => { Device.overlay-set-drag(!Device.overlay-live.drag-unlocked); }
+                }
+            }
+            SettingRow {
+                title: "背景透明度";
+                SpinBox {
+                    accessible-label: "背景透明度"; minimum: 40; maximum: 95; value: Device.overlay-draft.opacity;
+                    edited(value) => { Device.overlay-option(OverlayOption.opacity, value); }
+                }
+                Detail { text: "%"; vertical-alignment: center; }
+            }
+            SettingRow {
+                title: "刷新频率";
+                ComboBox {
+                    accessible-label: "刷新频率"; model: ["0.5 秒", "1 秒", "2 秒"];
+                    current-index: Device.overlay-draft.refresh;
+                    selected => { Device.overlay-option(OverlayOption.refresh, self.current-index); }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,65 @@
+import { Device } from "../model.slint";
+import { Theme } from "../theme/tokens.slint";
+import { Action, Detail, Heading, Panel, ToggleSwitch } from "../components/controls.slint";
+
+export component PluginsPage inherits VerticalLayout {
+    property <bool> show-log;
+    spacing: Theme.gap;
+    HorizontalLayout {
+        spacing: 8px; alignment: start;
+        Action { label: "插件与规则"; selected: !root.show-log; activated => { root.show-log = false; } }
+        Action { label: "运行日志"; selected: root.show-log; activated => { root.show-log = true; } }
+    }
+    if !root.show-log: Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 11px;
+            HorizontalLayout {
+                Heading { text: "Lua 插件"; horizontal-stretch: 1; vertical-alignment: center; }
+                Action {
+                    label: "热重载"; enabled: Device.connected && Device.plugins-configured && !Device.busy;
+                    activated => { Device.reload-plugins(); }
+                }
+            }
+            if !Device.plugins-configured: Detail { text: "未配置插件目录。"; }
+            if Device.plugins-configured && Device.plugins.length == 0: Detail { text: "暂无插件。"; }
+            for plugin in Device.plugins: HorizontalLayout {
+                spacing: 10px;
+                VerticalLayout {
+                    spacing: 4px; horizontal-stretch: 1;
+                    Heading { text: plugin.id; }
+                    Detail { text: plugin.permissions; }
+                }
+                ToggleSwitch {
+                    label: plugin.id;
+                    checked: plugin.enabled;
+                    enabled: Device.connected && !Device.busy && (plugin.enabled || plugin.can-enable);
+                    toggled(value) => { Device.toggle-plugin(plugin.id, value); }
+                }
+            }
+        }
+    }
+    if root.show-log: Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 9px;
+            Heading { text: "插件运行日志"; accessible-role: text; accessible-label: self.text; }
+            if Device.plugin-log.length == 0: Detail {
+                text: !Device.connected ? "连接后台服务后可查看日志。"
+                    : !Device.plugins-configured ? "未配置插件目录。"
+                    : "暂无运行记录。";
+            }
+            for message in Device.plugin-log: VerticalLayout {
+                spacing: 8px;
+                Rectangle { height: 1px; background: Theme.border; }
+                Detail { text: message; color: Theme.primary; wrap: char-wrap; accessible-role: text; accessible-label: self.text; }
+            }
+        }
+    }
+    if !root.show-log: Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 8px;
+            Heading { text: "生效的 BIOS 规则"; }
+            if Device.quirks.length == 0: Detail { text: "当前没有匹配的兼容规则。"; }
+            for rule in Device.quirks: Detail { text: rule; }
+        }
+    }
+}

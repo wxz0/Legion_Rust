@@ -1,0 +1,772 @@
+mod arbitration;
+mod automation;
+pub mod game_scheduler;
+#[cfg(windows)]
+pub mod overlay_config;
+mod presets;
+#[cfg(any(windows, test))]
+mod user_config;
+
+use legion_common::{
+    AdvancedAction, AutomationRule, ControlAction, HalError, PerformanceMode, PluginInfo,
+    PowerSetting, Snapshot,
+    game_scheduler::{GameSchedulerPhase, GameSchedulerStatus},
+    overlay::OverlayStatus,
+};
+use legion_hal::Hardware;
+use tokio::{
+    sync::{Mutex, Notify, broadcast, watch},
+    time::Instant,
+};
+
+use arbitration::Arbiter;
+pub use arbitration::ControlOrigin;
+pub use automation::{AutomationEvent, Pipelines};
+use game_scheduler::ManualOverrideEvent;
+#[cfg(any(windows, test))]
+use game_scheduler::SoftwareMode;
+
+pub struct LegionService<H> {
+    hardware: Mutex<(H, Arbiter)>,
+    state: watch::Sender<Snapshot>,
+    events: broadcast::Sender<AutomationEvent>,
+    lease_changed: Notify,
+    manual_overrides: broadcast::Sender<ManualOverrideEvent>,
+    #[cfg(any(windows, test))]
+    recent_software_mode: std::sync::Mutex<Option<(SoftwareMode, Instant)>>,
+    #[cfg(windows)]
+    monitor_requested: Notify,
+    #[cfg(windows)]
+    background_sampling: watch::Sender<bool>,
+    gpu_clients: std::sync::Arc<watch::Sender<usize>>,
+    game_active: watch::Sender<bool>,
+}
+
+pub struct SamplingInterest(Option<std::sync::Arc<watch::Sender<usize>>>);
+
+impl Drop for SamplingInterest {
+    fn drop(&mut self) {
+        if let Some(clients) = &self.0 {
+            clients.send_modify(|count| *count -= 1);
+        }
+    }
+}
+
+impl<H: Hardware> LegionService<H> {
+    pub fn new(hardware: H) -> Self {
+        let (state, _) = watch::channel(hardware.snapshot());
+        Self {
+            hardware: Mutex::new((hardware, Arbiter::default())),
+            state,
+            events: broadcast::channel(32).0,
+            lease_changed: Notify::new(),
+            manual_overrides: broadcast::channel(32).0,
+            #[cfg(any(windows, test))]
+            recent_software_mode: std::sync::Mutex::new(None),
+            #[cfg(windows)]
+            monitor_requested: Notify::new(),
+            #[cfg(windows)]
+            background_sampling: watch::channel(false).0,
+            gpu_clients: std::sync::Arc::new(watch::channel(0).0),
+            game_active: watch::channel(false).0,
+        }
+    }
+
+    pub fn subscribe(&self, poll_gpu: bool) -> (watch::Receiver<Snapshot>, SamplingInterest) {
+        let receiver = self.state.subscribe();
+        let gpu_clients = poll_gpu.then(|| {
+            self.gpu_clients.send_modify(|count| *count += 1);
+            self.gpu_clients.clone()
+        });
+        #[cfg(windows)]
+        self.monitor_requested.notify_one();
+        (receiver, SamplingInterest(gpu_clients))
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        self.state.borrow().clone()
+    }
+
+    pub fn events(&self) -> broadcast::Receiver<AutomationEvent> {
+        self.events.subscribe()
+    }
+
+    pub fn emit(&self, event: AutomationEvent) {
+        let _ = self.events.send(event);
+    }
+
+    pub async fn set_performance(&self, mode: PerformanceMode) -> Result<Snapshot, HalError> {
+        self.apply(ControlOrigin::User, ControlAction::Performance { mode })
+            .await
+    }
+
+    pub async fn set_battery_conservation(&self, enabled: bool) -> Result<Snapshot, HalError> {
+        self.apply(ControlOrigin::User, ControlAction::Conservation { enabled })
+            .await
+    }
+
+    pub async fn apply_advanced(&self, action: AdvancedAction) -> Result<Snapshot, HalError> {
+        self.apply(
+            ControlOrigin::User,
+            ControlAction::Device { command: action },
+        )
+        .await
+    }
+
+    pub async fn apply_power_preset(
+        &self,
+        limits: Vec<PowerSetting>,
+    ) -> Result<Snapshot, HalError> {
+        self.apply_power_preset_with_origin(ControlOrigin::User, limits)
+            .await
+    }
+
+    pub async fn apply_power_preset_with_origin(
+        &self,
+        origin: ControlOrigin,
+        limits: Vec<PowerSetting>,
+    ) -> Result<Snapshot, HalError> {
+        if !matches!(origin, ControlOrigin::User | ControlOrigin::GameScheduler) {
+            return Err(HalError::Unsupported);
+        }
+        let mut controlled = self.hardware.lock().await;
+        let (hardware, arbiter) = &mut *controlled;
+        let before = hardware.snapshot();
+        let active = before
+            .advanced
+            .custom_power
+            .as_ref()
+            .filter(|power| power.active)
+            .ok_or(HalError::Unsupported)?;
+        let changes = presets::plan(&active.limits, &limits)?;
+        let action = |setting: PowerSetting| AdvancedAction::PowerLimit {
+            limit: setting.limit,
+            watts: setting.watts,
+        };
+        let mut applied = Vec::with_capacity(changes.len());
+        let last = changes.last().map(|(requested, _)| *requested);
+        if let Some(requested) = last {
+            arbiter.check(
+                &ControlAction::Device {
+                    command: action(requested),
+                },
+                &origin,
+                Instant::now(),
+            )?;
+        }
+        // Validation above covers the entire profile before the first write.
+        for (requested, previous) in changes {
+            if let Err(error) = hardware.apply_advanced(action(requested)).await {
+                if hardware
+                    .snapshot()
+                    .advanced
+                    .custom_power
+                    .as_ref()
+                    .is_some_and(|power| {
+                        power.limits.iter().any(|entry| {
+                            entry.limit == previous.limit && entry.watts != previous.watts
+                        })
+                    })
+                {
+                    applied.push(previous);
+                }
+                for value in applied.into_iter().rev() {
+                    if let Err(restore) = hardware.apply_advanced(action(value)).await {
+                        tracing::warn!(%restore, "could not restore power limit after applying preset");
+                    }
+                }
+                self.publish(hardware.snapshot());
+                return Err(error);
+            }
+            applied.push(previous);
+        }
+        if let Some(requested) = last {
+            arbiter.set(
+                ControlAction::Device {
+                    command: action(requested),
+                },
+                origin.clone(),
+                &before,
+                Instant::now(),
+            );
+            if origin == ControlOrigin::User {
+                let _ = self.manual_overrides.send(ManualOverrideEvent::ThermalMode);
+            }
+            self.lease_changed.notify_one();
+        }
+        Ok(self.publish(hardware.snapshot()))
+    }
+
+    pub async fn apply(
+        &self,
+        origin: ControlOrigin,
+        action: ControlAction,
+    ) -> Result<Snapshot, HalError> {
+        if matches!(&action, ControlAction::Device { command }
+            if (matches!(command, AdvancedAction::RestartDiscreteGpu) && origin != ControlOrigin::User)
+                || (command.is_peripheral_lock() && !matches!(origin, ControlOrigin::User | ControlOrigin::GameScheduler)))
+        {
+            return Err(HalError::Unsupported);
+        }
+        let mut controlled = self.hardware.lock().await;
+        let (hardware, arbiter) = &mut *controlled;
+        let before = hardware.snapshot();
+        arbiter.check(&action, &origin, Instant::now())?;
+        let result = write(hardware, action.clone()).await;
+        let snapshot = self.publish(hardware.snapshot());
+        if result.is_ok() {
+            self.record_write(&action, &origin);
+            arbiter.set(action, origin, &before, Instant::now());
+            self.lease_changed.notify_one();
+        }
+        result.map(|()| snapshot)
+    }
+
+    pub async fn release_plugins(&self, ids: &[String]) {
+        let mut controlled = self.hardware.lock().await;
+        let (hardware, arbiter) = &mut *controlled;
+        let restore = arbiter.release(&hardware.snapshot(), ids, Instant::now());
+        for action in restore {
+            match write(hardware, action.clone()).await {
+                Ok(()) => self.record_software_mode(&action),
+                Err(error) => tracing::warn!(%error, "could not restore state after plugin lease"),
+            }
+        }
+        self.publish(hardware.snapshot());
+    }
+
+    pub async fn expire_leases(&self) {
+        loop {
+            let next = self.hardware.lock().await.1.next_expiry();
+            if let Some(expiry) = next {
+                tokio::select! {
+                    () = tokio::time::sleep_until(expiry) => self.release_plugins(&[]).await,
+                    () = self.lease_changed.notified() => {},
+                }
+            } else {
+                self.lease_changed.notified().await;
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    pub async fn refresh_controls(&self) {
+        self.refresh(false).await;
+    }
+
+    pub fn game_manual_overrides(&self) -> broadcast::Receiver<ManualOverrideEvent> {
+        self.manual_overrides.subscribe()
+    }
+
+    pub fn update_game_scheduler_status(&self, status: GameSchedulerStatus) {
+        let active = status.phase == GameSchedulerPhase::Active;
+        self.state.send_if_modified(|state| {
+            let extensions = state.extensions.get_or_insert_with(Default::default);
+            if extensions.game_scheduler.as_ref() == Some(&status) {
+                return false;
+            }
+            extensions.game_scheduler = Some(status);
+            true
+        });
+        self.game_active.send_if_modified(|previous| {
+            if *previous == active {
+                return false;
+            }
+            *previous = active;
+            true
+        });
+    }
+
+    pub fn game_activity(&self) -> watch::Receiver<bool> {
+        self.game_active.subscribe()
+    }
+
+    pub fn update_overlay_status(&self, status: OverlayStatus) {
+        self.state.send_if_modified(|state| {
+            let extensions = state.extensions.get_or_insert_with(Default::default);
+            if extensions.overlay == Some(status) {
+                return false;
+            }
+            extensions.overlay = Some(status);
+            true
+        });
+    }
+
+    fn record_write(&self, action: &ControlAction, origin: &ControlOrigin) {
+        self.record_software_mode(action);
+        if *origin == ControlOrigin::User
+            && let Some(event) = ManualOverrideEvent::from_action(action)
+        {
+            let _ = self.manual_overrides.send(event);
+        }
+    }
+
+    fn record_software_mode(&self, action: &ControlAction) {
+        #[cfg(any(windows, test))]
+        if let Some(mode) = SoftwareMode::from_action(action) {
+            *self.recent_software_mode.lock().unwrap() = Some((mode, Instant::now()));
+        }
+        #[cfg(not(any(windows, test)))]
+        let _ = action;
+    }
+
+    #[cfg(any(windows, test))]
+    fn is_external_thermal_change(
+        &self,
+        before: &Snapshot,
+        after: &Snapshot,
+        now: Instant,
+    ) -> bool {
+        let before = SoftwareMode::from_snapshot(before);
+        let after = SoftwareMode::from_snapshot(after);
+        let Some(after) = after.filter(|mode| Some(*mode) != before) else {
+            return false;
+        };
+        let recent = self.recent_software_mode.lock().unwrap().take();
+        !recent.is_some_and(|(target, written)| {
+            target == after
+                && now.saturating_duration_since(written) < std::time::Duration::from_millis(1500)
+        })
+    }
+
+    pub fn update_host_settings(&self, settings: legion_common::HostSettings) -> Snapshot {
+        self.state.send_if_modified(|state| {
+            let extensions = state.extensions.get_or_insert_with(Default::default);
+            if extensions.host_settings.as_ref() == Some(&settings) {
+                return false;
+            }
+            extensions.host_settings = Some(settings);
+            true
+        });
+        self.snapshot()
+    }
+
+    pub fn update_automation(&self, rules: Vec<AutomationRule>) {
+        self.state.send_if_modified(|state| {
+            let extensions = state.extensions.get_or_insert_with(Default::default);
+            if extensions.automation == rules {
+                return false;
+            }
+            extensions.automation = rules;
+            extensions.automation_revision = extensions.automation_revision.wrapping_add(1);
+            true
+        });
+    }
+
+    pub fn update_plugins(
+        &self,
+        active: Vec<String>,
+        plugins: Option<Vec<PluginInfo>>,
+        log: Vec<String>,
+    ) {
+        self.state.send_if_modified(|state| {
+            let extensions = state.extensions.get_or_insert_with(Default::default);
+            if state.active_plugins == active
+                && extensions.plugins == plugins
+                && extensions.plugin_log == log
+            {
+                return false;
+            }
+            state.active_plugins = active;
+            extensions.plugins = plugins;
+            extensions.plugin_log = log;
+            true
+        });
+    }
+
+    fn publish(&self, mut snapshot: Snapshot) -> Snapshot {
+        self.state.send_if_modified(|current| {
+            snapshot.telemetry = current.telemetry;
+            snapshot
+                .advanced
+                .discrete_gpu
+                .clone_from(&current.advanced.discrete_gpu);
+            snapshot.active_plugins.clone_from(&current.active_plugins);
+            snapshot.extensions.clone_from(&current.extensions);
+            if *current == snapshot {
+                return false;
+            }
+            current.clone_from(&snapshot);
+            true
+        });
+        snapshot
+    }
+}
+
+async fn write<H: Hardware>(hardware: &mut H, action: ControlAction) -> Result<(), HalError> {
+    match action {
+        ControlAction::Performance { mode }
+            if hardware.snapshot().performance_modes.contains(&mode) =>
+        {
+            hardware.set_performance(mode).await
+        }
+        ControlAction::Performance { .. } => Err(HalError::Unsupported),
+        ControlAction::Conservation { enabled } => hardware.set_battery_conservation(enabled).await,
+        ControlAction::Device { command } => hardware.apply_advanced(command).await,
+    }
+}
+
+#[cfg(windows)]
+impl<H: Hardware> LegionService<H> {
+    pub async fn listen(&self) {
+        use legion_common::{HardwareEvent, Trigger};
+        use legion_hal::backends::power::power_status;
+        use tokio::sync::broadcast::error::RecvError;
+        let source = self.hardware.lock().await.0.events();
+        let mut last_power = None;
+        let mut last_refresh_hotkey: Option<Instant> = None;
+        if let Some(mut events) = source {
+            loop {
+                let trigger = match events.recv().await {
+                    Ok(HardwareEvent::Suspend) => Some(Trigger::Suspend),
+                    Ok(HardwareEvent::Resume) => {
+                        let mut controlled = self.hardware.lock().await;
+                        controlled.0.resume().await;
+                        self.publish(controlled.0.snapshot());
+                        Some(Trigger::Resume)
+                    }
+                    Ok(HardwareEvent::ThermalModeChanged) => self
+                        .refresh(true)
+                        .await
+                        .then_some(Trigger::ThermalModeChanged),
+                    Ok(HardwareEvent::PeripheralLocksChanged) => {
+                        self.sync_hotkeys(false, true).await;
+                        None
+                    }
+                    Ok(HardwareEvent::WhiteBacklightChanged) => {
+                        self.sync_hotkeys(true, false).await;
+                        None
+                    }
+                    Ok(HardwareEvent::UtilityHotkey) => {
+                        self.sync_hotkeys(true, true).await;
+                        None
+                    }
+                    Ok(HardwareEvent::RefreshRateHotkey) => {
+                        let now = Instant::now();
+                        if last_refresh_hotkey.is_some_and(|last| {
+                            now.duration_since(last) < std::time::Duration::from_millis(600)
+                        }) {
+                            continue;
+                        }
+                        last_refresh_hotkey = Some(now);
+                        let mut controlled = self.hardware.lock().await;
+                        controlled.0.refresh_rate_hotkey().await;
+                        self.publish(controlled.0.snapshot());
+                        None
+                    }
+                    Ok(HardwareEvent::DisplayChanged) => {
+                        self.refresh(false).await;
+                        Some(Trigger::DisplayChanged)
+                    }
+                    Ok(HardwareEvent::PowerSourceChanged) => {
+                        self.refresh(false).await;
+                        let current = match power_status().ok().map(|status| status.ACLineStatus) {
+                            Some(1) => Some(Trigger::OnAc),
+                            Some(0) => Some(Trigger::OnBattery),
+                            _ => None,
+                        };
+                        if last_power == current {
+                            None
+                        } else {
+                            last_power = current;
+                            current
+                        }
+                    }
+                    Err(RecvError::Lagged(_)) => {
+                        self.refresh(false).await;
+                        None
+                    }
+                    Err(RecvError::Closed) => break,
+                };
+                if let Some(trigger) = trigger {
+                    self.emit(trigger.into());
+                }
+            }
+        }
+        std::future::pending::<()>().await;
+    }
+
+    async fn sync_hotkeys(&self, backlight: bool, locks: bool) {
+        for delay_ms in [0u64, 150] {
+            if delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            }
+            let mut controlled = self.hardware.lock().await;
+            if backlight {
+                controlled.0.refresh_white_backlight().await;
+            }
+            if locks {
+                controlled.0.refresh_peripheral_locks().await;
+            }
+            self.publish(controlled.0.snapshot());
+        }
+    }
+
+    async fn refresh(&self, from_hotkey: bool) -> bool {
+        let mut controlled = self.hardware.lock().await;
+        let (hardware, arbiter) = &mut *controlled;
+        let before = hardware.snapshot();
+        hardware.refresh().await;
+        let after = hardware.snapshot();
+        let now = Instant::now();
+        let external = from_hotkey && self.is_external_thermal_change(&before, &after, now);
+        if external && let Some(mode) = SoftwareMode::from_snapshot(&after) {
+            arbiter.set(mode.action(), ControlOrigin::User, &after, now);
+            let _ = self.manual_overrides.send(ManualOverrideEvent::ThermalMode);
+        }
+        self.publish(after);
+        external
+    }
+
+    pub fn set_background_sampling(&self, enabled: bool) {
+        self.background_sampling.send_if_modified(|current| {
+            if *current == enabled {
+                return false;
+            }
+            *current = enabled;
+            true
+        });
+    }
+
+    pub async fn monitor(&self, mock: bool) {
+        use legion_common::{Telemetry, Trigger};
+        use legion_hal::backends::{telemetry::SystemTelemetry, wmi::ThermalReadings};
+        use tokio::time::{Duration, MissedTickBehavior, interval};
+
+        let mut background = self.background_sampling.subscribe();
+        loop {
+            while !*background.borrow() && self.state.receiver_count() == 0 {
+                tokio::select! {
+                    () = self.monitor_requested.notified() => {},
+                    _ = background.changed() => {},
+                }
+            }
+            let always_sample = *background.borrow_and_update();
+            tracing::debug!(always_sample, "telemetry sampling started");
+            let mut source = (!mock).then(SystemTelemetry::open);
+            let thermal = if mock {
+                None
+            } else {
+                self.hardware.lock().await.0.thermal_monitor()
+            };
+            let mut ticks = interval(Duration::from_secs(1));
+            ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            let mut sample_number = 0u8;
+            let mut sensors = ThermalReadings::default();
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = background.changed() => break,
+                    _ = self.state.closed(), if !always_sample => break,
+                    _ = ticks.tick() => {
+                        if !always_sample && self.state.receiver_count() == 0 {
+                            break;
+                        }
+                        let poll_gpu = *self.gpu_clients.borrow() > 0;
+                        let (mut sample, gpu) = if let Some(source) = source.as_mut() {
+                            source.sample(poll_gpu)
+                        } else {
+                            (Telemetry {
+                                cpu_percent: Some(21 + sample_number % 12),
+                                cpu_celsius: Some(52 + i32::from(sample_number % 7)),
+                                cpu_mhz: Some(3100 + u32::from(sample_number % 8) * 120),
+                                gpu_celsius: poll_gpu.then(|| 43 + i32::from(sample_number % 5)),
+                                gpu_percent: poll_gpu.then(|| 15 + sample_number % 10),
+                                gpu_mhz: poll_gpu.then(|| 1440 + u32::from(sample_number % 5) * 45),
+                                gpu_power_mw: poll_gpu.then(|| 18_000 + u32::from(sample_number % 8) * 1800),
+                                gpu_vram_percent: poll_gpu.then(|| 12 + sample_number % 17),
+                                gpu_vram_used_mb: poll_gpu.then(|| 8192 * u32::from(12 + sample_number % 17) / 100),
+                                gpu_vram_total_mb: poll_gpu.then_some(8192),
+                                memory_percent: Some(46 + sample_number % 6),
+                                memory_used_mb: Some(15_100 + u32::from(sample_number % 6) * 180),
+                                memory_total_mb: Some(32_768),
+                                memory_mhz: Some(5200),
+                                fan1_rpm: Some(1700 + u32::from(sample_number % 4) * 100),
+                                fan2_rpm: Some(1600 + u32::from(sample_number % 4) * 100),
+                                battery_percent: Some(72),
+                                motherboard_celsius: Some(38),
+                            }, poll_gpu.then(|| legion_common::DiscreteGpu {
+                                state: legion_common::GpuRuntimeState::Active,
+                                processes: Some(vec![legion_common::GpuProcess { pid: 1234, name: "MockGpuApp.exe".into() }]),
+                            }))
+                        };
+                        if let Some(thermal) = &thermal {
+                            if sample_number.is_multiple_of(4) {
+                                sensors = tokio::time::timeout(Duration::from_millis(400), thermal.thermal_readings())
+                                    .await.unwrap_or_default();
+                            }
+                            sample.cpu_celsius = sensors.cpu_celsius;
+                            sample.fan1_rpm = sensors.fan1_rpm;
+                            sample.motherboard_celsius = sensors.motherboard_celsius;
+                            sample.fan2_rpm = sensors.fan2_rpm;
+                        }
+                        self.update_telemetry(sample, gpu);
+                        if always_sample && sample_number.is_multiple_of(2) {
+                            self.emit(Trigger::Temperature.into());
+                        }
+                        if sample_number.is_multiple_of(8) {
+                            self.refresh(false).await;
+                        } else if sample_number.is_multiple_of(2) {
+                            let mut controlled = self.hardware.lock().await;
+                            controlled.0.refresh_white_backlight().await;
+                            controlled.0.refresh_peripheral_locks().await;
+                            self.publish(controlled.0.snapshot());
+                        }
+                        sample_number = sample_number.wrapping_add(1);
+                    }
+                }
+            }
+            self.update_telemetry(Telemetry::default(), None);
+            tracing::debug!("telemetry sampling stopped");
+        }
+    }
+
+    pub async fn watch_games(&self, mut games: watch::Receiver<Vec<String>>) {
+        use legion_common::Trigger;
+        use std::collections::BTreeSet;
+        use tokio::time::{Duration, MissedTickBehavior, interval};
+
+        let mut previous = BTreeSet::new();
+        let mut ticks = interval(Duration::from_secs(2));
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            let current_games = games.borrow_and_update().clone();
+            tokio::select! {
+                biased;
+                result = games.changed() => {
+                    if result.is_err() { return; }
+                    previous.retain(|name| games.borrow().contains(name));
+                    continue;
+                }
+                _ = ticks.tick(), if !current_games.is_empty() => {}
+            }
+            match legion_hal::backends::processes::running(&current_games) {
+                Ok(current) => {
+                    for (trigger, names) in [
+                        (Trigger::GameStarted, current.difference(&previous)),
+                        (Trigger::GameStopped, previous.difference(&current)),
+                    ] {
+                        for executable in names {
+                            self.emit(AutomationEvent {
+                                trigger,
+                                executable: Some(executable.clone()),
+                            });
+                        }
+                    }
+                    previous = current;
+                }
+                Err(error) => tracing::debug!(%error, "could not enumerate configured games"),
+            }
+        }
+    }
+
+    fn update_telemetry(
+        &self,
+        sample: legion_common::Telemetry,
+        gpu: Option<legion_common::DiscreteGpu>,
+    ) {
+        self.state.send_if_modified(|state| {
+            if state.telemetry == sample && state.advanced.discrete_gpu == gpu {
+                return false;
+            }
+            state.telemetry = sample;
+            state.advanced.discrete_gpu = gpu;
+            true
+        });
+    }
+}
+
+#[cfg(test)]
+mod preset_transactions {
+    use super::*;
+    use legion_common::PowerLimit;
+    use legion_hal::MockHardware;
+
+    struct InjectFailure {
+        inner: MockHardware,
+        attempts: Vec<PowerLimit>,
+    }
+
+    impl Hardware for InjectFailure {
+        fn snapshot(&self) -> Snapshot {
+            self.inner.snapshot()
+        }
+        async fn refresh(&mut self) {}
+        async fn resume(&mut self) {}
+        async fn set_performance(&mut self, mode: PerformanceMode) -> Result<(), HalError> {
+            self.inner.set_performance(mode).await
+        }
+        async fn set_battery_conservation(&mut self, enabled: bool) -> Result<(), HalError> {
+            self.inner.set_battery_conservation(enabled).await
+        }
+        async fn apply_advanced(&mut self, action: AdvancedAction) -> Result<(), HalError> {
+            if let AdvancedAction::PowerLimit { limit, .. } = action {
+                self.attempts.push(limit);
+                self.inner.apply_advanced(action).await?;
+                if self.attempts.len() == 4 {
+                    // Simulate a firmware write that changed the setting but failed verification.
+                    return Err(HalError::Backend("injected readback failure".into()));
+                }
+                Ok(())
+            } else {
+                self.inner.apply_advanced(action).await
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rolls_back_four_limit_preset_in_reverse_order() {
+        use PowerLimit::*;
+        let service = LegionService::new(InjectFailure {
+            inner: MockHardware::default(),
+            attempts: Vec::new(),
+        });
+        let before = service
+            .apply_advanced(AdvancedAction::ActivateCustomMode)
+            .await
+            .unwrap();
+        let limits = [
+            (CpuPl1, 65),
+            (CpuTempLimit, 95),
+            (CpuPl2, 110),
+            (CpuPeak, 120),
+        ]
+        .into_iter()
+        .map(|(limit, watts)| PowerSetting { limit, watts })
+        .collect();
+        assert!(matches!(
+            service.apply_power_preset(limits).await,
+            Err(HalError::Backend(_))
+        ));
+        let hardware = &service.hardware.lock().await.0;
+        assert_eq!(
+            hardware.attempts,
+            [
+                CpuPeak,
+                CpuPl2,
+                CpuPl1,
+                CpuTempLimit,
+                CpuTempLimit,
+                CpuPl1,
+                CpuPl2,
+                CpuPeak
+            ]
+        );
+        assert_eq!(
+            hardware.snapshot().advanced.custom_power,
+            before.advanced.custom_power
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn battery_only_subscription_does_not_request_gpu_samples() {
+    let service = LegionService::new(legion_hal::MockHardware::default());
+    let (_battery, _passive) = service.subscribe(false);
+    assert_eq!(*service.gpu_clients.borrow(), 0);
+    let (dashboard, active) = service.subscribe(true);
+    assert_eq!(*service.gpu_clients.borrow(), 1);
+    drop((dashboard, active));
+    assert_eq!(*service.gpu_clients.borrow(), 0);
+}

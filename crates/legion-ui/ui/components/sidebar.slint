@@ -1,0 +1,98 @@
+import { Device, Page } from "../model.slint";
+import { Theme } from "../theme/tokens.slint";
+import { Action } from "controls.slint";
+
+export global Navigation {
+public pure function page-name(page: Page) -> string {
+    return page == Page.dashboard ? "性能总览"
+        : page == Page.performance ? "自定义模式"
+        : page == Page.gpu ? "显卡与显示"
+        : page == Page.battery ? "电池与电源"
+        : page == Page.keyboard ? "键盘与外设"
+        : page == Page.automation ? "自动化调度"
+        : page == Page.plugins ? "插件与扩展" : "设置与诊断";
+}
+}
+
+component Nav inherits Action {
+    in property <Page> page;
+    label: Navigation.page-name(root.page); flat: true;
+    selected: Device.page == root.page;
+    activated => {
+        if (root.page == Page.automation && Device.page == Page.automation) {
+            Device.overlay-detail = false;
+        }
+        Device.page = root.page;
+    }
+    if root.selected: Rectangle {
+        x: 0px; y: 10px; width: 2px; height: parent.height - 20px;
+        border-radius: 1px; background: Theme.accent;
+    }
+}
+
+export component Sidebar inherits Rectangle {
+    in-out property <bool> collapsed;
+    out property <string> tooltip: !root.collapsed ? "" : menu.hovered ? "展开侧栏" :
+        overview.hovered ? overview.label : performance.hovered ? performance.label :
+        gpu.hovered ? gpu.label : battery.hovered ? battery.label : keyboard.hovered ? keyboard.label :
+        automation.hovered ? automation.label : plugins.hovered ? plugins.label :
+        theme.hovered ? theme.label : settings.hovered ? settings.label : "";
+    out property <length> tooltip-y: menu.hovered ? menu.absolute-position.y :
+        overview.hovered ? overview.absolute-position.y : performance.hovered ? performance.absolute-position.y :
+        gpu.hovered ? gpu.absolute-position.y : battery.hovered ? battery.absolute-position.y :
+        keyboard.hovered ? keyboard.absolute-position.y : automation.hovered ? automation.absolute-position.y :
+        plugins.hovered ? plugins.absolute-position.y : theme.hovered ? theme.absolute-position.y : settings.absolute-position.y;
+    width: root.collapsed ? 56px : 200px;
+    background: Theme.sidebar;
+    Rectangle { x: parent.width - 1px; width: 1px; background: Theme.border; }
+    VerticalLayout {
+        padding: 10px; spacing: 5px;
+        HorizontalLayout {
+            height: 44px;
+            padding-left: root.collapsed ? 4px : 6px;
+            spacing: 10px;
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 28px; height: 28px; border-radius: 7px; background: Theme.selected;
+                    Path {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        width: 17px; height: 15px; viewbox-width: 20; viewbox-height: 18;
+                        commands: "M2 14 L10 3 L18 14 M5 14 L10 7 L15 14";
+                        stroke: Theme.accent; stroke-width: 1.5px;
+                    }
+                }
+            }
+            if !root.collapsed: Text {
+                text: "Legion Rust"; color: Theme.primary; font-size: 15px; font-weight: 700;
+                vertical-alignment: center; horizontal-stretch: 1;
+            }
+        }
+        Rectangle { height: 1px; background: Theme.border; }
+        Rectangle { height: 8px; }
+        overview := Nav { page: Page.dashboard; symbol: "\u{E9D9}"; icon-only: root.collapsed; }
+        performance := Nav { page: Page.performance; symbol: "\u{E9E9}"; icon-only: root.collapsed; visible: Device.custom-mode; }
+        gpu := Nav { page: Page.gpu; symbol: "\u{E7F4}"; icon-only: root.collapsed; visible: Device.display-visible; }
+        battery := Nav { page: Page.battery; symbol: "\u{E8BE}"; icon-only: root.collapsed; visible: Device.battery-visible; }
+        keyboard := Nav { page: Page.keyboard; symbol: "\u{E765}"; icon-only: root.collapsed; visible: Device.keyboard-visible; }
+        automation := Nav { page: Page.automation; symbol: "\u{EC7A}"; icon-only: root.collapsed; }
+        plugins := Nav { page: Page.plugins; symbol: "\u{E8F1}"; icon-only: root.collapsed; }
+        Rectangle { vertical-stretch: 1; min-height: 0px; }
+        Rectangle { height: 1px; background: Theme.border; }
+        Rectangle { height: 5px; }
+        theme := Action {
+            flat: true; icon-only: root.collapsed;
+            label: Theme.is-dark ? "切换白天模式" : "切换夜间模式";
+            symbol: Theme.is-dark ? "\u{E706}" : "\u{E708}";
+            activated => { Device.set-theme(Theme.is-dark ? 1 : 2); }
+        }
+        settings := Nav { page: Page.settings; symbol: "\u{E713}"; icon-only: root.collapsed; }
+        menu := Action {
+            flat: true; icon-only: root.collapsed;
+            symbol: root.collapsed ? "\u{E8A0}" : "\u{E89F}";
+            label: root.collapsed ? "展开侧栏" : "收起侧栏";
+            activated => { root.collapsed = !root.collapsed; }
+        }
+    }
+}

@@ -1,0 +1,992 @@
+use std::{
+    cell::{Cell, RefCell},
+    ffi::OsString,
+    io,
+    os::windows::{ffi::OsStringExt, process::CommandExt},
+    path::PathBuf,
+    rc::Rc,
+    sync::mpsc as ui_channel,
+    thread,
+    time::{Duration, Instant},
+};
+
+use legion_app::{ApiError, Client, IpcError, config, diagnose};
+use legion_common::{
+    AdvancedAction, AlwaysOnUsbMode, AutomationRule, Color, GraphicsMode, InstantBootMode,
+    PerformanceMode, PowerLimit, PowerSetting, SHOW_DASHBOARD_MESSAGE, Snapshot,
+};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use slint::{CloseRequestResponse, ComponentHandle, Model, Timer, TimerMode, Weak};
+use tokio::sync::{mpsc, oneshot, watch};
+use windows_sys::Win32::{
+    Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+    Graphics::Dwm::{
+        DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
+    },
+    UI::{
+        Controls::Dialogs::{
+            CommDlgExtendedError, GetSaveFileNameW, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
+            OFN_PATHMUSTEXIST, OPENFILENAMEW,
+        },
+        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+        WindowsAndMessaging::{
+            IsIconic, RegisterWindowMessageW, SIZE_MINIMIZED, WM_NCDESTROY, WM_SIZE,
+        },
+    },
+};
+
+use crate::{
+    AppWindow, Device, Page, Theme,
+    bindings::{ViewState, show_dashboard, show_game_status},
+    game_scheduler_editor::{self as game, Request as GameRequest, Response as GameResponse},
+    overlay_editor::{self as overlay, Request as OverlayRequest, Response as OverlayResponse},
+};
+
+enum Command {
+    Mode(PerformanceMode),
+    Conservation(bool),
+    Advanced(AdvancedAction),
+    ReloadPlugins,
+    Plugin(String, bool),
+    Automation(u32, Vec<AutomationRule>),
+    Game(GameRequest),
+    Overlay(OverlayRequest),
+    PowerPreset(Vec<PowerSetting>),
+    RefreshHost,
+    StopConflict(legion_common::ConflictSuite),
+    StopAllConflicts(Vec<legion_common::ConflictSuite>),
+    AgentAutostart(bool),
+    ManageLenovoStartup(bool),
+}
+
+enum Event {
+    Snapshot(Box<Snapshot>),
+    CommandFinished {
+        result: Result<Box<Snapshot>, String>,
+        automation: bool,
+    },
+    GameFinished(Result<GameResponse, IpcError>),
+    OverlayFinished(Result<OverlayResponse, IpcError>),
+    Disconnected,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Demand {
+    Dormant,
+    State,
+    Game,
+    Overlay,
+    Dashboard,
+    Passive,
+    Settings,
+}
+
+fn page_demand(page: Page, game_tab: bool, overlay_detail: bool) -> Demand {
+    match page {
+        Page::Dashboard | Page::Gpu => Demand::Dashboard,
+        Page::Automation if game_tab && overlay_detail => Demand::Overlay,
+        Page::Automation if game_tab => Demand::Game,
+        Page::Battery | Page::Keyboard => Demand::Passive,
+        Page::Settings => Demand::Settings,
+        _ => Demand::State,
+    }
+}
+
+pub fn run(mock: bool) -> Result<(), Box<dyn std::error::Error>> {
+    run_with_settings(mock, false)
+}
+
+pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::error::Error>> {
+    slint::BackendSelector::new()
+        .backend_name("winit".into())
+        .renderer_name("software".into())
+        .select()?;
+    let window = AppWindow::new()?;
+    let device = window.global::<Device>();
+    device.set_theme_mode(config::theme());
+    device.set_autostart(config::autostart());
+    show_dashboard(&device, Default::default());
+    if settings {
+        device.set_page(Page::Settings);
+    }
+    let state = Rc::new(RefCell::new(ViewState::default()));
+
+    let client = Client::new(mock)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let (commands, incoming) = mpsc::channel(1);
+    let (demand, activity) = watch::channel(Demand::Dormant);
+    let (events, updates) = ui_channel::channel();
+    let (shutdown, stop) = oneshot::channel();
+    let worker = thread::Builder::new()
+        .name("legion-ui-ipc".into())
+        .spawn(move || {
+            runtime.block_on(async {
+                tokio::select! {
+                    () = observe(&client, &events, activity) => {},
+                    () = apply_commands(&client, &events, incoming) => {},
+                    _ = stop => {},
+                }
+            });
+        })?;
+
+    let game_commands = commands.clone();
+    game::bind(&window, &state, move |request| {
+        game_commands.try_send(Command::Game(request)).is_ok()
+    });
+    let game_reads = commands.clone();
+    let overlay_commands = commands.clone();
+    overlay::bind(&window, &state, move |request| {
+        overlay_commands.try_send(Command::Overlay(request)).is_ok()
+    });
+    let overlay_reads = commands.clone();
+    bind_commands(&window, commands, &state);
+    bind_preferences(&window, &state);
+    crate::editor::bind(&window, &state);
+    crate::presets::bind(&window, &state);
+    let close_demand = demand.clone();
+    window.window().on_close_requested(move || {
+        close_demand.send_replace(Demand::Dormant);
+        // Let the backend handle the close event before ending its message loop.
+        slint::Timer::single_shot(Duration::ZERO, || {
+            slint::quit_event_loop().ok();
+        });
+        CloseRequestResponse::HideWindow
+    });
+    window.show()?;
+    let minimized = Rc::new(Cell::new(false));
+    let mut native_events = None;
+
+    let view = window.as_weak();
+    let timer = Timer::default();
+    let refresh_state = state.clone();
+    let mut restore_settings_on_disconnect = settings;
+    let mut last_theme = None;
+    let mut preference = -1;
+    let mut next_theme_check = Instant::now();
+    refresh_theme(&window, None);
+    timer.start(TimerMode::Repeated, Duration::from_millis(100), move || {
+        let Some(window) = view.upgrade() else { return };
+        let device = window.global::<Device>();
+        let native_handle = hwnd(&window);
+        // Winit may create the native window after entering its event loop.
+        if native_events.is_none()
+            && let Some(handle) = native_handle
+        {
+            native_events = NativeEvents::install(handle, demand.clone(), minimized.clone());
+        }
+        if native_events
+            .as_ref()
+            .is_some_and(|events| events.event_data.dashboard_requested.replace(false))
+        {
+            device.set_page(Page::Dashboard);
+            restore_settings_on_disconnect = false;
+        }
+        let active = if minimized.get()
+            || native_handle.is_some_and(|handle| unsafe { IsIconic(handle) } != 0)
+        {
+            Demand::Dormant
+        } else {
+            page_demand(
+                device.get_page(),
+                device.get_game_tab(),
+                device.get_overlay_detail(),
+            )
+        };
+        demand.send_if_modified(|value| {
+            let changed = *value != active;
+            *value = active;
+            changed
+        });
+        let mut state = refresh_state.borrow_mut();
+        for update in updates.try_iter() {
+            match update {
+                Event::Snapshot(snapshot) => state.update(&window, *snapshot),
+                Event::CommandFinished { result, automation } => {
+                    device.set_busy(false);
+                    match result {
+                        Ok(snapshot) => {
+                            if automation && let Some(extensions) = &snapshot.extensions {
+                                state.editor.accept(&window, extensions);
+                                device.set_notice("规则已应用到 Agent。".into());
+                            }
+                            state.update(&window, *snapshot);
+                        }
+                        Err(error) => device.set_error(error.into()),
+                    }
+                }
+                Event::GameFinished(result) => {
+                    let ViewState {
+                        game_editor,
+                        latest,
+                        ..
+                    } = &mut *state;
+                    if let Some(snapshot) = game_editor.finish(
+                        &device,
+                        latest
+                            .as_ref()
+                            .and_then(|state| state.advanced.custom_power.as_ref()),
+                        result,
+                    ) {
+                        state.update(&window, *snapshot);
+                    }
+                }
+                Event::OverlayFinished(result) => {
+                    if let Some(snapshot) = state.overlay_editor.finish(&device, result) {
+                        state.update(&window, *snapshot);
+                    }
+                }
+                Event::Disconnected => {
+                    state.game_editor.disconnect();
+                    state.overlay_editor.observe(&device, None);
+                    show_game_status(&device, None);
+                    if device.get_connected() {
+                        show_dashboard(&device, Default::default());
+                        if restore_settings_on_disconnect {
+                            device.set_page(Page::Settings);
+                        }
+                    }
+                    device.set_connected(false);
+                    device.set_writable(false);
+                }
+            }
+        }
+        game::refresh(&mut state, &device, active == Demand::Game, |request| {
+            game_reads.try_send(Command::Game(request)).is_ok()
+        });
+        overlay::refresh(&mut state, &device, active == Demand::Overlay, |request| {
+            overlay_reads.try_send(Command::Overlay(request)).is_ok()
+        });
+        let mode = device.get_theme_mode();
+        if mode != preference
+            || (mode == 0 && Instant::now() >= next_theme_check)
+            || last_theme.is_none()
+        {
+            preference = mode;
+            last_theme = refresh_theme(&window, last_theme);
+            next_theme_check = Instant::now() + Duration::from_millis(700);
+        }
+    });
+
+    let result = window.run();
+    timer.stop();
+    drop(timer);
+    let _ = shutdown.send(());
+    worker
+        .join()
+        .map_err(|_| io::Error::other("desktop IPC worker stopped unexpectedly"))?;
+    result?;
+    Ok(())
+}
+
+fn fan_draft(device: &Device) -> Option<[u16; 10]> {
+    device
+        .get_fan_draft()
+        .iter()
+        .map(u16::try_from)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?
+        .try_into()
+        .ok()
+}
+
+fn bind_commands(window: &AppWindow, queue: mpsc::Sender<Command>, state: &Rc<RefCell<ViewState>>) {
+    let device = window.global::<Device>();
+    let send = submitter(window, queue.clone());
+    device.on_set_mode(move |index| match index {
+        0 => send(Command::Mode(PerformanceMode::Quiet)),
+        1 => send(Command::Mode(PerformanceMode::Balanced)),
+        2 => send(Command::Mode(PerformanceMode::Performance)),
+        3 => send(Command::Advanced(AdvancedAction::ActivateCustomMode)),
+        _ => {}
+    });
+    let send = submitter(window, queue.clone());
+    device.on_set_conservation(move |value| send(Command::Conservation(value)));
+    let send = submitter(window, queue.clone());
+    device.on_set_rapid(move |enabled| {
+        send(Command::Advanced(AdvancedAction::RapidCharge { enabled }))
+    });
+    let send = submitter(window, queue.clone());
+    device.on_set_always_on_usb(move |value| {
+        let mode = match value {
+            0 => AlwaysOnUsbMode::Off,
+            1 => AlwaysOnUsbMode::OnWhenSleeping,
+            2 => AlwaysOnUsbMode::OnAlways,
+            _ => return,
+        };
+        send(Command::Advanced(AdvancedAction::AlwaysOnUsb { mode }));
+    });
+    let send = submitter(window, queue.clone());
+    device.on_set_night_charge(move |enabled| {
+        send(Command::Advanced(AdvancedAction::BatteryNightCharge {
+            enabled,
+        }));
+    });
+    let send = submitter(window, queue.clone());
+    device.on_set_flip_to_start(move |enabled| {
+        send(Command::Advanced(AdvancedAction::FlipToStart { enabled }));
+    });
+    let send = submitter(window, queue.clone());
+    device.on_set_instant_boot(move |value| {
+        let mode = match value {
+            0 => InstantBootMode::Off,
+            1 => InstantBootMode::AcAdapter,
+            2 => InstantBootMode::UsbPowerDelivery,
+            3 => InstantBootMode::AcAdapterAndUsbPowerDelivery,
+            _ => return,
+        };
+        send(Command::Advanced(AdvancedAction::InstantBoot { mode }));
+    });
+    let send = submitter(window, queue.clone());
+    device
+        .on_set_logo(move |enabled| send(Command::Advanced(AdvancedAction::LogoLight { enabled })));
+    let send = submitter(window, queue.clone());
+    device
+        .on_set_fn_lock(move |enabled| send(Command::Advanced(AdvancedAction::FnLock { enabled })));
+    let send = submitter(window, queue.clone());
+    device.on_set_win_key_lock(move |enabled| {
+        send(Command::Advanced(AdvancedAction::WinKeyLock { enabled }))
+    });
+    let send = submitter(window, queue.clone());
+    device.on_set_touchpad_lock(move |enabled| {
+        send(Command::Advanced(AdvancedAction::TouchpadLock { enabled }))
+    });
+    let send = submitter(window, queue.clone());
+    device.on_set_refresh(move |value| {
+        if let Ok(hz) = u32::try_from(value) {
+            send(Command::Advanced(AdvancedAction::RefreshRate { hz }));
+        }
+    });
+    let send = submitter(window, queue.clone());
+    device.on_set_hdr(move |enabled| send(Command::Advanced(AdvancedAction::Hdr { enabled })));
+    let send = submitter(window, queue.clone());
+    device.on_set_overdrive(move |enabled| {
+        send(Command::Advanced(AdvancedAction::Overdrive { enabled }))
+    });
+    let send = submitter(window, queue.clone());
+    device.on_restart_gpu(move || send(Command::Advanced(AdvancedAction::RestartDiscreteGpu)));
+    let send = submitter(window, queue.clone());
+    let view = window.as_weak();
+    device.on_set_screen_level(move |index| {
+        if let Some(window) = view.upgrade()
+            && let Ok(index) = usize::try_from(index)
+            && let Some(percent) = window
+                .global::<Device>()
+                .get_screen_levels()
+                .row_data(index)
+            && let Ok(percent) = u8::try_from(percent)
+        {
+            send(Command::Advanced(AdvancedAction::ScreenBrightness {
+                percent,
+            }));
+        }
+    });
+    let send = submitter(window, queue.clone());
+    device.on_set_graphics(move |value| {
+        let mode = match value {
+            0 => GraphicsMode::Hybrid,
+            1 => GraphicsMode::Discrete,
+            2 => GraphicsMode::HybridIGpuOnly,
+            3 => GraphicsMode::HybridAuto,
+            _ => return,
+        };
+        send(Command::Advanced(AdvancedAction::GraphicsMode { mode }));
+    });
+    let send = submitter(window, queue.clone());
+    device.on_set_power(move |index, watts| {
+        let Some(&limit) = usize::try_from(index)
+            .ok()
+            .and_then(|index| PowerLimit::ALL.get(index))
+        else {
+            return;
+        };
+        if let Ok(watts) = u32::try_from(watts) {
+            send(Command::Advanced(AdvancedAction::PowerLimit {
+                limit,
+                watts,
+            }));
+        }
+    });
+    let send = submitter(window, queue.clone());
+    device.on_toggle_fan_full_speed(move |enabled| {
+        send(Command::Advanced(AdvancedAction::FanFullSpeed { enabled }))
+    });
+    let send = submitter(window, queue.clone());
+    device.on_reset_fan_table(move || send(Command::Advanced(AdvancedAction::ResetFanTable)));
+    let weak = window.as_weak();
+    device.on_edit_fan_point(move |index, delta| {
+        let Some(window) = weak.upgrade() else { return };
+        let device = window.global::<Device>();
+        let Some(mut levels) = fan_draft(&device) else {
+            return;
+        };
+        let Ok(i) = usize::try_from(index) else {
+            return;
+        };
+        if i >= levels.len() {
+            return;
+        }
+        let Ok(next) = u16::try_from(i32::from(levels[i]).saturating_add(delta)) else {
+            return;
+        };
+        levels[i] = next;
+        if legion_common::validate_fan_table(&levels).is_ok() {
+            crate::bindings::set_fan_draft(&device, Some(levels));
+        }
+    });
+    let weak = window.as_weak();
+    let send = submitter(window, queue.clone());
+    device.on_apply_fan_table(move || {
+        if let Some(window) = weak.upgrade()
+            && let Some(levels) = fan_draft(&window.global::<Device>())
+        {
+            send(Command::Advanced(AdvancedAction::FanTable { levels }));
+        }
+    });
+    let send = submitter(window, queue.clone());
+    device.on_set_brightness(move |level| {
+        if let Ok(level) = u8::try_from(level) {
+            send(Command::Advanced(AdvancedAction::KeyboardBrightness {
+                level,
+            }));
+        }
+    });
+    let send = submitter(window, queue.clone());
+    let view = window.as_weak();
+    device.on_set_zones(move |a, b, c, d| {
+        if let [Some(a), Some(b), Some(c), Some(d)] = [a, b, c, d].map(|color| parse_color(&color))
+        {
+            send(Command::Advanced(AdvancedAction::KeyboardZones {
+                colors: [a, b, c, d],
+            }));
+        } else if let Some(window) = view.upgrade() {
+            window
+                .global::<Device>()
+                .set_error("请输入六位十六进制颜色，例如 #80C8FF。".into());
+        }
+    });
+    let send = submitter(window, queue.clone());
+    device.on_reload_plugins(move || send(Command::ReloadPlugins));
+    let send = submitter(window, queue.clone());
+    device.on_toggle_plugin(move |id, enabled| send(Command::Plugin(id.into(), enabled)));
+    let send = submitter(window, queue.clone());
+    let view = window.as_weak();
+    let data = state.clone();
+    device.on_apply_automation(move || match data.borrow().editor.command() {
+        Ok((revision, rules)) => send(Command::Automation(revision, rules)),
+        Err(error) => {
+            if let Some(window) = view.upgrade() {
+                window.global::<Device>().set_error(error.into());
+            }
+        }
+    });
+    let send = submitter(window, queue.clone());
+    device.on_refresh_host_settings(move || send(Command::RefreshHost));
+    let send = submitter(window, queue.clone());
+    device.on_manage_lenovo_startup(move |pause| send(Command::ManageLenovoStartup(pause)));
+    let send = submitter(window, queue.clone());
+    device.on_stop_conflict_suite(move |id| {
+        if let Ok(index) = usize::try_from(id)
+            && let Some(&suite) = legion_common::ConflictSuite::ALL.get(index)
+        {
+            send(Command::StopConflict(suite));
+        }
+    });
+    let send = submitter(window, queue.clone());
+    let view = window.as_weak();
+    device.on_stop_all_conflicts(move || {
+        let Some(window) = view.upgrade() else { return };
+        let suites: Vec<_> = window
+            .global::<Device>()
+            .get_conflict_suites()
+            .iter()
+            .filter(|row| row.can_stop)
+            .filter_map(|row| {
+                usize::try_from(row.id)
+                    .ok()
+                    .and_then(|index| legion_common::ConflictSuite::ALL.get(index).copied())
+            })
+            .collect();
+        if !suites.is_empty() {
+            send(Command::StopAllConflicts(suites));
+        }
+    });
+    let send = submitter(window, queue.clone());
+    device.on_set_agent_autostart(move |enabled| send(Command::AgentAutostart(enabled)));
+    let send = submitter(window, queue);
+    let view = window.as_weak();
+    let data = state.clone();
+    device.on_apply_preset(
+        move |name| match crate::presets::find(&data.borrow(), &name) {
+            Ok(limits) => send(Command::PowerPreset(limits)),
+            Err(error) => {
+                if let Some(window) = view.upgrade() {
+                    window.global::<Device>().set_error(error.into());
+                }
+            }
+        },
+    );
+}
+
+fn parse_color(input: &str) -> Option<Color> {
+    let input = input.trim();
+    let hex = input.strip_prefix('#').unwrap_or(input);
+    if hex.len() != 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let [_, red, green, blue] = u32::from_str_radix(hex, 16).ok()?.to_be_bytes();
+    Some(Color { red, green, blue })
+}
+
+fn submitter(window: &AppWindow, queue: mpsc::Sender<Command>) -> impl Fn(Command) + 'static {
+    let view = window.as_weak();
+    move |command| {
+        if let Some(window) = view.upgrade() {
+            let device = window.global::<Device>();
+            if device.get_connected() && !device.get_busy() && queue.try_send(command).is_ok() {
+                device.set_busy(true);
+                device.set_error("".into());
+                device.set_notice("".into());
+            }
+        }
+    }
+}
+
+fn bind_preferences(window: &AppWindow, state: &Rc<RefCell<ViewState>>) {
+    let device = window.global::<Device>();
+    let view = window.as_weak();
+    device.on_set_theme(move |mode| {
+        if let Some(window) = view.upgrade() {
+            let device = window.global::<Device>();
+            device.set_theme_mode(mode);
+            refresh_theme(&window, None);
+            if let Err(error) = config::set_theme(mode) {
+                device.set_error(format!("无法保存主题设置（{error}）").into());
+            }
+        }
+    });
+    let view = window.as_weak();
+    device.on_set_autostart(move |enabled| {
+        if let Some(window) = view.upgrade() {
+            let device = window.global::<Device>();
+            match config::set_autostart(enabled) {
+                Ok(()) => device.set_autostart(enabled),
+                Err(error) => device.set_error(format!("无法更改自启设置（{error}）").into()),
+            }
+        }
+    });
+    let view = window.as_weak();
+    device.on_open_services(move || {
+        if let Err(error) = std::process::Command::new("mmc.exe")
+            .arg("services.msc")
+            .creation_flags(0x0800_0000)
+            .spawn()
+            && let Some(window) = view.upgrade()
+        {
+            window
+                .global::<Device>()
+                .set_error(format!("无法打开 Windows 服务（{error}）").into());
+        }
+    });
+    let data = state.clone();
+    let view = window.as_weak();
+    device.on_export_report(move || {
+        let bytes = data
+            .borrow()
+            .latest
+            .as_ref()
+            .map(|state| serde_json::to_vec_pretty(&diagnose::report(state)));
+        match bytes {
+            Some(Ok(json)) => export(&view, "legion-diagnostics.json", "json", &json),
+            Some(Err(error)) => {
+                if let Some(window) = view.upgrade() {
+                    window
+                        .global::<Device>()
+                        .set_error(format!("无法生成诊断报告（{error}）").into());
+                }
+            }
+            None => {}
+        }
+    });
+    let data = state.clone();
+    let view = window.as_weak();
+    device.on_export_automation(move || {
+        let content = data.borrow().editor.export();
+        match content {
+            Ok(toml) => export(&view, "legion-automation.toml", "toml", toml.as_bytes()),
+            Err(error) => {
+                if let Some(window) = view.upgrade() {
+                    window.global::<Device>().set_error(error.into());
+                }
+            }
+        }
+    });
+}
+
+async fn observe(
+    client: &Client,
+    events: &ui_channel::Sender<Event>,
+    mut activity: watch::Receiver<Demand>,
+) {
+    loop {
+        let demand = *activity.borrow_and_update();
+        tokio::select! {
+            _ = activity.changed() => {}
+            () = observe_while(client, events, demand) => {}
+        }
+    }
+}
+
+async fn observe_while(client: &Client, events: &ui_channel::Sender<Event>, demand: Demand) {
+    match demand {
+        Demand::Dormant => std::future::pending::<()>().await,
+        Demand::Settings => loop {
+            // Ask the live host only if it advertises the new optional settings block.
+            // Older v1 Agents still link normally and simply don't expose the new controls.
+            let result = match client.snapshot().await {
+                Ok(state)
+                    if state
+                        .extensions
+                        .as_ref()
+                        .is_some_and(|ext| ext.host_settings.is_some()) =>
+                {
+                    client.refresh_host_settings().await.or(Ok(state))
+                }
+                state => state,
+            };
+            send_snapshot(events, result);
+            tokio::time::sleep(Duration::from_secs(8)).await;
+        },
+        Demand::State | Demand::Game | Demand::Overlay => loop {
+            send_snapshot(events, client.snapshot().await);
+            tokio::time::sleep(Duration::from_secs(if demand == Demand::Game {
+                1
+            } else {
+                3
+            }))
+            .await;
+        },
+        Demand::Dashboard | Demand::Passive => loop {
+            let result = if demand == Demand::Dashboard {
+                client.subscribe().await
+            } else {
+                client.subscribe_with_gpu(false).await
+            };
+            match result {
+                Ok((snapshot, mut subscription)) => {
+                    let _ = events.send(Event::Snapshot(Box::new(snapshot)));
+                    while let Ok(snapshot) = subscription.next().await {
+                        let _ = events.send(Event::Snapshot(Box::new(snapshot)));
+                    }
+                }
+                Err(_) if demand == Demand::Passive => {
+                    send_snapshot(events, client.snapshot().await);
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    continue;
+                }
+                Err(_) => {}
+            }
+            let _ = events.send(Event::Disconnected);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        },
+    }
+}
+
+fn send_snapshot<E>(events: &ui_channel::Sender<Event>, result: Result<Snapshot, E>) {
+    let event = result.map_or(Event::Disconnected, |state| {
+        Event::Snapshot(Box::new(state))
+    });
+    let _ = events.send(event);
+}
+
+async fn apply_commands(
+    client: &Client,
+    events: &ui_channel::Sender<Event>,
+    mut queue: mpsc::Receiver<Command>,
+) {
+    while let Some(command) = queue.recv().await {
+        let command = match command {
+            Command::Game(request) => {
+                let _ = events.send(Event::GameFinished(game::run(client, request).await));
+                continue;
+            }
+            Command::Overlay(request) => {
+                let _ = events.send(Event::OverlayFinished(overlay::run(client, request).await));
+                continue;
+            }
+            command => command,
+        };
+        let automation = matches!(command, Command::Automation(..));
+        let result = match command {
+            Command::Game(_) | Command::Overlay(_) => unreachable!(),
+            Command::Mode(mode) => client.set_performance(mode).await,
+            Command::Conservation(enabled) => client.set_battery_conservation(enabled).await,
+            Command::Advanced(action) => client.apply(action).await,
+            Command::ReloadPlugins => client.reload_plugins().await,
+            Command::Plugin(id, enabled) => client.set_plugin_enabled(id, enabled).await,
+            Command::Automation(revision, rules) => {
+                client.replace_automation(revision, rules).await
+            }
+            Command::PowerPreset(limits) => client.apply_power_preset(limits).await,
+            Command::RefreshHost => client.refresh_host_settings().await,
+            Command::StopConflict(suite) => client.manage_conflict_suite(suite, true).await,
+            Command::StopAllConflicts(suites) => {
+                let mut latest = None;
+                let mut failure = None;
+                for suite in suites {
+                    match client.manage_conflict_suite(suite, true).await {
+                        Ok(snapshot) => latest = Some(snapshot),
+                        Err(error) => {
+                            failure = Some(error);
+                            break;
+                        }
+                    }
+                }
+                match (failure, latest) {
+                    (Some(error), _) => Err(error),
+                    (None, Some(snapshot)) => Ok(snapshot),
+                    (None, None) => client.refresh_host_settings().await,
+                }
+            }
+            Command::AgentAutostart(enabled) => client.set_agent_autostart(enabled).await,
+            Command::ManageLenovoStartup(pause) => client.manage_lenovo_startup(pause).await,
+        };
+        let _ = events.send(Event::CommandFinished {
+            result: result.map(Box::new).map_err(command_error),
+            automation,
+        });
+    }
+}
+
+pub(crate) fn command_error(error: IpcError) -> String {
+    match error {
+        IpcError::Api(ApiError::IncompatibleVersion) => "Agent 和界面的版本不兼容。",
+        IpcError::Api(ApiError::Unsupported) => "当前设备或模式不支持此操作。",
+        IpcError::Api(ApiError::AccessDenied) => "驱动拒绝访问，请检查 Agent 的运行权限。",
+        IpcError::Api(ApiError::RequiresAc) => "请接通交流电源后重试。",
+        IpcError::Api(ApiError::Conflict) => "联想官方软件正在运行，请前往「设置与诊断」关闭。",
+        IpcError::Api(ApiError::InvalidValue) => "请求的数值或配置超出设备允许的范围。",
+        IpcError::Api(ApiError::ControlLease) => "有更高优先级的操作正在使用此功能。",
+        IpcError::Api(ApiError::Backend) => "设备操作失败，请查看 Agent 日志。",
+        IpcError::Api(ApiError::NoActiveGame) => "未检测到运行中的游戏，未执行内存清理。",
+        IpcError::Api(ApiError::AutomationChanged) => "规则已在其他窗口更改，请撤销修改后重试。",
+        IpcError::Api(ApiError::OverlayChanged) => "悬浮监控配置已在其他窗口更改。",
+        IpcError::Timeout => "等待 Agent 响应超时。",
+        IpcError::UnexpectedResponse => "Agent 返回了无法识别的响应。",
+        IpcError::Io(error) => return format!("无法连接 Agent（{error}）"),
+    }
+    .into()
+}
+
+fn hwnd(window: &AppWindow) -> Option<HWND> {
+    let handle = window.window().window_handle();
+    match handle.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get() as HWND),
+        _ => None,
+    }
+}
+
+struct NativeEvents {
+    handle: HWND,
+    event_data: Box<NativeEventData>,
+}
+
+struct NativeEventData {
+    demand: watch::Sender<Demand>,
+    minimized: Rc<Cell<bool>>,
+    show_dashboard_message: u32,
+    dashboard_requested: Cell<bool>,
+}
+
+impl NativeEvents {
+    fn install(
+        handle: HWND,
+        demand: watch::Sender<Demand>,
+        minimized: Rc<Cell<bool>>,
+    ) -> Option<Self> {
+        let name: Vec<u16> = SHOW_DASHBOARD_MESSAGE.encode_utf16().chain([0]).collect();
+        let data = Box::new(NativeEventData {
+            demand,
+            minimized,
+            show_dashboard_message: unsafe { RegisterWindowMessageW(name.as_ptr()) },
+            dashboard_requested: Cell::new(false),
+        });
+        let address = (&*data as *const NativeEventData) as usize;
+        // The subclass runs on Slint's window thread and borrows these fields until removal.
+        let installed = unsafe { SetWindowSubclass(handle, Some(window_event), 1, address) };
+        (installed != 0).then_some(Self {
+            handle,
+            event_data: data,
+        })
+    }
+}
+
+impl Drop for NativeEvents {
+    fn drop(&mut self) {
+        // Unregister before releasing the callback data. A destroyed HWND was already unregistered.
+        unsafe { RemoveWindowSubclass(self.handle, Some(window_event), 1) };
+    }
+}
+
+unsafe extern "system" fn window_event(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    data: usize,
+) -> LRESULT {
+    // The reference remains valid for the lifetime of the installed subclass.
+    let events = unsafe { &*(data as *const NativeEventData) };
+    if events.show_dashboard_message != 0 && message == events.show_dashboard_message {
+        events.dashboard_requested.set(true);
+        return 0;
+    }
+    if message == WM_SIZE {
+        let minimized = wparam == SIZE_MINIMIZED as usize;
+        events.minimized.set(minimized);
+        if minimized {
+            events.demand.send_replace(Demand::Dormant);
+        }
+    }
+    if message == WM_NCDESTROY {
+        unsafe { RemoveWindowSubclass(hwnd, Some(window_event), id) };
+    }
+    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+}
+
+fn refresh_theme(window: &AppWindow, applied: Option<bool>) -> Option<bool> {
+    let dark = match window.global::<Device>().get_theme_mode() {
+        1 => false,
+        2 => true,
+        _ => config::system_dark(),
+    };
+    window.global::<Theme>().set_is_dark(dark);
+    if applied == Some(dark) {
+        return applied;
+    }
+    let handle = hwnd(window)?;
+    let dark_mode = i32::from(dark);
+    let caption: u32 = if dark { 0x00211b18 } else { 0x00efecea };
+    let text: u32 = if dark { 0x00f6f4f3 } else { 0x00271811 };
+    // The HWND belongs to this component. The three attributes take one 32-bit value each.
+    unsafe {
+        DwmSetWindowAttribute(
+            handle,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            (&raw const dark_mode).cast(),
+            4,
+        );
+        DwmSetWindowAttribute(
+            handle,
+            DWMWA_CAPTION_COLOR as u32,
+            (&raw const caption).cast(),
+            4,
+        );
+        DwmSetWindowAttribute(handle, DWMWA_TEXT_COLOR as u32, (&raw const text).cast(), 4);
+    }
+    Some(dark)
+}
+
+fn export(view: &Weak<AppWindow>, default_name: &str, extension: &str, bytes: &[u8]) {
+    let Some(window) = view.upgrade() else { return };
+    let device = window.global::<Device>();
+    match save_path(hwnd(&window), default_name, extension) {
+        Ok(Some(path)) => match std::fs::write(path, bytes) {
+            Ok(()) => device.set_notice("文件已导出。".into()),
+            Err(error) => device.set_error(format!("无法写入文件（{error}）").into()),
+        },
+        Ok(None) => {}
+        Err(error) => device.set_error(format!("无法打开保存窗口（{error}）").into()),
+    }
+}
+
+fn save_path(owner: Option<HWND>, name: &str, extension: &str) -> io::Result<Option<PathBuf>> {
+    let mut file = vec![0u16; 4096];
+    for (slot, unit) in file.iter_mut().zip(name.encode_utf16()) {
+        *slot = unit;
+    }
+    let suffix: Vec<_> = extension.encode_utf16().chain([0]).collect();
+    let filter: Vec<_> = format!(
+        "{} (*.{extension})\0*.{extension}\0\0",
+        extension.to_uppercase()
+    )
+    .encode_utf16()
+    .collect();
+    let mut options = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner.unwrap_or_default(),
+        lpstrFilter: filter.as_ptr(),
+        nFilterIndex: 1,
+        lpstrFile: file.as_mut_ptr(),
+        nMaxFile: file.len() as u32,
+        lpstrDefExt: suffix.as_ptr(),
+        Flags: OFN_NOCHANGEDIR | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST,
+        ..Default::default()
+    };
+    // The save dialog borrows buffers for this synchronous call.
+    if unsafe { GetSaveFileNameW(&mut options) } != 0 {
+        let length = file
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(file.len());
+        return Ok(Some(PathBuf::from(OsString::from_wide(&file[..length]))));
+    }
+    let error = unsafe { CommDlgExtendedError() };
+    if error == 0 {
+        Ok(None)
+    } else {
+        Err(io::Error::other(format!("Win32 dialog {error:#x}")))
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+mod battery_subscription_tests {
+    use super::*;
+
+    #[test]
+    fn overlay_settings_uses_snapshot_only_demand() {
+        assert!(page_demand(Page::Automation, true, true) == Demand::Overlay);
+        assert!(page_demand(Page::Automation, true, false) == Demand::Game);
+        assert!(page_demand(Page::Automation, false, true) == Demand::State);
+        assert!(page_demand(Page::Dashboard, true, true) == Demand::Dashboard);
+    }
+
+    #[tokio::test]
+    #[ignore = "82WM acceptance: requires an isolated, elevated real Agent with no dashboard clients"]
+    async fn real_battery_page_streams_without_gpu_telemetry() {
+        i_slint_backend_testing::init_no_event_loop();
+        let window = AppWindow::new().unwrap();
+        let device = window.global::<Device>();
+        device.set_page(Page::Battery);
+        let client = Client::new(false).unwrap();
+        let (events, updates) = ui_channel::channel();
+        let mut view = ViewState::default();
+        tokio::select! {
+            () = observe_while(&client, &events, page_demand(device.get_page(), false, false)) => {
+                panic!("battery observation exited early");
+            }
+            () = async {
+                let mut ticks = 0;
+                while ticks < 12 {
+                    if let Ok(Event::Snapshot(snapshot)) = updates.try_recv() {
+                        assert!(!snapshot.mock);
+                        assert!(snapshot.telemetry.gpu_celsius.is_none());
+                        assert!(snapshot.telemetry.gpu_percent.is_none());
+                        assert!(snapshot.telemetry.gpu_mhz.is_none());
+                        assert!(snapshot.advanced.discrete_gpu.is_none());
+                        let battery = snapshot.advanced.battery_health.as_ref().unwrap();
+                        println!("battery page: {:.1} °C; GPU fields absent", f64::from(battery.temp_deci_c.unwrap()) / 10.0);
+                        view.update(&window, *snapshot);
+                        assert!(device.get_battery_visible());
+                        assert_eq!(device.get_page(), Page::Battery);
+                        ticks += 1;
+                    }
+                    tokio::time::sleep(Duration::from_millis(75)).await;
+                }
+            } => {}
+            () = tokio::time::sleep(Duration::from_secs(25)) => panic!("battery stream timed out"),
+        }
+    }
+}

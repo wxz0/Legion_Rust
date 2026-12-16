@@ -1,0 +1,681 @@
+use legion_common::{
+    AdvancedAction, AutomationRule, HalError, PerformanceMode, PowerSetting, Snapshot,
+};
+use serde::{Deserialize, Serialize};
+
+pub fn supports_rule(
+    rule: &AutomationRule,
+    godmode_v2: bool,
+    power_settings: bool,
+    display_controls: bool,
+    peripheral_locks: bool,
+) -> bool {
+    rule.actions.iter().all(|action| match action {
+        legion_common::ControlAction::Device { command } => {
+            if command.is_peripheral_lock() {
+                peripheral_locks
+            } else if command.is_display_extension() {
+                display_controls
+            } else if command.is_power_setting() {
+                power_settings
+            } else {
+                godmode_v2 || command.is_legacy()
+            }
+        }
+        _ => true,
+    })
+}
+
+pub fn adapt_state(
+    mut state: Snapshot,
+    godmode_v2: bool,
+    power_settings: bool,
+    display_controls: bool,
+    peripheral_locks: bool,
+) -> Snapshot {
+    if !godmode_v2 && let Some(tuning) = &mut state.advanced.custom_power {
+        // Older v1 clients recognize only these limit IDs and linear ranges.
+        tuning
+            .limits
+            .retain(|limit| limit.limit.is_legacy() && limit.step_watts != 0);
+        tuning.fan_table = None;
+        tuning.fan_full_speed = None;
+    }
+    if !display_controls
+        && state
+            .advanced
+            .graphics
+            .is_some_and(legion_common::GraphicsMode::is_extended)
+    {
+        state.advanced.graphics = Some(legion_common::GraphicsMode::Hybrid);
+    }
+    if let Some(extensions) = &mut state.extensions {
+        extensions.automation.retain(|rule| {
+            supports_rule(
+                rule,
+                godmode_v2,
+                power_settings,
+                display_controls,
+                peripheral_locks,
+            )
+        });
+    }
+    state
+}
+
+pub const VERSION: u16 = 1;
+pub const MAX_FRAME: usize = 64 * 1024;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Request {
+    pub version: u16,
+    pub id: u64,
+    /// Opt in to enum variants that older v1 clients cannot deserialize.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub godmode_v2: bool,
+    /// Independently opt in to battery power settings in automation action enums.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub power_settings: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub display_controls: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub peripheral_locks: bool,
+    /// Opt in to Steam candidates in game scheduler discovery replies.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_steam: bool,
+    #[serde(flatten)]
+    pub call: Call,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "method", content = "params")]
+pub enum Call {
+    #[serde(rename = "settings.refresh")]
+    RefreshHostSettings,
+    #[serde(rename = "settings.conflict_suite")]
+    ManageConflictSuite {
+        suite: legion_common::ConflictSuite,
+        disable: bool,
+    },
+    #[serde(rename = "settings.lenovo_startup")]
+    ManageLenovoStartup { pause: bool },
+    #[serde(rename = "settings.agent_autostart")]
+    SetAgentAutostart { enabled: bool },
+    #[serde(rename = "state.get")]
+    GetState,
+    #[serde(rename = "state.subscribe")]
+    Subscribe,
+    #[serde(rename = "state.subscribe_passive")]
+    SubscribePassive,
+    #[serde(rename = "performance.set_mode")]
+    SetPerformance { mode: PerformanceMode },
+    #[serde(rename = "battery.set_conservation")]
+    SetBatteryConservation { enabled: bool },
+    #[serde(rename = "device.apply")]
+    Apply(AdvancedAction),
+    #[serde(rename = "plugins.reload")]
+    ReloadPlugins,
+    #[serde(rename = "plugins.set_enabled")]
+    SetPluginEnabled { id: String, enabled: bool },
+    #[serde(rename = "automation.replace")]
+    ReplaceAutomation {
+        revision: u32,
+        rules: Vec<AutomationRule>,
+    },
+    #[serde(rename = "performance.apply_preset")]
+    ApplyPowerPreset { limits: Vec<PowerSetting> },
+    #[serde(rename = "game_scheduler.get_config")]
+    GameSchedulerGetConfig,
+    #[serde(rename = "game_scheduler.replace_config")]
+    GameSchedulerReplaceConfig {
+        revision: u32,
+        config: Box<legion_common::game_scheduler::GameSchedulerConfig>,
+    },
+    #[serde(rename = "game_scheduler.set_paused")]
+    GameSchedulerSetPaused { paused: bool },
+    #[serde(rename = "game_scheduler.discover_games")]
+    GameSchedulerDiscoverGames,
+    #[serde(rename = "game_scheduler.test_popup")]
+    GameSchedulerTestPopup,
+    #[serde(rename = "game_scheduler.clean_memory")]
+    GameSchedulerCleanMemory {
+        mode: legion_common::game_scheduler::MemoryCleanupMode,
+    },
+    #[serde(rename = "overlay.get_config")]
+    OverlayGetConfig,
+    #[serde(rename = "overlay.replace_config")]
+    OverlayReplaceConfig {
+        revision: u32,
+        config: Box<legion_common::overlay::OverlayConfig>,
+    },
+    #[serde(rename = "overlay.set_enabled")]
+    OverlaySetEnabled { enabled: bool },
+    #[serde(rename = "overlay.set_drag_mode")]
+    OverlaySetDragMode { unlocked: bool },
+}
+
+impl Call {
+    pub fn is_game_scheduler(&self) -> bool {
+        matches!(
+            self,
+            Self::GameSchedulerGetConfig
+                | Self::GameSchedulerReplaceConfig { .. }
+                | Self::GameSchedulerSetPaused { .. }
+                | Self::GameSchedulerDiscoverGames
+                | Self::GameSchedulerTestPopup
+                | Self::GameSchedulerCleanMemory { .. }
+        )
+    }
+
+    pub fn is_overlay(&self) -> bool {
+        matches!(
+            self,
+            Self::OverlayGetConfig
+                | Self::OverlayReplaceConfig { .. }
+                | Self::OverlaySetEnabled { .. }
+                | Self::OverlaySetDragMode { .. }
+        )
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum Message {
+    Response(Response),
+    Event(Event),
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Response {
+    pub version: u16,
+    pub id: u64,
+    #[serde(flatten)]
+    pub outcome: Outcome,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Result(Box<Snapshot>),
+    GameSchedulerConfig(Box<legion_common::game_scheduler::GameSchedulerConfig>),
+    DiscoveredGames(Vec<legion_common::game_scheduler::DiscoveredGame>),
+    OverlayConfig(Box<legion_common::overlay::OverlayConfig>),
+    Error(ApiError),
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Event {
+    pub version: u16,
+    #[serde(flatten)]
+    pub update: Update,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "event", content = "data")]
+pub enum Update {
+    #[serde(rename = "state.changed")]
+    StateChanged(Box<Snapshot>),
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, thiserror::Error)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiError {
+    #[error("incompatible IPC protocol version")]
+    IncompatibleVersion,
+    #[error("unsupported hardware feature")]
+    Unsupported,
+    #[error("hardware access denied")]
+    AccessDenied,
+    #[error("this operation requires AC power")]
+    RequiresAc,
+    #[error("another Lenovo controller may be active")]
+    Conflict,
+    #[error("the requested value is outside the active hardware range")]
+    InvalidValue,
+    #[error("a higher-priority control source currently holds this resource")]
+    ControlLease,
+    #[error("memory cleanup requires an active detected game")]
+    NoActiveGame,
+    #[error("settings changed in another client")]
+    AutomationChanged,
+    #[error("overlay settings changed in another client")]
+    OverlayChanged,
+    #[error("hardware operation failed; see agent logs")]
+    Backend,
+}
+
+impl From<&HalError> for ApiError {
+    fn from(error: &HalError) -> Self {
+        match error {
+            HalError::Unsupported => Self::Unsupported,
+            HalError::AccessDenied => Self::AccessDenied,
+            HalError::RequiresAc => Self::RequiresAc,
+            HalError::Conflict => Self::Conflict,
+            HalError::InvalidValue => Self::InvalidValue,
+            HalError::ControlLease => Self::ControlLease,
+            HalError::Backend(_) => Self::Backend,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use legion_common::{AlwaysOnUsbMode, ControlAction, Extensions, Trigger};
+
+    #[test]
+    fn old_clients_keep_the_hybrid_value_without_new_action_variants() {
+        let rule = AutomationRule {
+            enabled: true,
+            trigger: Trigger::OnAc,
+            executable: None,
+            gpu_celsius_at_least: None,
+            cooldown_seconds: 10,
+            actions: vec![ControlAction::Device {
+                command: AdvancedAction::LogoLight { enabled: true },
+            }],
+        };
+        assert!(!supports_rule(&rule, true, true, false, false));
+        assert!(supports_rule(&rule, true, true, true, false));
+        let state = Snapshot {
+            mock: false,
+            performance_mode: None,
+            performance_modes: Vec::new(),
+            battery_conservation: None,
+            machine: None,
+            conflicts: None,
+            telemetry: Default::default(),
+            advanced: legion_common::AdvancedState {
+                graphics: Some(legion_common::GraphicsMode::HybridAuto),
+                ..Default::default()
+            },
+            active_plugins: Vec::new(),
+            extensions: None,
+        };
+        assert_eq!(
+            adapt_state(state.clone(), true, true, false, false)
+                .advanced
+                .graphics,
+            Some(legion_common::GraphicsMode::Hybrid)
+        );
+        assert_eq!(
+            adapt_state(state, true, true, true, false)
+                .advanced
+                .graphics,
+            Some(legion_common::GraphicsMode::HybridAuto)
+        );
+    }
+
+    #[test]
+    fn wp1_clients_can_keep_godmode_without_receiving_wp2_action_variants() {
+        let rule = |command| AutomationRule {
+            enabled: true,
+            trigger: Trigger::OnAc,
+            executable: None,
+            gpu_celsius_at_least: None,
+            cooldown_seconds: 10,
+            actions: vec![ControlAction::Device { command }],
+        };
+        let mut state = Snapshot {
+            mock: true,
+            performance_mode: None,
+            performance_modes: Vec::new(),
+            battery_conservation: None,
+            machine: None,
+            conflicts: None,
+            telemetry: Default::default(),
+            advanced: Default::default(),
+            active_plugins: Vec::new(),
+            extensions: Some(Extensions {
+                automation: vec![
+                    rule(AdvancedAction::FanFullSpeed { enabled: true }),
+                    rule(AdvancedAction::AlwaysOnUsb {
+                        mode: AlwaysOnUsbMode::OnAlways,
+                    }),
+                ],
+                ..Default::default()
+            }),
+        };
+        state.advanced.always_on_usb = Some(AlwaysOnUsbMode::Off);
+        let wp1 = adapt_state(state.clone(), true, false, false, false);
+        assert_eq!(wp1.advanced.always_on_usb, Some(AlwaysOnUsbMode::Off));
+        assert_eq!(wp1.extensions.unwrap().automation.len(), 1);
+        assert!(
+            adapt_state(state.clone(), false, false, false, false)
+                .extensions
+                .unwrap()
+                .automation
+                .is_empty()
+        );
+        assert_eq!(
+            adapt_state(state, true, true, false, false)
+                .extensions
+                .unwrap()
+                .automation
+                .len(),
+            2
+        );
+    }
+    #[test]
+    fn wp3_clients_do_not_receive_peripheral_action_variants() {
+        let rule = AutomationRule {
+            enabled: true,
+            trigger: Trigger::OnAc,
+            executable: None,
+            gpu_celsius_at_least: None,
+            cooldown_seconds: 10,
+            actions: vec![ControlAction::Device {
+                command: AdvancedAction::FnLock { enabled: true },
+            }],
+        };
+        assert!(!supports_rule(&rule, true, true, true, false));
+        assert!(supports_rule(&rule, true, true, true, true));
+    }
+}
+
+#[cfg(test)]
+mod host_settings_compatibility {
+    use super::*;
+    use legion_common::{AgentAutostartBlocker, ConflictSuite, HostSettings};
+
+    #[test]
+    fn v1_agent_autostart_blocker_is_optional_and_ignored_by_old_clients() {
+        let old = r#"{"agent_autostart":false}"#;
+        let mut settings: HostSettings = serde_json::from_str(old).unwrap();
+        assert_eq!(settings.agent_autostart_blocker, None);
+        assert!(
+            serde_json::to_value(&settings)
+                .unwrap()
+                .get("agent_autostart_blocker")
+                .is_none()
+        );
+        settings.agent_autostart_blocker = Some(AgentAutostartBlocker::NotInstalled);
+        let wire = serde_json::to_string(&settings).unwrap();
+        #[derive(Deserialize)]
+        struct LegacyHostSettings {
+            agent_autostart: Option<bool>,
+        }
+        assert_eq!(
+            serde_json::from_str::<LegacyHostSettings>(&wire)
+                .unwrap()
+                .agent_autostart,
+            Some(false)
+        );
+        assert_eq!(
+            serde_json::from_str::<HostSettings>(&wire).unwrap(),
+            settings
+        );
+    }
+
+    #[test]
+    fn v1_host_settings_are_optional_and_new_commands_round_trip() {
+        let old = r#"{"automation_revision":2,"automation":[],"plugins":null,"plugin_log":[]}"#;
+        let mut extensions: legion_common::Extensions = serde_json::from_str(old).unwrap();
+        assert!(extensions.host_settings.is_none());
+        assert!(
+            !serde_json::to_value(&extensions)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key("host_settings")
+        );
+        extensions.host_settings = Some(HostSettings {
+            agent_autostart: Some(false),
+            ..Default::default()
+        });
+        #[derive(Deserialize)]
+        struct LegacyExtensions {
+            automation_revision: u32,
+            automation: Vec<legion_common::AutomationRule>,
+        }
+        let legacy: LegacyExtensions =
+            serde_json::from_value(serde_json::to_value(&extensions).unwrap()).unwrap();
+        assert_eq!(legacy.automation_revision, 2);
+        assert!(legacy.automation.is_empty());
+        let call = Call::ManageConflictSuite {
+            suite: ConflictSuite::Vantage,
+            disable: true,
+        };
+        let wire = serde_json::to_string(&call).unwrap();
+        assert!(wire.contains("settings.conflict_suite"));
+        assert!(matches!(
+            serde_json::from_str(&wire).unwrap(),
+            Call::ManageConflictSuite {
+                suite: ConflictSuite::Vantage,
+                disable: true
+            }
+        ));
+        assert_eq!(VERSION, 1);
+    }
+}
+
+#[cfg(test)]
+mod game_scheduler_compatibility {
+    use super::*;
+    use legion_common::{
+        Extensions,
+        game_scheduler::{DiscoveredGame, GameSchedulerStatus, GameSource, MemoryCleanupMode},
+    };
+
+    #[test]
+    fn scheduler_methods_and_typed_replies_round_trip_in_v1() {
+        let calls = [
+            ("game_scheduler.get_config", Call::GameSchedulerGetConfig),
+            (
+                "game_scheduler.replace_config",
+                Call::GameSchedulerReplaceConfig {
+                    revision: 7,
+                    config: Box::default(),
+                },
+            ),
+            (
+                "game_scheduler.set_paused",
+                Call::GameSchedulerSetPaused { paused: true },
+            ),
+            (
+                "game_scheduler.discover_games",
+                Call::GameSchedulerDiscoverGames,
+            ),
+            ("game_scheduler.test_popup", Call::GameSchedulerTestPopup),
+            (
+                "game_scheduler.clean_memory",
+                Call::GameSchedulerCleanMemory {
+                    mode: MemoryCleanupMode::WorkingSetAndStandby,
+                },
+            ),
+        ];
+        assert_eq!(VERSION, 1);
+        for (method, call) in calls {
+            let wire = serde_json::to_value(Request {
+                version: VERSION,
+                id: 42,
+                godmode_v2: true,
+                power_settings: true,
+                display_controls: true,
+                peripheral_locks: true,
+                include_steam: false,
+                call,
+            })
+            .unwrap();
+            assert_eq!(wire["method"], method);
+            let decoded: Request = serde_json::from_value(wire.clone()).unwrap();
+            assert!(decoded.call.is_game_scheduler());
+            assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
+        }
+        for outcome in [
+            Outcome::GameSchedulerConfig(Box::default()),
+            Outcome::DiscoveredGames(vec![DiscoveredGame {
+                display_name: "Demo".into(),
+                executable: "demo.exe".into(),
+                full_path: None,
+                source: GameSource::Profile,
+            }]),
+        ] {
+            let wire = serde_json::to_value(Message::Response(Response {
+                version: VERSION,
+                id: 42,
+                outcome,
+            }))
+            .unwrap();
+            assert_eq!(wire["version"], 1);
+            assert_eq!(
+                serde_json::to_value(serde_json::from_value::<Message>(wire.clone()).unwrap())
+                    .unwrap(),
+                wire
+            );
+        }
+    }
+
+    #[test]
+    fn steam_discovery_is_opted_into_by_new_clients() {
+        let old = serde_json::json!({ "version": 1, "id": 42, "method": "game_scheduler.discover_games" });
+        let decoded: Request = serde_json::from_value(old.clone()).unwrap();
+        assert!(matches!(decoded.call, Call::GameSchedulerDiscoverGames));
+        assert!(!decoded.include_steam);
+
+        #[derive(Deserialize)]
+        struct LegacyRequest {
+            #[serde(flatten)]
+            call: LegacyCall,
+        }
+        #[derive(Deserialize)]
+        #[serde(tag = "method", content = "params")]
+        enum LegacyCall {
+            #[serde(rename = "game_scheduler.discover_games")]
+            Discover,
+        }
+        let new = serde_json::to_value(Request {
+            include_steam: true,
+            ..decoded
+        })
+        .unwrap();
+        let previous: LegacyRequest = serde_json::from_value(new.clone()).unwrap();
+        assert!(matches!(previous.call, LegacyCall::Discover));
+        assert!(
+            serde_json::from_value::<Request>(new)
+                .unwrap()
+                .include_steam
+        );
+    }
+
+    #[test]
+    fn old_clients_ignore_scheduler_extension_in_the_existing_result() {
+        #[derive(Deserialize)]
+        struct LegacyResponse {
+            version: u16,
+            result: LegacySnapshot,
+        }
+        #[derive(Deserialize)]
+        struct LegacySnapshot {
+            mock: bool,
+            extensions: LegacyExtensions,
+        }
+        #[derive(Deserialize)]
+        struct LegacyExtensions {
+            automation_revision: u32,
+        }
+        let snapshot: Snapshot = serde_json::from_value(serde_json::json!({
+            "mock": true, "performance_mode": "balanced", "battery_conservation": null,
+            "extensions": Extensions { automation_revision: 3, game_scheduler: Some(GameSchedulerStatus {
+                enabled: true, paused: true, ..Default::default()
+            }), ..Default::default() },
+        })).unwrap();
+        let snapshot = adapt_state(snapshot, false, false, false, false);
+        let wire = serde_json::to_value(Response {
+            version: VERSION,
+            id: 5,
+            outcome: Outcome::Result(Box::new(snapshot)),
+        })
+        .unwrap();
+        assert_eq!(
+            wire["result"]["extensions"]["game_scheduler"]["paused"],
+            true
+        );
+        let old: LegacyResponse = serde_json::from_value(wire).unwrap();
+        assert_eq!(old.version, 1);
+        assert!(old.result.mock);
+        assert_eq!(old.result.extensions.automation_revision, 3);
+    }
+}
+#[test]
+fn overlay_fields_are_optional_in_legacy_snapshots() {
+    let snapshot: Snapshot = serde_json::from_str(
+            r#"{"mock":true,"telemetry":{"gpu_mhz":1500},"extensions":{"automation":[],"plugins":null,"plugin_log":[]}}"#,
+        ).unwrap();
+    assert_eq!(snapshot.telemetry.gpu_mhz, Some(1500));
+    assert_eq!(snapshot.telemetry.gpu_power_mw, None);
+    assert_eq!(snapshot.telemetry.gpu_vram_percent, None);
+    assert_eq!(snapshot.extensions.as_ref().unwrap().overlay, None);
+    let json = serde_json::to_value(snapshot).unwrap();
+    assert!(json["telemetry"].get("gpu_power_mw").is_none());
+    assert!(json["extensions"].get("overlay").is_none());
+}
+
+#[test]
+fn overlay_methods_round_trip_in_v1_and_old_extensions_ignore_overlay() {
+    use legion_common::{
+        Extensions,
+        overlay::{OverlayConfig, OverlayStatus},
+    };
+    for (method, call) in [
+        ("overlay.get_config", Call::OverlayGetConfig),
+        (
+            "overlay.replace_config",
+            Call::OverlayReplaceConfig {
+                revision: 3,
+                config: Box::default(),
+            },
+        ),
+        (
+            "overlay.set_enabled",
+            Call::OverlaySetEnabled { enabled: true },
+        ),
+        (
+            "overlay.set_drag_mode",
+            Call::OverlaySetDragMode { unlocked: true },
+        ),
+    ] {
+        let request = Request {
+            version: VERSION,
+            id: 1,
+            godmode_v2: false,
+            power_settings: false,
+            display_controls: false,
+            peripheral_locks: false,
+            include_steam: false,
+            call,
+        };
+        let json = serde_json::to_value(request).unwrap();
+        assert_eq!(json["version"], 1);
+        assert_eq!(json["method"], method);
+        assert!(
+            serde_json::from_value::<Request>(json)
+                .unwrap()
+                .call
+                .is_overlay()
+        );
+    }
+
+    let result = Outcome::OverlayConfig(Box::default());
+    let json = serde_json::to_value(result).unwrap();
+    let Outcome::OverlayConfig(config) = serde_json::from_value(json).unwrap() else {
+        panic!("missing typed overlay response");
+    };
+    assert_eq!(*config, OverlayConfig::default());
+
+    #[derive(Deserialize)]
+    struct OldExtensions {
+        automation_revision: u32,
+    }
+    let extensions = Extensions {
+        automation_revision: 9,
+        overlay: Some(OverlayStatus {
+            enabled: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let old: OldExtensions =
+        serde_json::from_value(serde_json::to_value(extensions).unwrap()).unwrap();
+    assert_eq!(old.automation_revision, 9);
+}

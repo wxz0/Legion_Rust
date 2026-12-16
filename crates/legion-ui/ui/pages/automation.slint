@@ -1,0 +1,120 @@
+import { ComboBox, LineEdit, SpinBox } from "std-widgets.slint";
+import { Device } from "../model.slint";
+import { Theme } from "../theme/tokens.slint";
+import { Action, Detail, Heading, Panel, ToggleSwitch } from "../components/controls.slint";
+
+import { GameSchedulerPage } from "game_scheduler.slint";
+
+component GeneralRules inherits VerticalLayout {
+    spacing: Theme.gap;
+    if !Device.automation-supported: Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 9px;
+            Heading { text: "自动化规则"; }
+            Detail { text: "当前后台服务暂不支持规则管理。"; }
+        }
+    }
+    if Device.automation-supported: Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 10px;
+            HorizontalLayout {
+                spacing: 7px;
+                Heading { text: "执行顺序"; horizontal-stretch: 1; vertical-alignment: center; }
+                Action {
+                    label: "新建规则"; enabled: Device.rules.length < 32 && !Device.busy;
+                    activated => { Device.new-rule(); }
+                }
+                Action {
+                    label: "应用"; enabled: Device.connected && Device.automation-dirty && !Device.busy;
+                    activated => { Device.apply-automation(); }
+                }
+            }
+            Detail { text: "按顺序执行，修改后点击「应用」生效。"; }
+            if Device.rules.length == 0: Detail { text: "暂无规则"; }
+            for rule[index] in Device.rules: HorizontalLayout {
+                spacing: 8px;
+                Action {
+                    label: (index + 1) + ". " + rule.label; selected: Device.rule-index == index;
+                    horizontal-stretch: 1;
+                    activated => { Device.select-rule(index); }
+                }
+                ToggleSwitch {
+                    label: (index + 1) + ". " + rule.label;
+                    checked: rule.enabled; enabled: !Device.busy;
+                    toggled => { Device.toggle-rule(index); }
+                }
+                Action { label: "上移"; enabled: index > 0 && !Device.busy; activated => { Device.move-rule(index, -1); } }
+                Action { label: "下移"; enabled: index + 1 < Device.rules.length && !Device.busy; activated => { Device.move-rule(index, 1); } }
+            }
+            HorizontalLayout {
+                spacing: 7px; alignment: start;
+                Action { label: "导出配置"; enabled: Device.rules.length > 0; activated => { Device.export-automation(); } }
+                if Device.automation-dirty: Action { label: "撤销修改"; enabled: !Device.busy; activated => { Device.discard-automation(); } }
+            }
+        }
+    }
+    if Device.automation-supported && Device.rule-index >= 0: Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 10px;
+            HorizontalLayout {
+                Heading { text: "规则 " + (Device.rule-index + 1); horizontal-stretch: 1; vertical-alignment: center; }
+                Action { label: "移除规则"; danger: true; enabled: !Device.busy; activated => { Device.delete-rule(Device.rule-index); } }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                trigger := ComboBox {
+                    accessible-label: "触发条件";
+                    model: ["Agent 启动", "进入休眠", "休眠唤醒", "接通电源", "使用电池", "性能模式变化", "显示配置变化", "GPU 温度阈值", "进程启动", "进程退出"];
+                    current-index: Device.rule-fields.trigger;
+                }
+                Detail { text: "冷却秒数"; vertical-alignment: center; }
+                cooldown := SpinBox { minimum: 1; maximum: 3600; value: Device.rule-fields.cooldown; accessible-label: "冷却秒数"; }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                Detail { text: trigger.current-index >= 8 ? "进程文件名" : "GPU 温度 °C"; visible: trigger.current-index >= 7; vertical-alignment: center; }
+                executable := LineEdit { placeholder-text: "game.exe"; text: Device.rule-fields.executable; visible: trigger.current-index >= 8; accessible-label: "进程文件名"; }
+                temperature := SpinBox { minimum: 30; maximum: 110; value: Device.rule-fields.celsius; visible: trigger.current-index == 7; accessible-label: "GPU 温度阈值"; }
+                Rectangle { horizontal-stretch: 1; }
+                Action {
+                    label: "保存条件"; enabled: !Device.busy;
+                    activated => { Device.update-trigger(trigger.current-index, executable.text, temperature.value, cooldown.value); }
+                }
+            }
+            Heading { text: "动作链"; }
+            if Device.rule-actions.length == 0: Detail { text: "至少添加一个动作。"; }
+            for action[index] in Device.rule-actions: HorizontalLayout {
+                spacing: 6px;
+                Detail { text: (index + 1) + ". " + action; horizontal-stretch: 1; vertical-alignment: center; }
+                Action { label: "上移"; enabled: index > 0 && !Device.busy; activated => { Device.move-rule-action(index, -1); } }
+                Action { label: "下移"; enabled: index + 1 < Device.rule-actions.length && !Device.busy; activated => { Device.move-rule-action(index, 1); } }
+                Action { label: "移除"; danger: true; enabled: !Device.busy; activated => { Device.delete-rule-action(index); } }
+            }
+            if Device.action-options.length > 0: HorizontalLayout {
+                spacing: 8px;
+                option := ComboBox { model: Device.action-options; current-index: 0; accessible-label: "可添加的动作"; }
+                Action {
+                    label: "添加动作"; enabled: Device.rule-actions.length < 8 && option.current-index >= 0 && !Device.busy;
+                    activated => { Device.add-rule-action(option.current-index); }
+                }
+            }
+        }
+    }
+}
+
+export component AutomationPage inherits VerticalLayout {
+    spacing: Theme.gap;
+    if !(Device.game-tab && Device.overlay-detail): HorizontalLayout {
+        spacing: 8px; alignment: start;
+        Action {
+            label: "游戏自动调度"; selected: Device.game-tab;
+            activated => { Device.game-tab = true; Device.overlay-detail = false; }
+        }
+        Action {
+            label: "通用自动化规则"; selected: !Device.game-tab;
+            activated => { Device.game-tab = false; Device.overlay-detail = false; }
+        }
+    }
+    if Device.game-tab: GameSchedulerPage {}
+    if !Device.game-tab: GeneralRules {}
+}

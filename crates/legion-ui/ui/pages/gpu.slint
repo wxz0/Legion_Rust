@@ -1,0 +1,93 @@
+import { Slider } from "std-widgets.slint";
+import { Device, Choice } from "../model.slint";
+import { Theme } from "../theme/tokens.slint";
+import { Action, Detail, Divider, Heading, Panel, ToggleRow } from "../components/controls.slint";
+
+export component GpuPage inherits VerticalLayout {
+    in-out property <int> confirm-mode: -1;
+    spacing: Theme.gap;
+    if Device.graphics >= 0: Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 10px;
+            Heading { text: "显卡工作模式"; }
+            if Device.graphics-reboot: Detail { text: "切换已记录，重启电脑后生效。"; }
+            HorizontalLayout {
+                spacing: 8px; alignment: start;
+                for mode in Device.graphics-modes: Action {
+                    label: mode.label;
+                    selected: Device.graphics == mode.value;
+                    enabled: Device.writable && !Device.busy && !self.selected
+                        && (!Device.graphics-reboot || mode.value < 2)
+                        && (Device.graphics != 1 || mode.value < 2)
+                        && (Device.graphics < 2 || mode.value != 1);
+                    activated => { root.confirm-mode = mode.value; }
+                }
+            }
+            if root.confirm-mode >= 0: Detail {
+                text: root.confirm-mode == 1 || Device.graphics == 1
+                    ? "切换独显直连需要重启电脑生效。"
+                    : "外接显示器或正在使用独显的程序可能阻止切换。";
+            }
+            if root.confirm-mode >= 0: HorizontalLayout {
+                spacing: 8px; alignment: start;
+                Action {
+                    label: "确认切换"; enabled: Device.writable && !Device.busy;
+                    activated => { Device.set-graphics(root.confirm-mode); root.confirm-mode = -1; }
+                }
+                Action { label: "取消"; activated => { root.confirm-mode = -1; } }
+            }
+        }
+    }
+    if Device.refresh > 0: Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 10px;
+            Heading { text: Device.panel-name == "" ? "主屏刷新率" : "显示器 · " + Device.panel-name; }
+            for group in (Device.rates.length + 3) / 4: HorizontalLayout {
+                spacing: 8px; alignment: start;
+                for column in min(4, Device.rates.length - group * 4): Action {
+                    property <Choice> rate: Device.rates[group * 4 + column];
+                    label: rate.label; selected: rate.value == Device.refresh;
+                    enabled: Device.writable && !Device.busy;
+                    activated => { if (rate.value != Device.refresh) { Device.set-refresh(rate.value); } }
+                }
+            }
+        }
+    }
+    if Device.hdr-supported || Device.overdrive-supported: Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 8px;
+            Heading { text: "显示增强"; }
+            if Device.hdr-supported: ToggleRow {
+                title: "HDR";
+                checked: Device.hdr;
+                enabled: Device.writable && !Device.busy;
+                toggled(value) => { Device.set-hdr(value); }
+            }
+            if Device.hdr-supported && Device.overdrive-supported: Divider {}
+            if Device.overdrive-supported: ToggleRow {
+                title: "屏幕 OverDrive";
+                checked: Device.overdrive;
+                enabled: Device.writable && !Device.busy;
+                toggled(value) => { Device.set-overdrive(value); }
+            }
+        }
+    }
+    if Device.screen-brightness >= 0: Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 8px;
+            Heading { text: "内屏亮度"; }
+            if Device.screen-levels.length > 1: HorizontalLayout {
+                spacing: 8px;
+                level := Slider {
+                    minimum: 0; maximum: max(0, Device.screen-levels.length - 1); step: 1;
+                    value: Device.screen-level-index; enabled: Device.writable && !Device.busy;
+                }
+                Detail { text: Device.screen-levels[round(level.value)] + "%"; vertical-alignment: center; }
+                Action {
+                    label: "应用亮度"; enabled: level.enabled && round(level.value) != Device.screen-level-index;
+                    activated => { Device.set-screen-level(round(level.value)); }
+                }
+            }
+        }
+    }
+}

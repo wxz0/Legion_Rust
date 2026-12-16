@@ -1,0 +1,96 @@
+import { Palette, ScrollView } from "std-widgets.slint";
+import { Device, Page, GameLive, GamePolicyFields, GameProfileFields, GamePowerRow, GameFanPoint, GameOption, GameText, GameAction } from "model.slint";
+import { Theme } from "theme/tokens.slint";
+import { Action, Badge, Detail } from "components/controls.slint";
+import { Sidebar, Navigation } from "components/sidebar.slint";
+import { DashboardPage } from "pages/dashboard.slint";
+import { PerformancePage } from "pages/performance.slint";
+import { GpuPage } from "pages/gpu.slint";
+import { BatteryPage } from "pages/battery.slint";
+import { KeyboardPage } from "pages/keyboard.slint";
+import { AutomationPage } from "pages/automation.slint";
+import { PluginsPage } from "pages/plugins.slint";
+import { SettingsPage } from "pages/settings.slint";
+import { OverlayLive, OverlayDraft, OverlayOption, OverlayMetric } from "model.slint";
+export { Device, Theme, Page, GameLive, GamePolicyFields, GameProfileFields, GamePowerRow, GameFanPoint, GameOption, GameText, GameAction }
+export { OverlayLive, OverlayDraft, OverlayOption, OverlayMetric }
+
+export component AppWindow inherits Window {
+    title: "Legion Rust";
+    preferred-width: 1020px; preferred-height: 690px;
+    min-width: 720px; min-height: 530px;
+    background: Theme.window; default-font-family: "Segoe UI";
+    init => { Palette.color-scheme = Theme.is-dark ? ColorScheme.dark : ColorScheme.light; }
+    property <bool> dark: Theme.is-dark;
+    changed dark => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
+    property <Page> current-page: Device.page;
+    changed current-page => {
+        scroll.content-y = 0px; Device.error = ""; Device.notice = "";
+        if (root.current-page != Page.automation) {
+            Device.overlay-detail = false;
+        }
+    }
+    property <bool> overlay-open: Device.page == Page.automation && Device.game-tab && Device.overlay-detail;
+    changed overlay-open => { scroll.content-y = 0px; }
+
+    HorizontalLayout {
+        side := Sidebar {}
+        VerticalLayout {
+            padding-top: 20px; padding-bottom: 12px;
+            padding-left: 23px; padding-right: 16px; spacing: 14px;
+            HorizontalLayout {
+                padding-right: 10px; spacing: 9px;
+                VerticalLayout {
+                    spacing: 3px; horizontal-stretch: 1;
+                    Text {
+                        text: Navigation.page-name(Device.page); color: Theme.primary;
+                        font-size: 27px; font-weight: 700; overflow: elide;
+                    }
+                    Detail { text: Device.model; }
+                }
+                Badge {
+                    label: !Device.connected ? "等待 Agent" : Device.mock ? "模拟设备" : "设备已连接";
+                    tint: Device.connected ? Theme.positive : Theme.warning; dot: true;
+                }
+            }
+            if Device.error != "" || Device.notice != "" || Device.warning != "": Rectangle {
+                background: Theme.card; border-width: 1px; border-radius: 6px; border-color: Theme.border;
+                HorizontalLayout {
+                    padding: 10px; spacing: 10px;
+                    Detail {
+                        text: Device.error != "" ? Device.error : Device.notice != "" ? Device.notice : Device.warning;
+                        color: Device.error != "" || Device.notice == "" ? Theme.warning : Theme.positive;
+                        horizontal-stretch: 1; vertical-alignment: center;
+                    }
+                    if Device.error == "" && Device.notice == "" && Device.conflict-warning && Device.page != Page.settings: Action {
+                        label: "去关闭";
+                        activated => { Device.page = Page.settings; }
+                    }
+                }
+            }
+            scroll := ScrollView {
+                horizontal-scrollbar-policy: always-off;
+                VerticalLayout {
+                    padding-right: 10px; padding-bottom: 3px;
+                    if Device.page == Page.dashboard: DashboardPage {}
+                    if Device.page == Page.performance: PerformancePage {}
+                    if Device.page == Page.gpu: GpuPage {}
+                    if Device.page == Page.battery: BatteryPage {}
+                    if Device.page == Page.keyboard: KeyboardPage {}
+                    if Device.page == Page.automation: AutomationPage {}
+                    if Device.page == Page.plugins: PluginsPage {}
+                    if Device.page == Page.settings: SettingsPage {}
+                    Rectangle { min-height: 0px; vertical-stretch: 1; }
+                }
+            }
+        }
+    }
+    if side.tooltip != "": Rectangle {
+        x: 59px; y: side.tooltip-y + 4px; width: tip.preferred-width + 18px; height: 29px;
+        background: Theme.card; border-width: 1px; border-radius: 5px; border-color: Theme.accent;
+        tip := Text {
+            text: side.tooltip; color: Theme.primary; font-size: 12px;
+            horizontal-alignment: center; vertical-alignment: center;
+        }
+    }
+}

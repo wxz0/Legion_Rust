@@ -1,0 +1,64 @@
+import { Device } from "../model.slint";
+import { Theme } from "../theme/tokens.slint";
+import { Badge, Detail, Heading, Panel } from "../components/controls.slint";
+import { ModeSelector } from "../components/mode_selector.slint";
+import { StatCard } from "../components/stat_card.slint";
+
+component FanReading inherits VerticalLayout {
+    in property <string> label;
+    in property <string> speed;
+    horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; spacing: 5px;
+    Detail { text: root.label; }
+    Text {
+        text: root.speed; color: root.speed == "—" ? Theme.muted : Theme.primary;
+        font-size: 25px; font-weight: 650;
+        accessible-role: text;
+        accessible-label: root.label + "：" + (root.speed == "—" ? "无读数" : root.speed + " RPM");
+    }
+}
+
+export component DashboardPage inherits VerticalLayout {
+    spacing: Theme.gap;
+    if Device.conservation-supported || Device.rapid || Device.graphics >= 0 || Device.game-live.badge != "": HorizontalLayout {
+        spacing: 7px; alignment: start;
+        if Device.conservation-supported: Badge {
+            label: Device.conservation ? "电池养护开启" : "电池养护关闭";
+            tint: Device.conservation ? Theme.positive : Theme.muted; dot: true;
+        }
+        if Device.graphics >= 0: Badge {
+            label: Device.graphics == 1 ? "独显直连" : "混合显卡"; dot: true;
+        }
+        if Device.rapid: Badge { label: "快充开启"; tint: Theme.positive; dot: true; }
+        if Device.game-live.badge != "": Badge {
+            label: Device.game-live.badge; tint: Device.game-live.paused || Device.game-live.power-blocked ? Theme.warning : Theme.accent; dot: true;
+        }
+    }
+    if Device.modes.length > 0: ModeSelector {}
+    HorizontalLayout {
+        spacing: Theme.gap;
+        StatCard { metric: Device.cpu-metric; }
+        StatCard { metric: Device.gpu-metric; tint: Theme.custom; }
+    }
+    HorizontalLayout {
+        spacing: Theme.gap;
+        StatCard { metric: Device.memory-metric; tint: Theme.positive; }
+        Panel {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            preferred-width: 0px;
+            VerticalLayout {
+                padding: 15px; spacing: 12px;
+                HorizontalLayout {
+                    Heading { text: "风扇转速"; horizontal-stretch: 1; }
+                    Detail { text: "RPM"; font-size: 12px; vertical-alignment: center; }
+                }
+                HorizontalLayout {
+                    spacing: 14px;
+                    FanReading { label: "风扇 1"; speed: Device.fan1-rpm; }
+                    Rectangle { width: 1px; background: Theme.border; }
+                    FanReading { label: "风扇 2"; speed: Device.fan2-rpm; }
+                }
+            }
+        }
+    }
+}

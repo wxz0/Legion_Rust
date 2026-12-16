@@ -1,0 +1,91 @@
+import { ComboBox, LineEdit, Slider } from "std-widgets.slint";
+import { Device, PowerControl } from "../model.slint";
+import { Theme } from "../theme/tokens.slint";
+import { Action, Detail, Heading, Panel } from "../components/controls.slint";
+import { FanCurve, FanEditor } from "../components/fan_curve.slint";
+
+component LimitControl inherits VerticalLayout {
+    in property <PowerControl> limit;
+    property <bool> discrete: root.limit.choices.length > 0;
+    property <int> target-value: root.discrete ? root.limit.choices[round(setting.value)] : round(setting.value);
+    spacing: 4px;
+    HorizontalLayout {
+        Text { text: root.limit.name; color: Theme.primary; font-size: 14px; horizontal-stretch: 1; vertical-alignment: center; }
+        Heading { text: root.target-value + " " + root.limit.unit; }
+    }
+    setting := Slider {
+        minimum: root.discrete ? 0 : root.limit.low;
+        maximum: root.discrete ? root.limit.choices.length - 1 : root.limit.high;
+        step: root.discrete ? 1 : max(1, root.limit.step);
+        value: root.discrete ? root.limit.choice-index : root.limit.watts;
+        enabled: Device.connected && Device.writable && Device.custom-warning == "" && Device.mode == 3 && !Device.busy && self.maximum > self.minimum;
+    }
+    HorizontalLayout {
+        Detail {
+            text: root.limit.low + "–" + root.limit.high + " " + root.limit.unit;
+            horizontal-stretch: 1; vertical-alignment: center;
+        }
+        Action {
+            label: "应用"; enabled: setting.enabled && root.target-value != root.limit.watts;
+            activated => { Device.set-power(root.limit.id, root.target-value); }
+        }
+    }
+}
+
+export component PerformancePage inherits VerticalLayout {
+    spacing: Theme.gap;
+    if Device.limits.length > 0 || Device.fan-full-speed >= 0: Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 11px;
+            HorizontalLayout {
+                Heading { text: "自定义性能"; horizontal-stretch: 1; vertical-alignment: center; }
+                Action {
+                    label: Device.mode == 3 ? "自定义已启用" : "启用自定义模式";
+                    enabled: Device.connected && Device.writable && Device.custom-warning == "" && !Device.busy && Device.mode != 3;
+                    activated => { Device.set-mode(3); }
+                }
+            }
+            if Device.custom-warning != "": Detail { text: Device.custom-warning; }
+            if Device.has-power-limits: Heading { text: "功耗限制"; }
+            for row in Device.limits: VerticalLayout {
+                if !row.thermal: LimitControl { limit: row; }
+            }
+            if Device.has-thermal-limits: Heading { text: "温度墙"; }
+            for row in Device.limits: VerticalLayout {
+                if row.thermal: LimitControl { limit: row; }
+            }
+        }
+    }
+    if Device.fan-draft.length == 10 || Device.fan-full-speed >= 0: Panel { FanEditor {} }
+    if Device.presets-supported: Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 10px;
+            Heading { text: "功耗预设"; }
+            if Device.power-presets.length > 0: HorizontalLayout {
+                spacing: 8px;
+                preset := ComboBox { model: Device.power-presets; current-index: 0; accessible-label: "功耗预设"; }
+                Action {
+                    label: "应用预设";
+                    enabled: Device.mode == 3 && Device.connected && Device.writable && Device.custom-warning == "" && !Device.busy && preset.current-index >= 0;
+                    activated => { Device.apply-preset(preset.current-value); }
+                }
+                Action { label: "删除预设"; danger: true; enabled: preset.current-index >= 0; activated => { Device.delete-preset(preset.current-value); } }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                name := LineEdit { placeholder-text: "预设名称"; accessible-label: "预设名称"; }
+                Action {
+                    label: "保存当前功耗"; enabled: Device.connected && !Device.busy && name.text != "";
+                    activated => { Device.save-preset(name.text); }
+                }
+            }
+        }
+    }
+    if Device.fans.length > 0: Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 12px;
+            Heading { text: "固件风扇曲线"; }
+            for curve in Device.fans: FanCurve { curve: curve; }
+        }
+    }
+}
