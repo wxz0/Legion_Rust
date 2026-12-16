@@ -223,6 +223,11 @@ fn editor_fetches_on_demand_and_conflict_preserves_draft_until_reload() {
         Ok(Response::Read(fixture(), Box::new(snap))),
     );
     assert!(device.get_game_loaded());
+    // Re-entering the page at the same revision must not re-fetch or toggle busy (avoids UI flicker).
+    refresh(&mut state.borrow_mut(), &device, false, send);
+    refresh(&mut state.borrow_mut(), &device, true, send);
+    assert!(requests.borrow().is_empty());
+    assert!(!device.get_game_busy());
     device.invoke_game_option(GameOption::Enabled, 1);
     device.invoke_game_action(GameAction::Apply);
     assert!(
