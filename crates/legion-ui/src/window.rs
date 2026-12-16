@@ -75,6 +75,7 @@ enum Demand {
     Dormant,
     State,
     Game,
+    Overlay,
     Dashboard,
     Passive,
     Settings,
@@ -82,8 +83,8 @@ enum Demand {
 
 fn page_demand(page: Page, game_tab: bool, overlay_tab: bool) -> Demand {
     match page {
-        Page::Dashboard if overlay_tab => Demand::State,
         Page::Dashboard | Page::Gpu => Demand::Dashboard,
+        Page::Automation if game_tab && overlay_tab => Demand::Overlay,
         Page::Automation if game_tab => Demand::Game,
         Page::Battery | Page::Keyboard => Demand::Passive,
         Page::Settings => Demand::Settings,
@@ -180,7 +181,6 @@ pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::
             .is_some_and(|events| events.event_data.dashboard_requested.replace(false))
         {
             device.set_page(Page::Dashboard);
-            device.set_dashboard_overlay_tab(false);
             restore_settings_on_disconnect = false;
         }
         let active = if minimized.get()
@@ -191,7 +191,7 @@ pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::
             page_demand(
                 device.get_page(),
                 device.get_game_tab(),
-                device.get_dashboard_overlay_tab(),
+                device.get_game_overlay_tab(),
             )
         };
         demand.send_if_modified(|value| {
@@ -255,10 +255,7 @@ pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::
         game::refresh(&mut state, &device, active == Demand::Game, |request| {
             game_reads.try_send(Command::Game(request)).is_ok()
         });
-        let overlay_open = active == Demand::State
-            && device.get_page() == Page::Dashboard
-            && device.get_dashboard_overlay_tab();
-        overlay::refresh(&mut state, &device, overlay_open, |request| {
+        overlay::refresh(&mut state, &device, active == Demand::Overlay, |request| {
             overlay_reads.try_send(Command::Overlay(request)).is_ok()
         });
         let mode = device.get_theme_mode();
@@ -661,7 +658,7 @@ async fn observe_while(client: &Client, events: &ui_channel::Sender<Event>, dema
             send_snapshot(events, result);
             tokio::time::sleep(Duration::from_secs(8)).await;
         },
-        Demand::State | Demand::Game => loop {
+        Demand::State | Demand::Game | Demand::Overlay => loop {
             send_snapshot(events, client.snapshot().await);
             tokio::time::sleep(Duration::from_secs(if demand == Demand::Game {
                 1
@@ -950,9 +947,10 @@ mod battery_subscription_tests {
 
     #[test]
     fn overlay_settings_uses_snapshot_only_demand() {
-        assert!(page_demand(Page::Dashboard, false, true) == Demand::State);
-        assert!(page_demand(Page::Dashboard, false, false) == Demand::Dashboard);
-        assert!(page_demand(Page::Gpu, false, true) == Demand::Dashboard);
+        assert!(page_demand(Page::Automation, true, true) == Demand::Overlay);
+        assert!(page_demand(Page::Automation, true, false) == Demand::Game);
+        assert!(page_demand(Page::Automation, false, true) == Demand::State);
+        assert!(page_demand(Page::Dashboard, true, true) == Demand::Dashboard);
     }
 
     #[tokio::test]

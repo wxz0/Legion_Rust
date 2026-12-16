@@ -22,7 +22,7 @@ fn initialized_window() -> AppWindow {
 }
 
 #[test]
-fn tabs_keep_overview_accessible_and_expose_overlay_fields_when_supported() {
+fn overlay_editor_is_only_available_inside_game_scheduling() {
     let window = initialized_window();
     let state = Rc::new(RefCell::new(ViewState::default()));
     bind(&window, &state, |_| true);
@@ -36,8 +36,14 @@ fn tabs_keep_overview_accessible_and_expose_overlay_fields_when_supported() {
 
     state.borrow_mut().update(&window, *snapshot(None));
     assert!(element("风扇 1：无读数").is_some());
+    assert!(element("实时概览").is_none());
+    assert!(element("悬浮监控").is_none());
+    click("自动化调度");
+    assert_eq!(device.get_page(), crate::Page::Automation);
+    assert!(device.get_game_tab());
+    assert!(!device.get_game_overlay_tab());
     click("悬浮监控");
-    assert!(device.get_dashboard_overlay_tab());
+    assert!(device.get_game_overlay_tab());
     assert!(!device.get_overlay_live().supported);
     assert!(element("启用悬浮监控").is_none());
     assert!(element("风扇 1：无读数").is_none());
@@ -92,8 +98,14 @@ fn tabs_keep_overview_accessible_and_expose_overlay_fields_when_supported() {
         .borrow_mut()
         .update(&window, *snapshot(Some(unlocked)));
     assert!(element("锁定位置").is_some());
-    click("实时概览");
-    assert!(!device.get_dashboard_overlay_tab());
+    click("调度设置");
+    assert!(!device.get_game_overlay_tab());
+    assert!(element("启用悬浮监控").is_none());
+    click("通用自动化规则");
+    assert!(element("悬浮监控").is_none());
+    click("性能总览");
+    assert_eq!(device.get_page(), crate::Page::Dashboard);
+    assert!(element("悬浮监控").is_none());
     assert!(element("风扇 1：无读数").is_some());
 }
 
