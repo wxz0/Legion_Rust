@@ -1,7 +1,8 @@
 # Build LegionAgent and LegionCLI before running. Uses a private mock pipe and a sleeping fixture.
 param(
     [string]$BinDir = 'target/dev-game/debug',
-    [string]$WorkRoot = 'target/dev-game/wpg4-smoke'
+    [string]$WorkRoot = 'target/dev-game/wpg4-smoke',
+    [switch]$DesktopEditor
 )
 $ErrorActionPreference = 'Stop'
 $bin = (Resolve-Path -LiteralPath $BinDir).Path
@@ -129,6 +130,11 @@ fn main() {
     if (!$fixture.WaitForExit(3000)) { throw 'Battery fixture did not exit.' }
     $state = Invoke-Cli @('game-scheduler', 'off')
     Assert-That (!$state.enabled -and $state.phase.kind -eq 'disabled') 'Disable did not round-trip.'
+
+    if ($DesktopEditor) {
+        & cargo test -p legion-ui --offline --locked game_editor_mock_ipc -- --ignored
+        if ($LASTEXITCODE -ne 0) { throw 'Desktop game scheduler IPC smoke test failed.' }
+    }
 
     Stop-Process -InputObject $agent
     if (!$agent.WaitForExit(3000)) { throw 'Mock Agent did not exit.' }

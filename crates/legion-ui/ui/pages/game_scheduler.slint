@@ -1,0 +1,288 @@
+import { ComboBox, LineEdit, SpinBox } from "std-widgets.slint";
+import { Device, GameOption, GameAction, GameText } from "../model.slint";
+import { Theme } from "../theme/tokens.slint";
+import { Action, Badge, Detail, Heading, Panel, ToggleSwitch } from "../components/controls.slint";
+
+component SwitchRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <bool> checked;
+    in property <bool> enabled: Device.game-editable;
+    callback toggled(bool);
+    spacing: 8px; min-height: 31px;
+    Detail { text: root.label; vertical-alignment: center; wrap: word-wrap; horizontal-stretch: 1; }
+    ToggleSwitch { label: root.label; checked: root.checked; enabled: root.enabled; toggled(value) => { root.toggled(value); } }
+}
+
+component OptionRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <[string]> choices;
+    in property <int> index;
+    callback selected(int);
+    spacing: 8px;
+    Detail { text: root.label; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
+    picker := ComboBox {
+        accessible-label: root.label; model: root.choices; current-index: root.index;
+        enabled: Device.game-editable; preferred-width: 168px;
+        selected => { root.selected(picker.current-index); }
+    }
+}
+
+component NumberRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <int> value;
+    in property <int> low;
+    in property <int> high;
+    callback edited(int);
+    spacing: 8px;
+    Detail { text: root.label; vertical-alignment: center; horizontal-stretch: 1; }
+    SpinBox {
+        accessible-label: root.label; enabled: Device.game-editable;
+        minimum: root.low; maximum: root.high; value: root.value; preferred-width: 100px;
+        edited(value) => { root.edited(value); }
+    }
+}
+
+component GameStatusCard inherits Panel {
+    in-out property <bool> log-open;
+    VerticalLayout {
+        padding: 16px; spacing: 9px;
+        HorizontalLayout {
+            spacing: 8px;
+            Heading { text: "调度状态"; horizontal-stretch: 1; vertical-alignment: center; }
+            Badge { label: Device.game-live.phase; tint: Device.game-live.paused ? Theme.warning : Theme.accent; dot: true; }
+            if Device.game-live.power-blocked: Badge { label: "电池已限档"; tint: Theme.warning; }
+        }
+        SwitchRow {
+            label: "启用游戏自动调度";
+            checked: Device.game-loaded ? Device.game-policy.enabled : Device.game-live.enabled;
+            toggled(value) => { Device.game-option(GameOption.enabled, value ? 1 : 0); }
+        }
+        if Device.game-live.paused: HorizontalLayout {
+            alignment: start;
+            Action { label: "恢复自动调度"; enabled: Device.connected && !Device.game-busy; activated => { Device.game-action(GameAction.resume); } }
+        }
+        if Device.game-live.profile != "": Detail { text: "当前配置：" + Device.game-live.profile; wrap: word-wrap; }
+        if Device.game-live.games.length == 0: Detail { text: "当前无运行游戏"; }
+        for game in Device.game-live.games: Detail { text: game; wrap: word-wrap; }
+        Detail { text: "上次释放内存：" + Device.game-live.memory; }
+        HorizontalLayout {
+            alignment: start;
+            Action { label: root.log-open ? "收起日志" : "查看日志"; activated => { root.log-open = !root.log-open; } }
+        }
+        if root.log-open && Device.game-live.events.length == 0: Detail { text: "暂无日志"; }
+        if root.log-open: VerticalLayout {
+            spacing: 5px;
+            for event in Device.game-live.events: Detail { text: event; wrap: word-wrap; }
+        }
+    }
+}
+
+component ThermalSettings inherits VerticalLayout {
+    in property <bool> individual;
+    spacing: 7px;
+    HorizontalLayout {
+        alignment: start;
+        Action {
+            label: "导入当前自定义参数";
+            enabled: Device.game-editable && Device.game-can-copy;
+            activated => { Device.game-copy-custom(root.individual); }
+        }
+    }
+    if !Device.game-can-copy: Detail { text: "暂不支持读取自定义参数"; wrap: word-wrap; }
+    OptionRow {
+        label: "风扇策略"; choices: ["默认", "全速", "自定义曲线"];
+        index: root.individual ? Device.game-fan : Device.game-default-fan;
+        selected(i) => { Device.game-set-fan(root.individual, i); }
+    }
+    if root.individual && Device.game-fan == 2: VerticalLayout {
+        spacing: 4px;
+        Detail { text: "由低温到高温递增设置（1-10 档）"; wrap: word-wrap; }
+        for point[i] in Device.game-fan-points: NumberRow {
+            label: "曲线点 " + (i + 1); low: point.low; high: 10; value: point.value;
+            edited(v) => { Device.game-set-fan-point(i, v); }
+        }
+    }
+    if !root.individual && Device.game-default-fan == 2: Detail { text: "将沿用当前自定义模式的风扇曲线"; wrap: word-wrap; }
+    if root.individual: VerticalLayout {
+        spacing: 5px;
+        Detail { text: "功耗与温度墙（仅生效已开启项）"; wrap: word-wrap; }
+        if Device.game-power.length == 0: Detail { text: "无可调功耗项"; }
+        for row in Device.game-power: HorizontalLayout {
+            spacing: 8px;
+            Detail { text: row.label; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; }
+            if row.editable && row.choices.length == 0: SpinBox {
+                accessible-label: row.label; preferred-width: 100px;
+                minimum: row.low; maximum: row.high; step-size: row.step; value: row.value;
+                enabled: row.included && Device.game-editable;
+                edited(v) => { Device.game-set-power(row.id, true, v); }
+            }
+            if row.editable && row.choices.length > 0: ComboBox {
+                accessible-label: row.label; preferred-width: 100px;
+                model: row.choices; current-index: row.choice-index;
+                enabled: row.included && Device.game-editable;
+                selected => { Device.game-set-power(row.id, true, -1 - self.current-index); }
+            }
+            if !row.editable: Detail { text: row.value + "（不可调）"; vertical-alignment: center; }
+            ToggleSwitch {
+                label: "启用 " + row.label; checked: row.included; enabled: Device.game-editable;
+                toggled(v) => { Device.game-set-power(row.id, v, row.value); }
+            }
+        }
+    }
+}
+
+component GlobalPolicyCard inherits Panel {
+    VerticalLayout {
+        padding: 16px; spacing: 9px;
+        Heading { text: "默认游戏策略"; }
+        OptionRow {
+            label: "性能模式"; choices: ["保持当前", "均衡", "野兽", "自定义"];
+            index: Device.game-policy.target; selected(i) => { Device.game-option(GameOption.target, i); }
+        }
+        if Device.game-policy.target == 3: ThermalSettings { individual: false; }
+        SwitchRow {
+            label: "右下角弹窗提醒"; checked: Device.game-policy.popup;
+            toggled(v) => { Device.game-option(GameOption.popup, v ? 1 : 0); }
+        }
+        NumberRow {
+            label: "弹窗显示时间（秒）"; low: 2; high: 15; value: Device.game-policy.popup-seconds;
+            edited(v) => { Device.game-option(GameOption.popup-seconds, v); }
+        }
+        HorizontalLayout {
+            alignment: start;
+            Action { label: "预览弹窗"; enabled: Device.connected && !Device.game-busy; activated => { Device.game-action(GameAction.preview); } }
+        }
+        SwitchRow {
+            label: "启动前清理内存"; checked: Device.game-policy.memory-mode != 0;
+            toggled(v) => { Device.game-option(GameOption.memory, v ? 1 : 0); }
+        }
+        if Device.game-policy.memory-mode != 0: VerticalLayout {
+            spacing: 7px;
+            SwitchRow {
+                label: "深度清理系统缓存（进阶）"; checked: Device.game-policy.memory-mode == 2;
+                toggled(v) => { Device.game-option(GameOption.standby, v ? 1 : 0); }
+            }
+            Detail { text: "会清空文件缓存，可能导致再次读取变慢"; wrap: word-wrap; }
+            NumberRow {
+                label: "内存占用阈值 (%)"; low: 0; high: 100; value: Device.game-policy.memory-percent;
+                edited(v) => { Device.game-option(GameOption.memory-percent, v); }
+            }
+        }
+        OptionRow { label: "Fn 锁"; choices: ["保持当前", "开启", "关闭"]; index: Device.game-policy.fn-lock; selected(i) => { Device.game-option(GameOption.fn-lock, i); } }
+        OptionRow { label: "触控板防误触"; choices: ["保持当前", "开启", "关闭"]; index: Device.game-policy.touchpad-lock; selected(i) => { Device.game-option(GameOption.touchpad-lock, i); } }
+        OptionRow { label: "Win 键防误触"; choices: ["保持当前", "开启", "关闭"]; index: Device.game-policy.win-lock; selected(i) => { Device.game-option(GameOption.win-lock, i); } }
+        Rectangle { height: 1px; background: Theme.border; }
+        Heading { text: "识别与恢复"; }
+        NumberRow { label: "退出后延迟恢复（秒）"; low: 0; high: 120; value: Device.game-policy.delay; edited(v) => { Device.game-option(GameOption.delay, v); } }
+        SwitchRow { label: "电池供电时回退均衡模式"; checked: Device.game-policy.battery-safe; toggled(v) => { Device.game-option(GameOption.battery-safe, v ? 1 : 0); } }
+        SwitchRow { label: "手动切换模式后暂停调度"; checked: Device.game-policy.pause-manual; toggled(v) => { Device.game-option(GameOption.pause-manual, v ? 1 : 0); } }
+        SwitchRow { label: "自动识别已安装游戏"; checked: Device.game-policy.game-store; toggled(v) => { Device.game-option(GameOption.game-store, v ? 1 : 0); } }
+        SwitchRow { label: "通过独显占用辅助识别"; checked: Device.game-policy.gpu-detection; toggled(v) => { Device.game-option(GameOption.gpu-detection, v ? 1 : 0); } }
+        Detail { text: "排除进程（逗号分隔）"; }
+        LineEdit {
+            accessible-label: "排除进程"; placeholder-text: "launcher.exe, overlay.exe"; enabled: Device.game-editable;
+            text: Device.game-policy.excluded; edited(value) => { Device.game-text(GameText.excluded, value); }
+        }
+    }
+}
+
+component ProfilesCard inherits Panel {
+    VerticalLayout {
+        padding: 16px; spacing: 9px;
+        Heading { text: "独立游戏配置"; }
+        HorizontalLayout {
+            spacing: 8px; alignment: start;
+            Action { label: "新建"; enabled: Device.game-editable && Device.game-profiles.length < 64; activated => { Device.game-action(GameAction.create); } }
+            Action { label: "扫描游戏"; enabled: Device.game-editable; activated => { Device.game-action(GameAction.discover); } }
+        }
+        if Device.game-discovered && Device.game-discoveries.length == 0: Detail { text: "未扫描到游戏"; }
+        if Device.game-discoveries.length > 0: HorizontalLayout {
+            spacing: 8px;
+            discover := ComboBox { accessible-label: "已识别游戏"; model: Device.game-discoveries; current-index: 0; horizontal-stretch: 1; enabled: Device.game-editable; }
+            Action {
+                label: "导入"; enabled: Device.game-editable && discover.current-index >= 0 && Device.game-profiles.length < 64;
+                activated => { Device.game-import(discover.current-index); }
+            }
+        }
+        if Device.game-profiles.length == 0: Detail { text: "暂无独立配置"; wrap: word-wrap; }
+        if Device.game-profiles.length > 0: HorizontalLayout {
+            spacing: 8px;
+            profile := ComboBox {
+                accessible-label: "选择配置"; model: Device.game-profiles; current-index: Device.game-index;
+                enabled: Device.game-editable; horizontal-stretch: 1;
+                selected => { Device.game-select(profile.current-index); }
+            }
+            Action { label: "删除"; danger: true; enabled: Device.game-editable && Device.game-index >= 0; activated => { Device.game-action(GameAction.remove); } }
+        }
+        if Device.game-index >= 0: VerticalLayout {
+            spacing: 8px;
+            SwitchRow { label: "启用"; checked: Device.game-profile.enabled; toggled(v) => { Device.game-option(GameOption.profile-enabled, v ? 1 : 0); } }
+            Detail { text: "游戏名称"; }
+            LineEdit {
+                accessible-label: "游戏名称"; text: Device.game-profile.name; enabled: Device.game-editable;
+                edited(v) => { Device.game-text(GameText.name, v); }
+            }
+            OptionRow {
+                label: "匹配方式"; choices: ["进程名", "完整路径"]; index: Device.game-profile.path-match ? 1 : 0;
+                selected(i) => { Device.game-option(GameOption.path-match, i); }
+            }
+            LineEdit {
+                accessible-label: Device.game-profile.path-match ? "游戏完整路径" : "游戏进程名";
+                placeholder-text: Device.game-profile.path-match ? "C:\\Games\\game.exe" : "game.exe";
+                text: Device.game-profile.executable; enabled: Device.game-editable;
+                edited(v) => { Device.game-text(GameText.executable, v); }
+            }
+            OptionRow { label: "性能模式"; choices: ["跟随默认", "保持当前", "均衡", "野兽", "自定义"]; index: Device.game-profile.target; selected(i) => { Device.game-option(GameOption.profile-target, i); } }
+            if Device.game-profile.target == 4: ThermalSettings { individual: true; }
+            OptionRow { label: "清理内存"; choices: ["跟随默认", "关闭", "普通清理", "深度清理"]; index: Device.game-profile.memory-mode; selected(i) => { Device.game-option(GameOption.profile-memory, i); } }
+            OptionRow { label: "Fn 锁"; choices: ["跟随默认", "保持当前", "开启", "关闭"]; index: Device.game-profile.fn-lock; selected(i) => { Device.game-option(GameOption.profile-fn, i); } }
+            OptionRow { label: "触控板防误触"; choices: ["跟随默认", "保持当前", "开启", "关闭"]; index: Device.game-profile.touchpad-lock; selected(i) => { Device.game-option(GameOption.profile-touchpad, i); } }
+            OptionRow { label: "Win 键防误触"; choices: ["跟随默认", "保持当前", "开启", "关闭"]; index: Device.game-profile.win-lock; selected(i) => { Device.game-option(GameOption.profile-win, i); } }
+        }
+    }
+}
+
+export component GameSchedulerPage inherits VerticalLayout {
+    spacing: Theme.gap;
+    if !Device.connected || !Device.game-live.supported: Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 8px;
+            Heading { text: "游戏自动调度"; }
+            Detail { text: Device.connected ? "当前后台服务不支持游戏自动调度。" : "正在等待后台服务连接…"; wrap: word-wrap; }
+        }
+    }
+    if Device.connected && Device.game-live.supported: GameStatusCard {}
+    if Device.connected && Device.game-live.supported && !Device.game-loaded: Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 8px;
+            Detail { text: Device.game-busy ? "正在读取配置…" : "未读取到配置"; }
+            if !Device.game-busy: HorizontalLayout {
+                alignment: start;
+                Action { label: "重新读取"; activated => { Device.game-action(GameAction.discard); } }
+            }
+        }
+    }
+    if Device.connected && Device.game-live.supported && Device.game-loaded: VerticalLayout {
+        spacing: Theme.gap;
+        GlobalPolicyCard {}
+        ProfilesCard {}
+        Panel {
+            VerticalLayout {
+                padding: 16px; spacing: 7px;
+                if Device.game-stale: Detail { text: "配置已在其他位置更新，请撤销并重新读取。"; color: Theme.warning; wrap: word-wrap; }
+                if !Device.game-stale: Detail { text: Device.game-dirty ? "有未保存的修改" : "已保存"; }
+                HorizontalLayout {
+                    alignment: start; spacing: 8px;
+                    Action { label: "应用配置"; enabled: Device.game-editable && Device.game-dirty && !Device.game-stale; activated => { Device.game-action(GameAction.apply); } }
+                    Action { label: "撤销修改"; enabled: Device.game-editable && (Device.game-dirty || Device.game-stale); activated => { Device.game-action(GameAction.discard); } }
+                }
+            }
+        }
+    }
+    if Device.game-message != "": Panel {
+        VerticalLayout {
+            padding: 12px;
+            Detail { text: Device.game-message; color: Device.game-error ? Theme.warning : Theme.positive; wrap: word-wrap; }
+        }
+    }
+}

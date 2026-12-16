@@ -37,7 +37,8 @@ use windows_sys::Win32::{
 
 use crate::{
     AppWindow, Device, Page, Theme,
-    bindings::{ViewState, show_dashboard},
+    bindings::{ViewState, show_dashboard, show_game_status},
+    game_scheduler_editor::{self as game, Request as GameRequest, Response as GameResponse},
 };
 
 enum Command {
@@ -47,6 +48,7 @@ enum Command {
     ReloadPlugins,
     Plugin(String, bool),
     Automation(u32, Vec<AutomationRule>),
+    Game(GameRequest),
     PowerPreset(Vec<PowerSetting>),
     RefreshHost,
     StopConflict(legion_common::ConflictSuite),
@@ -61,6 +63,7 @@ enum Event {
         result: Result<Box<Snapshot>, String>,
         automation: bool,
     },
+    GameFinished(Result<GameResponse, IpcError>),
     Disconnected,
 }
 
@@ -68,6 +71,7 @@ enum Event {
 enum Demand {
     Dormant,
     State,
+    Game,
     Dashboard,
     Passive,
     Settings,
@@ -121,6 +125,11 @@ pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::
             });
         })?;
 
+    let game_commands = commands.clone();
+    game::bind(&window, &state, move |request| {
+        game_commands.try_send(Command::Game(request)).is_ok()
+    });
+    let game_reads = commands.clone();
     bind_commands(&window, commands, &state);
     bind_preferences(&window, &state);
     crate::editor::bind(&window, &state);
@@ -167,6 +176,8 @@ pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::
             || native_handle.is_some_and(|handle| unsafe { IsIconic(handle) } != 0)
         {
             Demand::Dormant
+        } else if device.get_page() == Page::Automation && device.get_game_tab() {
+            Demand::Game
         } else {
             page_demand(device.get_page())
         };
@@ -192,7 +203,25 @@ pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::
                         Err(error) => device.set_error(error.into()),
                     }
                 }
+                Event::GameFinished(result) => {
+                    let ViewState {
+                        game_editor,
+                        latest,
+                        ..
+                    } = &mut *state;
+                    if let Some(snapshot) = game_editor.finish(
+                        &device,
+                        latest
+                            .as_ref()
+                            .and_then(|state| state.advanced.custom_power.as_ref()),
+                        result,
+                    ) {
+                        state.update(&window, *snapshot);
+                    }
+                }
                 Event::Disconnected => {
+                    state.game_editor.disconnect();
+                    show_game_status(&device, None);
                     if device.get_connected() {
                         show_dashboard(&device, Default::default());
                         if restore_settings_on_disconnect {
@@ -204,6 +233,9 @@ pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::
                 }
             }
         }
+        game::refresh(&mut state, &device, active == Demand::Game, |request| {
+            game_reads.try_send(Command::Game(request)).is_ok()
+        });
         let mode = device.get_theme_mode();
         if mode != preference
             || (mode == 0 && Instant::now() >= next_theme_check)
@@ -604,9 +636,14 @@ async fn observe_while(client: &Client, events: &ui_channel::Sender<Event>, dema
             send_snapshot(events, result);
             tokio::time::sleep(Duration::from_secs(8)).await;
         },
-        Demand::State => loop {
+        Demand::State | Demand::Game => loop {
             send_snapshot(events, client.snapshot().await);
-            tokio::time::sleep(Duration::from_secs(3)).await;
+            tokio::time::sleep(Duration::from_secs(if demand == Demand::Game {
+                1
+            } else {
+                3
+            }))
+            .await;
         },
         Demand::Dashboard | Demand::Passive => loop {
             let result = if demand == Demand::Dashboard {
@@ -647,8 +684,16 @@ async fn apply_commands(
     mut queue: mpsc::Receiver<Command>,
 ) {
     while let Some(command) = queue.recv().await {
+        let command = match command {
+            Command::Game(request) => {
+                let _ = events.send(Event::GameFinished(game::run(client, request).await));
+                continue;
+            }
+            command => command,
+        };
         let automation = matches!(command, Command::Automation(..));
         let result = match command {
+            Command::Game(_) => unreachable!(),
             Command::Mode(mode) => client.set_performance(mode).await,
             Command::Conservation(enabled) => client.set_battery_conservation(enabled).await,
             Command::Advanced(action) => client.apply(action).await,
@@ -688,7 +733,7 @@ async fn apply_commands(
     }
 }
 
-fn command_error(error: IpcError) -> String {
+pub(crate) fn command_error(error: IpcError) -> String {
     match error {
         IpcError::Api(ApiError::IncompatibleVersion) => "Agent 和界面的版本不兼容。",
         IpcError::Api(ApiError::Unsupported) => "当前设备或模式不支持此操作。",

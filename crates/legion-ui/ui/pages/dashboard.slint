@@ -19,7 +19,7 @@ component FanReading inherits VerticalLayout {
 
 export component DashboardPage inherits VerticalLayout {
     spacing: Theme.gap;
-    if Device.conservation-supported || Device.rapid || Device.graphics >= 0: HorizontalLayout {
+    if Device.conservation-supported || Device.rapid || Device.graphics >= 0 || Device.game-live.badge != "": HorizontalLayout {
         spacing: 7px; alignment: start;
         if Device.conservation-supported: Badge {
             label: Device.conservation ? "电池养护开启" : "电池养护关闭";
@@ -29,6 +29,9 @@ export component DashboardPage inherits VerticalLayout {
             label: Device.graphics == 1 ? "独显直连" : "混合显卡"; dot: true;
         }
         if Device.rapid: Badge { label: "快充开启"; tint: Theme.positive; dot: true; }
+        if Device.game-live.badge != "": Badge {
+            label: Device.game-live.badge; tint: Device.game-live.paused || Device.game-live.power-blocked ? Theme.warning : Theme.accent; dot: true;
+        }
     }
     if Device.modes.length > 0: ModeSelector {}
     HorizontalLayout {

@@ -1,17 +1,21 @@
 use std::{fmt::Write, rc::Rc};
 
+use legion_common::game_scheduler::{GameSchedulerPhase, GameSchedulerStatus};
 use legion_common::{
     AlwaysOnUsbMode, BatteryHealth, DriverStatus, GraphicsMode, InstantBootMode, KeyboardKind,
     PerformanceMode, PowerLimit, Snapshot, Telemetry,
 };
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
-use crate::{AppWindow, Choice, Curve, Device, Info, Metric, Page, PluginRow, PowerControl};
+use crate::{
+    AppWindow, Choice, Curve, Device, GameLive, Info, Metric, Page, PluginRow, PowerControl,
+};
 
 #[derive(Default)]
 pub struct ViewState {
     pub latest: Option<Snapshot>,
     pub editor: crate::editor::Editor,
+    pub(crate) game_editor: crate::game_scheduler_editor::Editor,
 }
 
 impl ViewState {
@@ -21,6 +25,16 @@ impl ViewState {
         if !device.get_connected() || previous.is_none_or(|old| old.telemetry != snapshot.telemetry)
         {
             show_dashboard(&device, snapshot.telemetry);
+        }
+        let game_status = crate::game_scheduler_editor::status(&snapshot);
+        if !device.get_connected()
+            || previous.and_then(crate::game_scheduler_editor::status) != game_status
+        {
+            show_game_status(&device, game_status);
+        }
+        if previous.is_none_or(|old| old.advanced.custom_power != snapshot.advanced.custom_power) {
+            self.game_editor
+                .render(&device, snapshot.advanced.custom_power.as_ref());
         }
         device.set_connected(true);
         device.set_mock(snapshot.mock);
@@ -496,6 +510,64 @@ impl ViewState {
             _ => {}
         }
         self.latest = Some(snapshot);
+    }
+}
+
+pub(crate) fn show_game_status(device: &Device, status: Option<&GameSchedulerStatus>) {
+    let Some(status) = status else {
+        device.set_game_live(GameLive::default());
+        return;
+    };
+    let (phase, badge) = match status.phase {
+        GameSchedulerPhase::Disabled => ("未启用".into(), String::new()),
+        GameSchedulerPhase::Idle => ("空闲".into(), String::new()),
+        GameSchedulerPhase::Active => ("游戏中".into(), "游戏中".into()),
+        GameSchedulerPhase::RestorePending { remaining_secs } => (
+            format!("等待恢复 · {remaining_secs} 秒"),
+            format!("{remaining_secs} 秒后恢复"),
+        ),
+        GameSchedulerPhase::PausedByUser => ("用户已暂停".into(), "调度暂停".into()),
+    };
+    device.set_game_live(GameLive {
+        supported: true,
+        enabled: status.enabled,
+        paused: status.paused,
+        power_blocked: status.power_blocked,
+        phase: phase.into(),
+        badge: badge.into(),
+        memory: status
+            .last_memory_reclaimed_mb
+            .map_or_else(|| "—".into(), |mb| format!("{mb} MB").into()),
+        profile: status
+            .active_profile_name
+            .as_deref()
+            .unwrap_or_default()
+            .into(),
+        games: model(
+            status
+                .active_games
+                .iter()
+                .map(|game| format_game_label(&game.display_name, &game.executable)),
+        ),
+        events: model(
+            status
+                .recent_events
+                .iter()
+                .rev()
+                .map(|event| event.as_str().into()),
+        ),
+    });
+}
+
+pub(crate) fn format_game_label(display_name: &str, executable: &str) -> SharedString {
+    let stem = executable
+        .strip_suffix(".exe")
+        .or_else(|| executable.strip_suffix(".EXE"))
+        .unwrap_or(executable);
+    if display_name.eq_ignore_ascii_case(executable) || display_name.eq_ignore_ascii_case(stem) {
+        display_name.into()
+    } else {
+        format!("{display_name} · {executable}").into()
     }
 }
 

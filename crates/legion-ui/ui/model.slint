@@ -9,7 +9,63 @@ export struct ConflictRow { id: int, name: string, status: string, can-stop: boo
 export struct RuleRow { label: string, enabled: bool }
 export struct RuleFields { trigger: int, executable: string, celsius: int, cooldown: int }
 
+export struct GameLive {
+    supported: bool, enabled: bool, paused: bool, power-blocked: bool,
+    phase: string, badge: string, memory: string, profile: string, games: [string], events: [string],
+}
+export struct GamePolicyFields {
+    enabled: bool, target: int, popup: bool, popup-seconds: int, memory-mode: int,
+    memory-percent: int, fn-lock: int, touchpad-lock: int, win-lock: int,
+    delay: int, battery-safe: bool, pause-manual: bool, game-store: bool, gpu-detection: bool, excluded: string,
+}
+export struct GameProfileFields {
+    enabled: bool, name: string, target: int, path-match: bool, executable: string,
+    memory-mode: int, fn-lock: int, touchpad-lock: int, win-lock: int,
+}
+export struct GamePowerRow {
+    id: int, label: string, included: bool, editable: bool, value: int,
+    low: int, high: int, step: int, choices: [string], choice-index: int,
+}
+export struct GameFanPoint { value: int, low: int }
+export enum GameOption {
+    enabled, target, popup, popup-seconds, memory, standby, memory-percent,
+    fn-lock, touchpad-lock, win-lock, delay, battery-safe, pause-manual, game-store, gpu-detection,
+    profile-enabled, profile-target, path-match, profile-memory, profile-fn, profile-touchpad, profile-win,
+}
+export enum GameText { excluded, name, executable }
+export enum GameAction { apply, discard, preview, resume, discover, create, remove }
+
 export global Device {
+    in-out property <bool> game-tab: true;
+    in property <GameLive> game-live;
+    in property <bool> game-loaded;
+    in property <bool> game-dirty;
+    in property <bool> game-stale;
+    in property <bool> game-busy;
+    in property <string> game-message;
+    in property <bool> game-error;
+    in property <GamePolicyFields> game-policy;
+    in property <GameProfileFields> game-profile;
+    in property <int> game-index: -1;
+    in property <[string]> game-profiles;
+    in property <[string]> game-discoveries;
+    in property <bool> game-discovered;
+    in property <bool> game-can-copy;
+    in property <[GamePowerRow]> game-power;
+    in property <[GameFanPoint]> game-fan-points;
+    in property <int> game-fan;
+    in property <int> game-default-fan;
+    out property <bool> game-editable: connected && game-live.supported && game-loaded && !game-busy;
+    callback game-option(GameOption, int);
+    callback game-text(GameText, string);
+    callback game-action(GameAction);
+    callback game-select(int);
+    callback game-import(int);
+    callback game-copy-custom(bool);
+    callback game-set-power(int, bool, int);
+    callback game-set-fan(bool, int);
+    callback game-set-fan-point(int, int);
+
     in-out property <Page> page: Page.dashboard;
     in property <bool> connected;
     in property <bool> host-supported;

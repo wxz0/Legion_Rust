@@ -68,6 +68,8 @@ Agent 可通过 `--automation config/automation.example.toml` 加载规则。规
 
 ## 游戏自动调度
 
+在桌面端打开「自动化调度 → 游戏自动调度」，可查看当前会话、恢复倒计时和最近日志，并编辑默认策略与独立游戏档案。「通用自动化规则」仍在同一页的另一个页签。更改先留在草稿，点击「应用配置」后才会生效；如果 Agent 上的配置同时被其他客户端修改，界面会保留草稿并提示撤销后重新读取。弹窗预览使用 Agent 已保存的设置。
+
 Agent 默认关闭游戏自动调度。启用后按 `%LOCALAPPDATA%\LegionRust\game_scheduler.toml` 中的档案应用设置；游戏退出后按配置延迟恢复，保留用户手动修改的设置。手动切档只暂停当前会话的自动性能切换；CLI 或托盘发起的显式暂停会持续到恢复或关闭总开关。
 
 ```powershell
@@ -84,7 +86,7 @@ LegionCLI memory-clean --standby # 显式请求额外清理 Standby 列表
 
 真机手动清理要求检测到运行中的游戏，并与自动清理共用冷却。加 `--mock` 不会写硬件或清理真实内存，弹窗预览仅写日志。模拟供电可在 Agent 启动时用 `--mock --mock-power ac|battery|unknown` 指定。
 
-隔离回归脚本 `apps/legion-agent/tests/mock_scheduler.ps1` 使用独立命名管道和 `--mock-game-dir`，覆盖游戏启动、退出恢复、暂停／恢复、手动接管、电池限档、配置持久化及损坏降级。
+隔离回归脚本 `apps/legion-agent/tests/mock_scheduler.ps1` 使用独立命名管道和 `--mock-game-dir`，覆盖游戏启动、退出恢复、暂停／恢复、手动接管、电池限档、配置持久化及损坏降级。加 `-DesktopEditor` 可同时验证桌面编辑器的发现、保存和配置冲突处理。
 
 ## 托盘、联想服务与登录自启
 

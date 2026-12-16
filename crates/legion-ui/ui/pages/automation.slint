@@ -3,7 +3,9 @@ import { Device } from "../model.slint";
 import { Theme } from "../theme/tokens.slint";
 import { Action, Detail, Heading, Panel, ToggleSwitch } from "../components/controls.slint";
 
-export component AutomationPage inherits VerticalLayout {
+import { GameSchedulerPage } from "game_scheduler.slint";
+
+component GeneralRules inherits VerticalLayout {
     spacing: Theme.gap;
     if !Device.automation-supported: Panel {
         VerticalLayout {
@@ -98,4 +100,15 @@ export component AutomationPage inherits VerticalLayout {
             }
         }
     }
+}
+
+export component AutomationPage inherits VerticalLayout {
+    spacing: Theme.gap;
+    HorizontalLayout {
+        spacing: 8px; alignment: start;
+        Action { label: "游戏自动调度"; selected: Device.game-tab; activated => { Device.game-tab = true; } }
+        Action { label: "通用自动化规则"; selected: !Device.game-tab; activated => { Device.game-tab = false; } }
+    }
+    if Device.game-tab: GameSchedulerPage {}
+    if !Device.game-tab: GeneralRules {}
 }
