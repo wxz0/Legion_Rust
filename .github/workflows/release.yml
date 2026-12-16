@@ -26,7 +26,6 @@ jobs:
       RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
       LEGION_RELEASE_PUBLIC_KEY: ${{ vars.LEGION_RELEASE_PUBLIC_KEY }}
       LEGION_PLUGIN_PUBLIC_KEY: ${{ vars.LEGION_PLUGIN_PUBLIC_KEY }}
-      LEGION_INSTALLER_APP_ID: ${{ vars.LEGION_INSTALLER_APP_ID }}
     steps:
       - uses: actions/checkout@v6.0.3
         with:
@@ -40,14 +39,13 @@ jobs:
           $version = ($metadata.packages | Where-Object name -eq 'legion-desktop').version
           if ($env:RELEASE_TAG -cne "v$version" -or $version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Tag does not match the stable Cargo version.' }
           if (!(Test-Path LICENSE -PathType Leaf)) { throw 'A finalized LICENSE is required.' }
-          if ([guid]::Parse($env:LEGION_INSTALLER_APP_ID) -eq [guid]::Empty) { throw 'A stable, nonempty installer AppId is required.' }
           if ($env:LEGION_RELEASE_PUBLIC_KEY -notmatch '^[0-9a-fA-F]{64}$' -or
               $env:LEGION_PLUGIN_PUBLIC_KEY -notmatch '^[0-9a-fA-F]{64}$' -or
               $env:LEGION_RELEASE_PUBLIC_KEY -eq $env:LEGION_PLUGIN_PUBLIC_KEY) { throw 'Configure two distinct Ed25519 public keys.' }
       - name: Build and package
         run: |
           ./scripts/build.ps1
-          ./scripts/package.ps1 -AppId $env:LEGION_INSTALLER_APP_ID -PublicRelease
+          ./scripts/package.ps1 -PublicRelease
       - name: Sign, verify and publish
         env:
           GH_TOKEN: ${{ github.token }}

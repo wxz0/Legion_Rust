@@ -1,6 +1,5 @@
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][guid]$AppId,
     [string]$Compiler = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
     [string]$Output = 'target/dist',
     [switch]$PublicRelease
@@ -22,13 +21,12 @@ try {
     if ($PublicRelease -and !(Test-Path -LiteralPath 'LICENSE' -PathType Leaf)) {
         throw 'A finalized repository LICENSE is required for public release.'
     }
-    if ($AppId -eq [guid]::Empty) { throw 'AppId must be a stable, nonempty GUID.' }
     $outputDir = (New-Item -ItemType Directory -Force -Path $Output).FullName
     $notices = Join-Path $outputDir ('notices-' + [guid]::NewGuid().ToString('N'))
     try {
         $env:CARGO_HOME = Join-Path $root '.cargo-cache'
         & "$PSScriptRoot/collect-notices.ps1" -Directory $notices -Compiler $Compiler
-        & $Compiler "/DProductVersion=$version" "/DProductAppId=$($AppId.ToString('D'))" "/DBinDir=$bin" "/DRepoRoot=$root" "/DNoticesDir=$notices" "/O$outputDir" 'installer/legion.iss'
+        & $Compiler "/DProductVersion=$version" "/DBinDir=$bin" "/DRepoRoot=$root" "/DNoticesDir=$notices" "/O$outputDir" 'installer/legion.iss'
         if ($LASTEXITCODE -ne 0) { throw 'Inno Setup compilation failed.' }
     } finally {
         if (Test-Path -LiteralPath $notices -PathType Container) {

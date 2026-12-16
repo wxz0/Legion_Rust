@@ -1,12 +1,8 @@
 #ifndef ProductVersion
   #error ProductVersion must be passed with /DProductVersion
 #endif
-#ifndef ProductAppId
-  #error ProductAppId must be passed with /DProductAppId
-#endif
-
 [Setup]
-AppId={{{#ProductAppId}}
+AppId={{9a594707-a53b-4cf9-8f8d-e76e5d018ccc}
 AppName=Legion Rust
 AppVersion={#ProductVersion}
 AppPublisher=Legion Rust

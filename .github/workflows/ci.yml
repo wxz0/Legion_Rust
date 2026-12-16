@@ -32,4 +32,4 @@ jobs:
       - name: Compile the Windows installer
         run: |
           ./scripts/build.ps1
-          ./scripts/package.ps1 -AppId '9a594707-a53b-4cf9-8f8d-e76e5d018ccc'
+          ./scripts/package.ps1
