@@ -73,6 +73,9 @@ async fn mock_game_visibility_releases_sampling_and_failed_revisions_preserve_di
     });
     runtime.reconcile().await;
     assert!(runtime.status().visible && runtime.status().fps_active);
+    assert!(!runtime.status().exclusive_fullscreen);
+    runtime.exclusive_fullscreen_at = Some(Instant::now());
+    assert!(runtime.status().exclusive_fullscreen);
     assert!(runtime.sampling.as_ref().unwrap().gpu);
     assert!(runtime.etw.is_none());
 

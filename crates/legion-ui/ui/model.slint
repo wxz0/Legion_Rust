@@ -36,7 +36,7 @@ export enum GameText { excluded, name, executable }
 export enum GameAction { apply, discard, preview, resume, discover, create, remove }
 
 export struct OverlayLive {
-    supported: bool, enabled: bool, visible: bool, drag-unlocked: bool,
+    supported: bool, enabled: bool, visible: bool, drag-unlocked: bool, exclusive-fullscreen: bool,
 }
 export struct OverlayDraft {
     game-only: bool, vertical: bool, font: int, anchor: int, x: int, y: int, opacity: int, refresh: int,
@@ -53,7 +53,7 @@ export enum OverlayMetric {
 }
 
 export global Device {
-    in-out property <bool> game-overlay-tab: false;
+    in-out property <bool> overlay-detail: false;
     in property <OverlayLive> overlay-live;
     in property <OverlayDraft> overlay-draft;
     in property <bool> overlay-loaded;

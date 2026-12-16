@@ -140,6 +140,7 @@ impl Editor {
             enabled: live.enabled,
             visible: live.visible,
             drag_unlocked: live.drag_unlocked,
+            exclusive_fullscreen: live.exclusive_fullscreen,
         });
         device.set_overlay_loaded(self.base.is_some());
         device.set_overlay_busy(self.pending.is_some());

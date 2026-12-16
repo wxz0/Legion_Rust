@@ -104,10 +104,16 @@ component GeneralRules inherits VerticalLayout {
 
 export component AutomationPage inherits VerticalLayout {
     spacing: Theme.gap;
-    HorizontalLayout {
+    if !(Device.game-tab && Device.overlay-detail): HorizontalLayout {
         spacing: 8px; alignment: start;
-        Action { label: "游戏自动调度"; selected: Device.game-tab; activated => { Device.game-tab = true; } }
-        Action { label: "通用自动化规则"; selected: !Device.game-tab; activated => { Device.game-tab = false; } }
+        Action {
+            label: "游戏自动调度"; selected: Device.game-tab;
+            activated => { Device.game-tab = true; Device.overlay-detail = false; }
+        }
+        Action {
+            label: "通用自动化规则"; selected: !Device.game-tab;
+            activated => { Device.game-tab = false; Device.overlay-detail = false; }
+        }
     }
     if Device.game-tab: GameSchedulerPage {}
     if !Device.game-tab: GeneralRules {}

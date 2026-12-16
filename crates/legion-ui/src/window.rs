@@ -81,10 +81,10 @@ enum Demand {
     Settings,
 }
 
-fn page_demand(page: Page, game_tab: bool, overlay_tab: bool) -> Demand {
+fn page_demand(page: Page, game_tab: bool, overlay_detail: bool) -> Demand {
     match page {
         Page::Dashboard | Page::Gpu => Demand::Dashboard,
-        Page::Automation if game_tab && overlay_tab => Demand::Overlay,
+        Page::Automation if game_tab && overlay_detail => Demand::Overlay,
         Page::Automation if game_tab => Demand::Game,
         Page::Battery | Page::Keyboard => Demand::Passive,
         Page::Settings => Demand::Settings,
@@ -191,7 +191,7 @@ pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::
             page_demand(
                 device.get_page(),
                 device.get_game_tab(),
-                device.get_game_overlay_tab(),
+                device.get_overlay_detail(),
             )
         };
         demand.send_if_modified(|value| {

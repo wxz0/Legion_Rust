@@ -18,7 +18,12 @@ component Nav inherits Action {
     in property <Page> page;
     label: Navigation.page-name(root.page); flat: true;
     selected: Device.page == root.page;
-    activated => { Device.page = root.page; }
+    activated => {
+        if (root.page == Page.automation && Device.page == Page.automation) {
+            Device.overlay-detail = false;
+        }
+        Device.page = root.page;
+    }
     if root.selected: Rectangle {
         x: 0px; y: 10px; width: 2px; height: parent.height - 20px;
         border-radius: 1px; background: Theme.accent;

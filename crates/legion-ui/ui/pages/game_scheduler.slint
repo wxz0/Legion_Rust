@@ -243,6 +243,40 @@ component ProfilesCard inherits Panel {
     }
 }
 
+component OverlaySummaryCard inherits Panel {
+    VerticalLayout {
+        padding: 16px; spacing: 9px;
+        HorizontalLayout {
+            spacing: 8px;
+            Heading { text: "悬浮性能监控"; horizontal-stretch: 1; vertical-alignment: center; }
+            if Device.overlay-live.supported: ToggleSwitch {
+                label: "启用悬浮监控";
+                checked: Device.overlay-live.enabled;
+                enabled: Device.connected && !Device.overlay-busy;
+                toggled(value) => { Device.overlay-set-enabled(value); }
+            }
+        }
+        if !Device.connected: Detail { text: "正在等待 Agent 连接。"; }
+        if Device.connected && !Device.overlay-live.supported: Detail { text: "当前版本的 Agent 暂不支持悬浮监控。升级 Agent 后即可使用。"; }
+        if Device.connected && Device.overlay-live.supported: HorizontalLayout {
+            spacing: 12px;
+            Detail {
+                text: "在桌面或游戏内悬浮显示帧率与硬件实时指标。";
+                horizontal-stretch: 1; vertical-alignment: center;
+            }
+            Action {
+                label: "详细设置";
+                activated => { Device.overlay-detail = true; }
+            }
+        }
+        if Device.connected && Device.overlay-live.supported && Device.overlay-live.exclusive-fullscreen: Detail {
+            text: "最近检测到独占全屏，悬浮窗可能被遮挡。请在游戏内切换到无边框全屏。";
+            color: Theme.warning;
+        }
+        if Device.overlay-error != "": Detail { text: Device.overlay-error; color: Theme.warning; }
+    }
+}
+
 component SchedulerSettings inherits VerticalLayout {
     spacing: Theme.gap;
     if !Device.connected || !Device.game-live.supported: Panel {
@@ -253,6 +287,7 @@ component SchedulerSettings inherits VerticalLayout {
         }
     }
     if Device.connected && Device.game-live.supported: GameStatusCard {}
+    OverlaySummaryCard {}
     if Device.connected && Device.game-live.supported && !Device.game-loaded: Panel {
         VerticalLayout {
             padding: 16px; spacing: 8px;
@@ -290,17 +325,17 @@ component SchedulerSettings inherits VerticalLayout {
 
 export component GameSchedulerPage inherits VerticalLayout {
     spacing: Theme.gap;
-    HorizontalLayout {
-        spacing: 8px; alignment: start;
-        Action {
-            label: "调度设置"; selected: !Device.game-overlay-tab;
-            activated => { Device.game-overlay-tab = false; }
+    if Device.overlay-detail: VerticalLayout {
+        spacing: Theme.gap;
+        HorizontalLayout {
+            spacing: 8px; alignment: start;
+            Action {
+                label: "返回游戏自动调度";
+                symbol: "\u{E72B}";
+                activated => { Device.overlay-detail = false; }
+            }
         }
-        Action {
-            label: "悬浮监控"; selected: Device.game-overlay-tab;
-            activated => { Device.game-overlay-tab = true; }
-        }
+        OverlaySettingsPage {}
     }
-    if Device.game-overlay-tab: OverlaySettingsPage {}
-    if !Device.game-overlay-tab: SchedulerSettings {}
+    if !Device.overlay-detail: SchedulerSettings {}
 }

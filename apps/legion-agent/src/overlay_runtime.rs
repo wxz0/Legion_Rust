@@ -1,6 +1,6 @@
 use std::{sync::Arc, time::Duration};
 
-use legion_agent::overlay::{OverlayEvent, OverlayFrame, OverlayHost};
+use legion_agent::overlay::{OverlayEvent, OverlayFrame, OverlayHost, exclusive_fullscreen_active};
 use legion_common::{
     Snapshot,
     overlay::{OverlayAnchor, OverlayConfig, OverlayDisplayMode, OverlayStatus},
@@ -49,6 +49,8 @@ struct Sampling {
     gpu: bool,
 }
 
+const FSE_NOTICE_TTL: Duration = Duration::from_secs(60);
+
 pub(super) struct Runtime<H> {
     service: Arc<LegionService<H>>,
     files: OverlayFiles,
@@ -60,6 +62,8 @@ pub(super) struct Runtime<H> {
     etw: Option<FpsMonitor>,
     etw_attempted: bool,
     render_failed: bool,
+    exclusive_fullscreen_at: Option<Instant>,
+    exclusive_fullscreen_published: bool,
     frames: Interval,
     started: Instant,
     host: Option<OverlayHost>,
@@ -101,6 +105,8 @@ impl<H: Hardware> Runtime<H> {
             etw: None,
             etw_attempted: false,
             render_failed: false,
+            exclusive_fullscreen_at: None,
+            exclusive_fullscreen_published: false,
             started: Instant::now(),
             host,
             input,
@@ -132,12 +138,27 @@ impl<H: Hardware> Runtime<H> {
                     let _ = request.reply.send(result);
                 }
                 Some(event) = self.input.recv(), if self.host.is_some() => self.window_event(event).await,
-                _ = foreground.tick(), if self.etw.is_some() => {
+                _ = foreground.tick(), if self.sampling.is_some() => {
                     if let Some(etw) = &mut self.etw {
                         etw.update_foreground();
                         if !etw.is_running() {
                             self.stop_etw().await;
                             self.publish();
+                        }
+                    }
+                    if !self.mock {
+                        if exclusive_fullscreen_active() {
+                            self.exclusive_fullscreen_at = Some(Instant::now());
+                        }
+                        let fse = self.exclusive_fullscreen();
+                        if fse != self.exclusive_fullscreen_published {
+                            self.exclusive_fullscreen_published = fse;
+                            self.publish();
+                        }
+                        if !self.drag_unlocked
+                            && let Some(host) = &self.host
+                        {
+                            host.raise();
                         }
                     }
                 }
@@ -267,6 +288,10 @@ impl<H: Hardware> Runtime<H> {
 
     async fn reconcile(&mut self) {
         let game_active = *self.game.borrow_and_update();
+        if !game_active {
+            self.exclusive_fullscreen_at = None;
+            self.exclusive_fullscreen_published = false;
+        }
         if !should_show(&self.config, game_active)
             || self.render_failed
             || (!self.mock && self.host.is_none())
@@ -320,6 +345,8 @@ impl<H: Hardware> Runtime<H> {
         }
         self.drag_unlocked = false;
         self.etw_attempted = false;
+        self.exclusive_fullscreen_at = None;
+        self.exclusive_fullscreen_published = false;
         self.stop_etw().await;
     }
 
@@ -346,6 +373,13 @@ impl<H: Hardware> Runtime<H> {
         }));
     }
 
+    fn exclusive_fullscreen(&self) -> bool {
+        self.sampling.is_some()
+            && self
+                .exclusive_fullscreen_at
+                .is_some_and(|when| when.elapsed() < FSE_NOTICE_TTL)
+    }
+
     fn status(&self) -> OverlayStatus {
         OverlayStatus {
             enabled: self.config.enabled,
@@ -353,6 +387,7 @@ impl<H: Hardware> Runtime<H> {
             drag_unlocked: self.drag_unlocked,
             fps_active: self.etw.as_ref().is_some_and(FpsMonitor::is_running)
                 || (self.mock && self.sampling.is_some() && self.config.metrics.needs_fps()),
+            exclusive_fullscreen: self.exclusive_fullscreen(),
             config_revision: self.revision,
         }
     }

@@ -24,8 +24,13 @@ export component AppWindow inherits Window {
     property <bool> dark: Theme.is-dark;
     changed dark => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
     property <Page> current-page: Device.page;
-    changed current-page => { scroll.content-y = 0px; Device.error = ""; Device.notice = ""; }
-    property <bool> overlay-open: Device.page == Page.automation && Device.game-tab && Device.game-overlay-tab;
+    changed current-page => {
+        scroll.content-y = 0px; Device.error = ""; Device.notice = "";
+        if (root.current-page != Page.automation) {
+            Device.overlay-detail = false;
+        }
+    }
+    property <bool> overlay-open: Device.page == Page.automation && Device.game-tab && Device.overlay-detail;
     changed overlay-open => { scroll.content-y = 0px; }
 
     HorizontalLayout {

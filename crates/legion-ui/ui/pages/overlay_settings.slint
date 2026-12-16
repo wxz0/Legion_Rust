@@ -43,10 +43,12 @@ export component OverlaySettingsPage inherits VerticalLayout {
                 spacing: 10px;
                 Heading { text: "悬浮性能监控"; horizontal-stretch: 1; vertical-alignment: center; }
                 if Device.overlay-live.supported && Device.connected: Badge {
-                    label: Device.overlay-live.visible ? "运行中" :
+                    label: Device.overlay-live.exclusive-fullscreen ? "独占全屏受限" :
+                        Device.overlay-live.visible ? "运行中" :
                         !Device.overlay-live.enabled ? "已关闭" :
                         Device.overlay-loaded && Device.overlay-draft.game-only ? "等待游戏" : "未显示";
-                    tint: Device.overlay-live.visible ? Theme.positive : Theme.muted;
+                    tint: Device.overlay-live.exclusive-fullscreen ? Theme.warning :
+                        Device.overlay-live.visible ? Theme.positive : Theme.muted;
                     dot: true;
                     y: (parent.height - self.height) / 2;
                 }
@@ -74,6 +76,10 @@ export component OverlaySettingsPage inherits VerticalLayout {
                         activated => { Device.overlay-reload(true); }
                     }
                 }
+            }
+            if Device.connected && Device.overlay-live.supported && Device.overlay-live.exclusive-fullscreen: Detail {
+                text: "最近检测到独占全屏，悬浮窗可能被遮挡。请在游戏内切换到无边框全屏。";
+                color: Theme.warning;
             }
             if Device.overlay-editable: SettingRow {
                 title: "显示模式";

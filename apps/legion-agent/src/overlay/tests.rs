@@ -69,6 +69,35 @@ fn anchors_work_with_dpi_negative_monitors_and_out_of_bounds_coordinates() {
 }
 
 #[test]
+fn fullscreen_rect_check_matches_exact_and_oversized_bounds() {
+    let monitor = RECT {
+        left: 0,
+        top: 0,
+        right: 2560,
+        bottom: 1600,
+    };
+    assert!(rect_covers(monitor, monitor));
+    assert!(rect_covers(
+        RECT {
+            left: -8,
+            top: -8,
+            right: 2568,
+            bottom: 1608,
+        },
+        monitor
+    ));
+    assert!(!rect_covers(
+        RECT {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1552,
+        },
+        monitor
+    ));
+}
+
+#[test]
 fn blends_text_against_a_premultiplied_background() {
     let backdrop = paint::source_over(0, 0x102030, 100);
     assert_eq!(paint::source_over(backdrop, 0xffffff, 0), backdrop);

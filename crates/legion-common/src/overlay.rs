@@ -163,6 +163,8 @@ pub struct OverlayStatus {
     pub visible: bool,
     pub drag_unlocked: bool,
     pub fps_active: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exclusive_fullscreen: bool,
     pub config_revision: u32,
 }
 

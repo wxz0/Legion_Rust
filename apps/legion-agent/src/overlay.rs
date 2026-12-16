@@ -22,7 +22,10 @@ use tokio::sync::mpsc::UnboundedSender;
 use windows_sys::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, SYSTEMTIME, WPARAM},
-        Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint},
+        Graphics::Gdi::{
+            GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+            MonitorFromWindow,
+        },
         System::{LibraryLoader::GetModuleHandleW, SystemInformation::GetLocalTime},
         UI::{
             HiDpi::{
@@ -33,6 +36,7 @@ use windows_sys::{
                 MOD_ALT, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, ReleaseCapture, SetCapture,
                 UnregisterHotKey,
             },
+            Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState},
             WindowsAndMessaging::*,
         },
     },
@@ -44,6 +48,7 @@ use self::paint::{Placement, Renderer};
 const CLASS: windows_sys::core::PCWSTR = w!("LegionRust.PerformanceOverlay");
 const UPDATE: u32 = WM_APP + 1;
 const SET_HOTKEY: u32 = WM_APP + 2;
+const RAISE: u32 = WM_APP + 3;
 const HOTKEY_ID: i32 = 1;
 const EX_STYLE: u32 =
     WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT;
@@ -116,6 +121,17 @@ impl OverlayHost {
     pub fn set_hotkey(&self, key: Option<char>) {
         let key = key.map_or(0, |key| key as usize);
         unsafe { PostMessageW(self.hwnd as HWND, SET_HOTKEY, key, 0) };
+    }
+
+    pub fn raise(&self) {
+        unsafe { PostMessageW(self.hwnd as HWND, RAISE, 0, 0) };
+    }
+}
+
+pub fn exclusive_fullscreen_active() -> bool {
+    let mut state = 0;
+    unsafe {
+        SHQueryUserNotificationState(&mut state) == 0 && state == QUNS_RUNNING_D3D_FULL_SCREEN
     }
 }
 
@@ -264,6 +280,16 @@ unsafe extern "system" fn window_proc(
                 }
                 return 0;
             }
+            RAISE => {
+                if context.painted.borrow().is_some() && context.drag_offset.get().is_none() {
+                    unsafe { ensure_topmost(hwnd) };
+                }
+                return 0;
+            }
+            WM_DISPLAYCHANGE => {
+                context.painted.replace(None);
+                return 0;
+            }
             WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
             WM_NCHITTEST if !context.unlocked.get() => return HTTRANSPARENT as LRESULT,
             WM_LBUTTONDOWN if context.unlocked.get() => begin_drag(hwnd, context),
@@ -304,6 +330,36 @@ unsafe extern "system" fn window_proc(
 
 fn placement(point: POINT) -> io::Result<Placement> {
     let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) };
+    placement_for_monitor(monitor, false)
+}
+
+fn placement_for_config(hwnd: HWND, config: &OverlayConfig) -> io::Result<Placement> {
+    if config.anchor == OverlayAnchor::Custom {
+        return placement(POINT {
+            x: config.custom_x,
+            y: config.custom_y,
+        });
+    }
+    let foreground = unsafe { GetForegroundWindow() };
+    if !foreground.is_null() && foreground != hwnd && !is_desktop_shell_window(foreground) {
+        let monitor = unsafe { MonitorFromWindow(foreground, MONITOR_DEFAULTTONEAREST) };
+        if !monitor.is_null() {
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if unsafe { GetMonitorInfoW(monitor, &mut info) } != 0 {
+                let mut rect = RECT::default();
+                let fullscreen = unsafe { GetWindowRect(foreground, &mut rect) } != 0
+                    && rect_covers(rect, info.rcMonitor);
+                return placement_for_monitor(monitor, fullscreen);
+            }
+        }
+    }
+    placement(POINT::default())
+}
+
+fn placement_for_monitor(monitor: HMONITOR, fullscreen: bool) -> io::Result<Placement> {
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
@@ -314,9 +370,73 @@ fn placement(point: POINT) -> io::Result<Placement> {
     let (mut dpi, mut y) = (96, 96);
     unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut y) };
     Ok(Placement {
-        work: info.rcWork,
+        work: if fullscreen {
+            info.rcMonitor
+        } else {
+            info.rcWork
+        },
         dpi,
     })
+}
+
+fn rect_covers(window: RECT, monitor: RECT) -> bool {
+    window.left <= monitor.left
+        && window.top <= monitor.top
+        && window.right >= monitor.right
+        && window.bottom >= monitor.bottom
+}
+
+fn is_desktop_shell_window(hwnd: HWND) -> bool {
+    unsafe {
+        if hwnd == GetDesktopWindow() || hwnd == GetShellWindow() {
+            return true;
+        }
+        let mut class = [0u16; 32];
+        let len = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
+        if len <= 0 {
+            return false;
+        }
+        let name = String::from_utf16_lossy(&class[..len as usize]);
+        matches!(name.as_str(), "Progman" | "WorkerW")
+    }
+}
+
+unsafe fn is_window_above(hwnd: HWND, target: HWND) -> bool {
+    if target.is_null() || target == hwnd {
+        return false;
+    }
+    let mut current = unsafe { GetWindow(hwnd, GW_HWNDPREV) };
+    for _ in 0..256 {
+        if current.is_null() {
+            return false;
+        }
+        if current == target {
+            return true;
+        }
+        current = unsafe { GetWindow(current, GW_HWNDPREV) };
+    }
+    false
+}
+
+unsafe fn ensure_topmost(hwnd: HWND) {
+    if unsafe { IsWindowVisible(hwnd) } == 0 {
+        unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+    }
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    let foreground = unsafe { GetForegroundWindow() };
+    if (style & WS_EX_TOPMOST) == 0 || unsafe { is_window_above(hwnd, foreground) } {
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    }
 }
 
 fn draw(hwnd: HWND, context: &Context, frame: OverlayFrame) -> io::Result<()> {
@@ -334,15 +454,7 @@ fn draw(hwnd: HWND, context: &Context, frame: OverlayFrame) -> io::Result<()> {
         hide(hwnd, context);
         return Ok(());
     }
-    let point = if config.anchor == OverlayAnchor::Custom {
-        POINT {
-            x: config.custom_x,
-            y: config.custom_y,
-        }
-    } else {
-        POINT::default()
-    };
-    let placement = placement(point)?;
+    let placement = placement_for_config(hwnd, &config)?;
     let work = placement.work;
     let painted = Painted {
         config,
@@ -352,6 +464,7 @@ fn draw(hwnd: HWND, context: &Context, frame: OverlayFrame) -> io::Result<()> {
         unlocked: frame.drag_unlocked,
     };
     if context.painted.borrow().as_ref() == Some(&painted) {
+        unsafe { ensure_topmost(hwnd) };
         return Ok(());
     }
     if !frame.drag_unlocked {
@@ -368,9 +481,7 @@ fn draw(hwnd: HWND, context: &Context, frame: OverlayFrame) -> io::Result<()> {
     }
     context.painted.replace(Some(painted));
     set_unlocked(hwnd, context, frame.drag_unlocked);
-    if unsafe { IsWindowVisible(hwnd) } == 0 {
-        unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
-    }
+    unsafe { ensure_topmost(hwnd) };
     Ok(())
 }
 
