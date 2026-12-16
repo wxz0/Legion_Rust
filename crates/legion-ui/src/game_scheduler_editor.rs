@@ -176,7 +176,8 @@ impl Editor {
         if device.get_game_busy() || self.dirty() {
             return false;
         }
-        if entered || self.attempted != Some(revision) {
+        let needs_retry = entered && (self.base.is_none() || self.stale);
+        if needs_retry || self.attempted != Some(revision) {
             self.attempted = Some(revision);
             return true;
         }

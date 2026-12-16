@@ -44,9 +44,8 @@ component NumberRow inherits HorizontalLayout {
 }
 
 component GameStatusCard inherits Panel {
-    in-out property <bool> log-open;
     VerticalLayout {
-        padding: 16px; spacing: 9px;
+        padding: 16px; spacing: 10px;
         HorizontalLayout {
             spacing: 8px;
             Heading { text: "调度状态"; horizontal-stretch: 1; vertical-alignment: center; }
@@ -62,18 +61,71 @@ component GameStatusCard inherits Panel {
             alignment: start;
             Action { label: "恢复自动调度"; enabled: Device.connected && !Device.game-busy; activated => { Device.game-action(GameAction.resume); } }
         }
-        if Device.game-live.profile != "": Detail { text: "当前配置：" + Device.game-live.profile; wrap: word-wrap; }
-        if Device.game-live.games.length == 0: Detail { text: "当前无运行游戏"; }
-        for game in Device.game-live.games: Detail { text: game; wrap: word-wrap; }
-        Detail { text: "上次释放内存：" + Device.game-live.memory; }
-        HorizontalLayout {
-            alignment: start;
-            Action { label: root.log-open ? "收起日志" : "查看日志"; activated => { root.log-open = !root.log-open; } }
+        if Device.game-live.games.length > 0: Rectangle {
+            background: Theme.selected;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Theme.accent;
+            VerticalLayout {
+                padding-left: 12px; padding-right: 12px; padding-top: 10px; padding-bottom: 10px;
+                spacing: 6px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Rectangle {
+                        width: 8px;
+                        Rectangle {
+                            y: (parent.height - 8px) / 2;
+                            width: 8px; height: 8px; border-radius: 4px;
+                            background: Device.game-live.paused ? Theme.warning : Theme.positive;
+                        }
+                    }
+                    Text {
+                        text: "正在运行游戏";
+                        color: Theme.accent;
+                        font-size: 12px;
+                        font-weight: 650;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    if Device.game-live.profile != "": Text {
+                        text: "配置：" + Device.game-live.profile;
+                        color: Theme.muted;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                    }
+                }
+                for game in Device.game-live.games: Text {
+                    text: game;
+                    color: Theme.primary;
+                    font-size: 16px;
+                    font-weight: 700;
+                    wrap: word-wrap;
+                }
+            }
         }
-        if root.log-open && Device.game-live.events.length == 0: Detail { text: "暂无日志"; }
-        if root.log-open: VerticalLayout {
-            spacing: 5px;
-            for event in Device.game-live.events: Detail { text: event; wrap: word-wrap; }
+        if Device.game-live.games.length == 0: Rectangle {
+            background: Theme.window;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Theme.border;
+            HorizontalLayout {
+                padding-left: 12px; padding-right: 12px; padding-top: 9px; padding-bottom: 9px;
+                spacing: 8px;
+                Rectangle {
+                    width: 6px;
+                    Rectangle {
+                        y: (parent.height - 6px) / 2;
+                        width: 6px; height: 6px; border-radius: 3px;
+                        background: Theme.muted;
+                    }
+                }
+                Detail { text: "当前无运行游戏"; horizontal-stretch: 1; vertical-alignment: center; }
+                if Device.game-live.profile != "": Detail {
+                    text: "配置：" + Device.game-live.profile;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
+            }
         }
     }
 }
@@ -291,8 +343,8 @@ component SchedulerSettings inherits VerticalLayout {
     if Device.connected && Device.game-live.supported && !Device.game-loaded: Panel {
         VerticalLayout {
             padding: 16px; spacing: 8px;
-            Detail { text: Device.game-busy ? "正在读取配置…" : "未读取到配置"; }
-            if !Device.game-busy: HorizontalLayout {
+            Detail { text: Device.game-error && !Device.game-busy ? "未读取到配置" : "正在读取配置…"; }
+            if Device.game-error && !Device.game-busy: HorizontalLayout {
                 alignment: start;
                 Action { label: "重新读取"; activated => { Device.game-action(GameAction.discard); } }
             }
