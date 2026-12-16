@@ -9,6 +9,11 @@ Plugins remain disabled until the user grants the declared permission.
 - `plugins/community` accepts source contributions for review.
 - `templates` contains examples for discovery and development event plugins.
 
+## License
+
+Repository-maintained code is licensed under GPL-3.0-only. See [LICENSE](LICENSE).
+The official game-library scanner includes a copy in its downloadable package.
+
 ## Release configuration
 
 Set the repository's finalized `LICENSE`. Create the protected
@@ -17,12 +22,10 @@ Set the repository's finalized `LICENSE`. Create the protected
 its PEM private key in the `LEGION_PLUGIN_SIGNING_KEY` secret. Embed the
 same public key when building Legion Rust.
 
-The host repository is private. Set `LEGION_HOST_READ_TOKEN` in the
-`plugins-release` environment to a dedicated token with read-only
-`Contents` access to `wxz0/Legion_Rust`. To run the Windows host tests
-on reviewed pushes as well, configure the same read-only access in the
-`host-validation` environment and set `LEGION_HOST_VALIDATION=enabled`.
-Public pull requests run the source and Lua syntax checks without secrets.
+The host is checked out from the public `wxz0/Legion_Rust` repository.
+To run the Windows host tests on reviewed pushes, set the repository variable
+`LEGION_HOST_VALIDATION=enabled` and configure the `host-validation` environment.
+Public pull requests run the source and Lua syntax checks.
 
 Tag the reviewed source commit with `<plugin-id>-v<version>`, where the
 version matches the manifest. The workflow validates and signs the package,

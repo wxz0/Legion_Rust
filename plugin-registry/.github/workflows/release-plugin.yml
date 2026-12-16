@@ -26,7 +26,6 @@ jobs:
           repository: wxz0/Legion_Rust
           ref: game-scheduler-release
           path: host
-          token: ${{ secrets.LEGION_HOST_READ_TOKEN }}
           persist-credentials: false
       - name: Build and test the SDK checker
         env:
