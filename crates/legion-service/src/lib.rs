@@ -5,7 +5,7 @@ mod presets;
 
 use legion_common::{
     AdvancedAction, AutomationRule, ControlAction, HalError, PerformanceMode, PluginInfo,
-    PowerSetting, Snapshot, game_scheduler::GameSchedulerStatus,
+    PowerSetting, Snapshot, game_scheduler::GameSchedulerStatus, overlay::OverlayStatus,
 };
 use legion_hal::Hardware;
 use tokio::{
@@ -257,6 +257,17 @@ impl<H: Hardware> LegionService<H> {
                 return false;
             }
             extensions.game_scheduler = Some(status);
+            true
+        });
+    }
+
+    pub fn update_overlay_status(&self, status: OverlayStatus) {
+        self.state.send_if_modified(|state| {
+            let extensions = state.extensions.get_or_insert_with(Default::default);
+            if extensions.overlay == Some(status) {
+                return false;
+            }
+            extensions.overlay = Some(status);
             true
         });
     }
@@ -542,6 +553,10 @@ impl<H: Hardware> LegionService<H> {
                                 gpu_celsius: poll_gpu.then(|| 43 + i32::from(sample_number % 5)),
                                 gpu_percent: poll_gpu.then(|| 15 + sample_number % 10),
                                 gpu_mhz: poll_gpu.then(|| 1440 + u32::from(sample_number % 5) * 45),
+                                gpu_power_mw: poll_gpu.then(|| 18_000 + u32::from(sample_number % 8) * 1800),
+                                gpu_vram_percent: poll_gpu.then(|| 12 + sample_number % 17),
+                                gpu_vram_used_mb: poll_gpu.then(|| 8192 * u32::from(12 + sample_number % 17) / 100),
+                                gpu_vram_total_mb: poll_gpu.then_some(8192),
                                 memory_percent: Some(46 + sample_number % 6),
                                 memory_used_mb: Some(15_100 + u32::from(sample_number % 6) * 180),
                                 memory_total_mb: Some(32_768),

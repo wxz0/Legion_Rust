@@ -1,4 +1,5 @@
 pub mod game_scheduler;
+pub mod overlay;
 
 use serde::{Deserialize, Serialize};
 
@@ -67,6 +68,8 @@ pub struct Extensions {
     pub host_settings: Option<HostSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub game_scheduler: Option<game_scheduler::GameSchedulerStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay: Option<overlay::OverlayStatus>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -86,6 +89,14 @@ pub struct Telemetry {
     pub gpu_celsius: Option<i32>,
     pub gpu_percent: Option<u8>,
     pub gpu_mhz: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_power_mw: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_vram_percent: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_vram_used_mb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_vram_total_mb: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_percent: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

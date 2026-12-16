@@ -69,6 +69,11 @@ pub(super) fn sample(api: &mut Option<Option<NvApi>>) -> (DiscreteGpu, GpuReadin
         return (status, metrics);
     }
     metrics = api.readings(gpu);
+    if matches!(power, Some(PowerState::Awake | PowerState::Idle))
+        && device_power(&device.id).ok() == Some(PowerDeviceD0)
+    {
+        api.read_power_and_memory(gpu, &mut metrics);
+    }
     status.processes = api.processes(gpu);
     status.state = state_for(&device, power, api.connected_displays(gpu), &status);
     (status, metrics)
@@ -321,6 +326,26 @@ mod tests {
         ] {
             assert!(!nvidia_pnp_id(id));
         }
+    }
+
+    #[test]
+    #[ignore = "read-only hardware check; run once in D0 and once in D3"]
+    fn overlay_gpu_readings_respect_hardware_power() {
+        let device = find_device().expect("a unique NVIDIA GPU");
+        let mut api = None;
+        let (_, metrics) = sample(&mut api);
+        if device.power == PowerDeviceD3 {
+            assert!(api.is_none());
+            assert_eq!(device_power(&device.id).ok(), Some(PowerDeviceD3));
+            assert_eq!(metrics.power_mw, None);
+            assert_eq!(metrics.vram_percent, None);
+        }
+        println!(
+            "Power state {}: {:?} W, {:?}% VRAM",
+            device.power,
+            metrics.power_mw.map(|mw| f64::from(mw) / 1000.0),
+            metrics.vram_percent
+        );
     }
 }
 

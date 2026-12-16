@@ -537,3 +537,16 @@ mod game_scheduler_compatibility {
         assert_eq!(old.result.extensions.automation_revision, 3);
     }
 }
+#[test]
+fn overlay_fields_are_optional_in_legacy_snapshots() {
+    let snapshot: Snapshot = serde_json::from_str(
+            r#"{"mock":true,"telemetry":{"gpu_mhz":1500},"extensions":{"automation":[],"plugins":null,"plugin_log":[]}}"#,
+        ).unwrap();
+    assert_eq!(snapshot.telemetry.gpu_mhz, Some(1500));
+    assert_eq!(snapshot.telemetry.gpu_power_mw, None);
+    assert_eq!(snapshot.telemetry.gpu_vram_percent, None);
+    assert_eq!(snapshot.extensions.as_ref().unwrap().overlay, None);
+    let json = serde_json::to_value(snapshot).unwrap();
+    assert!(json["telemetry"].get("gpu_power_mw").is_none());
+    assert!(json["extensions"].get("overlay").is_none());
+}

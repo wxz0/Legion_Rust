@@ -34,6 +34,9 @@ type Enumerate = unsafe extern "C" fn(*mut Gpu, *mut u32) -> i32;
 type GetThermal = unsafe extern "C" fn(Gpu, u32, *mut ThermalSettings) -> i32;
 type GetUtilization = unsafe extern "C" fn(Gpu, *mut Utilization) -> i32;
 type GetClocks = unsafe extern "C" fn(Gpu, *mut Clocks) -> i32;
+type GetPower = unsafe extern "C" fn(Gpu, *mut PowerTopology) -> i32;
+type GetMemory = unsafe extern "C" fn(Gpu, *mut MemoryInfo) -> i32;
+type GetMemoryEx = unsafe extern "C" fn(Gpu, *mut MemoryInfoEx) -> i32;
 
 const GPU_LIMIT: usize = 64;
 const SENSOR_LIMIT: usize = 3;
@@ -43,6 +46,52 @@ const ENUM_PHYSICAL_GPUS: u32 = 0xe5ac_921f;
 const GET_THERMAL_SETTINGS: u32 = 0xe364_0a56;
 const GET_DYNAMIC_PSTATES: u32 = 0x60de_d2ed;
 const GET_CLOCK_FREQUENCIES: u32 = 0xdcb6_16c3;
+const GET_POWER_TOPOLOGY_STATUS: u32 = 0xedcf_624e;
+const GET_MEMORY_INFO: u32 = 0x07f9_b368;
+const GET_MEMORY_INFO_EX: u32 = 0xc059_9498;
+
+#[repr(C)]
+#[derive(Default)]
+struct PowerTopology {
+    version: u32,
+    count: u32,
+    entries: [PowerEntry; 4],
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct PowerEntry {
+    domain: u32,
+    reserved: u32,
+    power_mw: u32,
+    reserved2: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct MemoryInfo {
+    version: u32,
+    dedicated: u32,
+    available: u32,
+    system: u32,
+    shared: u32,
+    current_available: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct MemoryInfoEx {
+    version: u32,
+    dedicated: u64,
+    available: u64,
+    system: u64,
+    shared: u64,
+    current_available: u64,
+    eviction_size: u64,
+    eviction_count: u64,
+    promotion_size: u64,
+    promotion_count: u64,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -72,6 +121,10 @@ pub struct GpuReadings {
     pub celsius: Option<i32>,
     pub percent: Option<u8>,
     pub mhz: Option<u32>,
+    pub power_mw: Option<u32>,
+    pub vram_percent: Option<u8>,
+    pub vram_used_mb: Option<u32>,
+    pub vram_total_mb: Option<u32>,
 }
 
 #[repr(C)]
@@ -99,6 +152,9 @@ pub struct NvApi {
     get_thermal: Option<GetThermal>,
     get_utilization: Option<GetUtilization>,
     get_clocks: Option<GetClocks>,
+    get_power: Option<GetPower>,
+    get_memory: Option<GetMemory>,
+    get_memory_ex: Option<GetMemoryEx>,
     query_apps: Option<QueryApps>,
     coproc: Option<Coproc>,
     display_ids: Option<DisplayIds>,
@@ -144,6 +200,9 @@ impl NvApi {
             get_thermal,
             get_utilization,
             get_clocks,
+            get_power: unsafe { function(query, GET_POWER_TOPOLOGY_STATUS) },
+            get_memory: unsafe { function(query, GET_MEMORY_INFO) },
+            get_memory_ex: unsafe { function(query, GET_MEMORY_INFO_EX) },
             query_apps: unsafe { function(query, QUERY_ACTIVE_APPS) },
             coproc: unsafe { function(query, COPROC_INFO) },
             display_ids: unsafe { function(query, CONNECTED_DISPLAYS) },
@@ -238,7 +297,62 @@ impl NvApi {
             celsius: self.temperature(gpu),
             percent: self.utilization(gpu),
             mhz: self.clock(gpu),
+            ..Default::default()
         }
+    }
+
+    pub(super) fn read_power_and_memory(&self, gpu: Gpu, readings: &mut GpuReadings) {
+        readings.power_mw = self.power_mw(gpu);
+        if let Some((percent, used, total)) = self.memory_ex(gpu).or_else(|| self.memory(gpu)) {
+            readings.vram_percent = Some(percent);
+            readings.vram_used_mb = Some(used);
+            readings.vram_total_mb = Some(total);
+        }
+    }
+
+    fn power_mw(&self, gpu: Gpu) -> Option<u32> {
+        let read = self.get_power?;
+        let mut output = PowerTopology {
+            version: (1 << 16) | size_of::<PowerTopology>() as u32,
+            ..Default::default()
+        };
+        if unsafe { read(gpu, &mut output) } != 0 {
+            return None;
+        }
+        output
+            .entries
+            .get(..output.count as usize)?
+            .iter()
+            .filter(|entry| entry.power_mw <= 500_000)
+            .max_by_key(|entry| (entry.domain == 0, entry.power_mw))
+            .map(|entry| entry.power_mw)
+    }
+
+    fn memory_ex(&self, gpu: Gpu) -> Option<(u8, u32, u32)> {
+        let read = self.get_memory_ex?;
+        let mut output = MemoryInfoEx {
+            version: (1 << 16) | size_of::<MemoryInfoEx>() as u32,
+            ..Default::default()
+        };
+        if unsafe { read(gpu, &mut output) } != 0 {
+            return None;
+        }
+        vram(output.dedicated, output.current_available)
+    }
+
+    fn memory(&self, gpu: Gpu) -> Option<(u8, u32, u32)> {
+        let read = self.get_memory?;
+        let mut output = MemoryInfo {
+            version: (2 << 16) | size_of::<MemoryInfo>() as u32,
+            ..Default::default()
+        };
+        if unsafe { read(gpu, &mut output) } != 0 {
+            return None;
+        }
+        vram(
+            u64::from(output.dedicated) * 1024,
+            u64::from(output.current_available) * 1024,
+        )
     }
 
     fn temperature(&self, gpu: Gpu) -> Option<i32> {
@@ -287,6 +401,17 @@ impl NvApi {
     }
 }
 
+fn vram(total_bytes: u64, free_bytes: u64) -> Option<(u8, u32, u32)> {
+    const MIB: u64 = 1024 * 1024;
+    let total_mb = u32::try_from(total_bytes / MIB).ok()?;
+    if total_mb == 0 {
+        return None;
+    }
+    let used_bytes = total_bytes.saturating_sub(free_bytes);
+    let percent = (used_bytes * 100 / total_bytes) as u8;
+    Some((percent, (used_bytes / MIB) as u32, total_mb))
+}
+
 impl Drop for NvApi {
     fn drop(&mut self) {
         // A successfully constructed instance owns a matching initialization reference.
@@ -307,5 +432,18 @@ impl Drop for SystemLibrary {
     fn drop(&mut self) {
         // This handle owns one successful LoadLibraryExW reference.
         unsafe { FreeLibrary(self.0) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_vram_use_above_four_gib_and_handles_invalid_driver_values() {
+        let gib = 1024 * 1024 * 1024;
+        assert_eq!(vram(8 * gib, 3 * gib), Some((62, 5120, 8192)));
+        assert_eq!(vram(8 * gib, 9 * gib), Some((0, 0, 8192)));
+        assert_eq!(vram(0, 0), None);
     }
 }
