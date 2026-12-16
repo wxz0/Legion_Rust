@@ -4,6 +4,7 @@ pub mod battery;
 pub mod conflicts;
 pub mod display;
 pub mod energy_drv;
+pub mod fps_etw;
 pub mod game_store;
 pub mod gpu;
 pub mod interactive_user;
