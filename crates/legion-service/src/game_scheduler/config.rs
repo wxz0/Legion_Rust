@@ -60,7 +60,7 @@ pub(super) fn clear_session(path: &Path) -> io::Result<()> {
     user_config::remove(path)
 }
 
-/// Only resolves the production and mock paths under the interactive user's LocalAppData.
+/// Uses the interactive user's LocalAppData unless a mock supplies an isolated directory.
 #[cfg(windows)]
 #[derive(Clone)]
 pub struct InteractiveGameFiles {
