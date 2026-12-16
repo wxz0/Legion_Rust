@@ -1,6 +1,6 @@
 # Legion Rust 游戏自动调度功能实施规划（GPT 开发交接版）
 
-> **文档定位**：面向 `Legion_Rust` 仓库（3 App + 10 Crate）的完整「游戏自动调度」设计与分阶段实施手册，可直接交由 GPT 按工作包（`WP-G1` ~ `WP-G5`）逐步落地。
+> **文档定位**：面向 `Legion_Rust` 仓库（3 App + 10 Crate）的完整「游戏自动调度」设计与分阶段实施手册，按工作包（`WP-G1` ~ `WP-G5`）逐步落地。
 > **参考项目**：[LenovoLegionToolkit](https://github.com/LenovoLegionToolkit-Team/LenovoLegionToolkit)（`GameAutoListener`、`GameConfigStore`、`EffectiveGameMode`、串行化状态迁移与按需监听设计）。
 > **验证基线**：Windows 11 / Lenovo Legion R9000P ARX8（`82WM`，BIOS `LPCN65WW`，Ryzen 9 7945HX + RTX 4060 Laptop，2560×1600 高分屏）及 `--mock` 模拟设备。
 
@@ -55,6 +55,7 @@
    - **用户优先**：用户通过 UI/CLI/托盘或 `Fn+Q` 手动切换模式后，当前游戏会话**暂停自动调度**，直到手动恢复或所有游戏退出后自动重置；
    - **延迟恢复**：所有游戏退出后等待可配置秒数（默认 `5 秒，范围 `0..=120` 秒），期间若有游戏启动/重启则自动取消恢复，防止频繁切换；
    - **独立游戏配置**：不同游戏可配置不同的目标模式、功耗/温墙限值、散热策略（固件默认 / 风扇全速 / 10 点风扇曲线）与进游戏前动作。
+5. **可选游戏库扫描**：Agent 内置安装库扫描只读 Windows `GameConfigStore`。已授权的平台与自选目录由同一个 Lua 游戏库扫描插件处理，结果汇总至「扫描游戏」供用户导入。设计和实施阶段见[游戏库扫描插件计划](game_library_scanner_plugin_plan.md)。
 
 ### 1.2 现有代码关键触点（精准定位）
 
