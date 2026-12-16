@@ -36,6 +36,7 @@ pub enum IpcError {
 pub trait Handler: Send + Sync + 'static {
     fn subscribe(&self, poll_gpu: bool) -> (watch::Receiver<Snapshot>, impl Send);
     fn dispatch(&self, call: Call) -> impl Future<Output = Result<Snapshot, ApiError>> + Send;
+    fn on_shutdown_acknowledged(&self) {}
     fn dispatch_game(
         &self,
         _call: Call,
@@ -92,6 +93,7 @@ async fn serve_connection(pipe: NamedPipeServer, handler: &impl Handler) -> Resu
     let id = request.id;
     let game_call = request.call.is_game_scheduler();
     let overlay_call = request.call.is_overlay();
+    let shutdown = matches!(request.call, Call::Shutdown);
     let mut subscription = None;
     let godmode_v2 = request.godmode_v2;
     let power_settings = request.power_settings;
@@ -115,6 +117,7 @@ async fn serve_connection(pipe: NamedPipeServer, handler: &impl Handler) -> Resu
             .await
             .map(|snapshot| Outcome::Result(Box::new(snapshot)))
     };
+    let accepted_shutdown = shutdown && result.is_ok();
     let outcome = match result {
         Ok(Outcome::Result(snapshot)) => Outcome::Result(Box::new(legion_protocol::adapt_state(
             *snapshot,
@@ -144,6 +147,9 @@ async fn serve_connection(pipe: NamedPipeServer, handler: &impl Handler) -> Resu
         });
     }
     send(&mut pipe, &response).await?;
+    if accepted_shutdown {
+        handler.on_shutdown_acknowledged();
+    }
     if let Some((mut stream, _interest)) = subscription {
         let mut unexpected = [0];
         loop {
@@ -165,6 +171,9 @@ async fn serve_connection(pipe: NamedPipeServer, handler: &impl Handler) -> Resu
 async fn dispatch_snapshot(handler: &impl Handler, request: Request) -> Result<Snapshot, ApiError> {
     if request.version != VERSION {
         return Err(ApiError::IncompatibleVersion);
+    }
+    if matches!(request.call, Call::Shutdown) && !request.lifecycle {
+        return Err(ApiError::Unsupported);
     }
     if (!request.godmode_v2
         || !request.power_settings
@@ -285,6 +294,7 @@ async fn connect(
             display_controls: true,
             peripheral_locks: true,
             include_steam: matches!(call, Call::GameSchedulerDiscoverGames),
+            lifecycle: true,
             call,
         },
     )
@@ -326,7 +336,7 @@ mod tests {
     use super::*;
     use legion_common::PerformanceMode;
 
-    struct TestHandler(watch::Sender<Snapshot>);
+    struct TestHandler(watch::Sender<Snapshot>, Arc<tokio::sync::Notify>);
 
     impl Handler for TestHandler {
         fn subscribe(&self, _poll_gpu: bool) -> (watch::Receiver<Snapshot>, impl Send) {
@@ -339,6 +349,10 @@ mod tests {
                     .send_modify(|state| state.performance_mode = Some(mode));
             }
             Ok(self.0.borrow().clone())
+        }
+
+        fn on_shutdown_acknowledged(&self) {
+            self.1.notify_one();
         }
 
         async fn dispatch_game(
@@ -359,8 +373,13 @@ mod tests {
     #[tokio::test]
     async fn named_pipe_delivers_snapshot_events_and_reconnects() {
         let endpoint = pipe::test_endpoint().unwrap();
+        let instance = endpoint.claim_agent().unwrap().unwrap();
+        assert!(endpoint.claim_agent().unwrap().is_none());
+        drop(instance);
+        let _instance = endpoint.claim_agent().unwrap().unwrap();
         let initial = Snapshot {
             mock: true,
+            agent_version: None,
             performance_mode: Some(PerformanceMode::Balanced),
             performance_modes: vec![PerformanceMode::Quiet, PerformanceMode::Balanced],
             battery_conservation: None,
@@ -372,10 +391,11 @@ mod tests {
             extensions: None,
         };
         let (state, _) = watch::channel(initial.clone());
+        let stop = Arc::new(tokio::sync::Notify::new());
         let server = tokio::spawn(
             Server::bind(endpoint.clone())
                 .unwrap()
-                .run(TestHandler(state)),
+                .run(TestHandler(state, stop.clone())),
         );
         let (snapshot, mut stream) = subscribe(&endpoint, 1).await.unwrap();
         assert!(
@@ -403,6 +423,11 @@ mod tests {
 
         let (reconnected, _) = subscribe(&endpoint, 3).await.unwrap();
         assert_eq!(reconnected, updated);
+        assert_eq!(
+            request(&endpoint, 7, Call::Shutdown).await.unwrap(),
+            updated
+        );
+        timeout(IO_TIMEOUT, stop.notified()).await.unwrap();
         server.abort();
     }
 }

@@ -2,7 +2,11 @@ use std::{
     cell::{Cell, RefCell},
     ffi::OsString,
     io,
-    os::windows::{ffi::OsStringExt, process::CommandExt},
+    os::windows::{
+        ffi::OsStringExt,
+        io::{FromRawHandle, OwnedHandle},
+        process::CommandExt,
+    },
     path::PathBuf,
     rc::Rc,
     sync::mpsc as ui_channel,
@@ -10,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use legion_app::{ApiError, Client, IpcError, config, diagnose};
+use legion_app::{ApiError, Client, IpcError, config, control_version_mismatch, diagnose};
 use legion_common::{
     AdvancedAction, AlwaysOnUsbMode, AutomationRule, Color, GraphicsMode, InstantBootMode,
     PerformanceMode, PowerLimit, PowerSetting, SHOW_DASHBOARD_MESSAGE, Snapshot,
@@ -19,10 +23,11 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::{CloseRequestResponse, ComponentHandle, Model, Timer, TimerMode, Weak};
 use tokio::sync::{mpsc, oneshot, watch};
 use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+    Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, WPARAM},
     Graphics::Dwm::{
         DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
     },
+    System::Threading::CreateMutexW,
     UI::{
         Controls::Dialogs::{
             CommDlgExtendedError, GetSaveFileNameW, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
@@ -30,7 +35,9 @@ use windows_sys::Win32::{
         },
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
-            IsIconic, RegisterWindowMessageW, SIZE_MINIMIZED, WM_NCDESTROY, WM_SIZE,
+            EnumWindows, GetPropW, IsIconic, PostMessageW, RegisterWindowMessageW, RemovePropW,
+            SIZE_MINIMIZED, SW_RESTORE, SetForegroundWindow, SetPropW, ShowWindowAsync,
+            WM_NCDESTROY, WM_SIZE,
         },
     },
 };
@@ -97,6 +104,10 @@ pub fn run(mock: bool) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(_instance) = acquire_instance()? else {
+        activate_existing();
+        return Ok(());
+    };
     slint::BackendSelector::new()
         .backend_name("winit".into())
         .renderer_name("software".into())
@@ -111,7 +122,7 @@ pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::
     }
     let state = Rc::new(RefCell::new(ViewState::default()));
 
-    let client = Client::new(mock)?;
+    let client = Client::for_desktop(mock)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -202,7 +213,20 @@ pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::
         let mut state = refresh_state.borrow_mut();
         for update in updates.try_iter() {
             match update {
-                Event::Snapshot(snapshot) => state.update(&window, *snapshot),
+                Event::Snapshot(snapshot) => {
+                    let mismatch = control_version_mismatch(&snapshot);
+                    let warning = if mismatch {
+                        format!(
+                            "界面 {} 与后台 {} 版本不一致，控制已停用。请修复安装并重启。",
+                            env!("CARGO_PKG_VERSION"),
+                            snapshot.agent_version.as_deref().unwrap_or("版本未知")
+                        )
+                    } else {
+                        String::new()
+                    };
+                    device.set_agent_version_warning(warning.into());
+                    state.update(&window, *snapshot);
+                }
                 Event::CommandFinished { result, automation } => {
                     device.set_busy(false);
                     match result {
@@ -249,6 +273,7 @@ pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::
                     }
                     device.set_connected(false);
                     device.set_writable(false);
+                    device.set_agent_version_warning("".into());
                 }
             }
         }
@@ -278,6 +303,56 @@ pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::
         .map_err(|_| io::Error::other("desktop IPC worker stopped unexpectedly"))?;
     result?;
     Ok(())
+}
+
+const WINDOW_PROPERTY: windows_sys::core::PCWSTR = windows_sys::w!("LegionRust.PrimaryUI");
+
+fn acquire_instance() -> io::Result<Option<OwnedHandle>> {
+    let name = windows_sys::w!(r"Local\LegionRust.UI");
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name) };
+    let error = unsafe { GetLastError() };
+    if handle.is_null() {
+        return Err(io::Error::from_raw_os_error(error as i32));
+    }
+    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+    Ok((error != ERROR_ALREADY_EXISTS).then_some(handle))
+}
+
+fn dashboard_message() -> u32 {
+    let name: Vec<_> = SHOW_DASHBOARD_MESSAGE.encode_utf16().chain([0]).collect();
+    unsafe { RegisterWindowMessageW(name.as_ptr()) }
+}
+
+fn activate_existing() {
+    unsafe extern "system" fn find(hwnd: HWND, data: LPARAM) -> i32 {
+        if unsafe { GetPropW(hwnd, WINDOW_PROPERTY) }.is_null() {
+            return 1;
+        }
+        unsafe { *(data as *mut HWND) = hwnd };
+        0
+    }
+    let wait = Instant::now() + Duration::from_secs(3);
+    let message = dashboard_message();
+    if message == 0 {
+        return;
+    }
+    loop {
+        let mut hwnd: HWND = std::ptr::null_mut();
+        unsafe { EnumWindows(Some(find), (&raw mut hwnd) as LPARAM) };
+        if !hwnd.is_null() && unsafe { PostMessageW(hwnd, message, 0, 0) } != 0 {
+            unsafe {
+                if IsIconic(hwnd) != 0 {
+                    ShowWindowAsync(hwnd, SW_RESTORE);
+                }
+                SetForegroundWindow(hwnd);
+            }
+            return;
+        }
+        if Instant::now() >= wait {
+            return;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn fan_draft(device: &Device) -> Option<[u16; 10]> {
@@ -805,17 +880,21 @@ impl NativeEvents {
         demand: watch::Sender<Demand>,
         minimized: Rc<Cell<bool>>,
     ) -> Option<Self> {
-        let name: Vec<u16> = SHOW_DASHBOARD_MESSAGE.encode_utf16().chain([0]).collect();
         let data = Box::new(NativeEventData {
             demand,
             minimized,
-            show_dashboard_message: unsafe { RegisterWindowMessageW(name.as_ptr()) },
+            show_dashboard_message: dashboard_message(),
             dashboard_requested: Cell::new(false),
         });
         let address = (&*data as *const NativeEventData) as usize;
         // The subclass runs on Slint's window thread and borrows these fields until removal.
         let installed = unsafe { SetWindowSubclass(handle, Some(window_event), 1, address) };
-        (installed != 0).then_some(Self {
+        if installed == 0 {
+            return None;
+        }
+        let marker = std::ptr::dangling_mut::<core::ffi::c_void>();
+        unsafe { SetPropW(handle, WINDOW_PROPERTY, marker) };
+        Some(Self {
             handle,
             event_data: data,
         })
@@ -825,7 +904,10 @@ impl NativeEvents {
 impl Drop for NativeEvents {
     fn drop(&mut self) {
         // Unregister before releasing the callback data. A destroyed HWND was already unregistered.
-        unsafe { RemoveWindowSubclass(self.handle, Some(window_event), 1) };
+        unsafe {
+            RemovePropW(self.handle, WINDOW_PROPERTY);
+            RemoveWindowSubclass(self.handle, Some(window_event), 1);
+        }
     }
 }
 
@@ -851,7 +933,10 @@ unsafe extern "system" fn window_event(
         }
     }
     if message == WM_NCDESTROY {
-        unsafe { RemoveWindowSubclass(hwnd, Some(window_event), id) };
+        unsafe {
+            RemovePropW(hwnd, WINDOW_PROPERTY);
+            RemoveWindowSubclass(hwnd, Some(window_event), id);
+        }
     }
     unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
 }

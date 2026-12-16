@@ -55,6 +55,7 @@ struct Context {
     scheduler_paused: watch::Receiver<Option<bool>>,
     overlay_enabled: watch::Receiver<bool>,
     taskbar_created: u32,
+    session_stop: std::sync::Arc<tokio::sync::Notify>,
 }
 
 impl Tray {
@@ -63,6 +64,7 @@ impl Tray {
         sender: mpsc::Sender<TrayAction>,
         scheduler_paused: watch::Receiver<Option<bool>>,
         overlay_enabled: watch::Receiver<bool>,
+        session_stop: std::sync::Arc<tokio::sync::Notify>,
     ) -> io::Result<Self> {
         let (ready, result) = std::sync::mpsc::sync_channel(1);
         let worker = thread::Builder::new()
@@ -73,6 +75,7 @@ impl Tray {
                     scheduler_paused,
                     overlay_enabled,
                     taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
+                    session_stop,
                 });
                 let hwnd = window(&mut data);
                 if ready
@@ -219,6 +222,13 @@ unsafe extern "system" fn window_proc(
     }
     let context = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut Context;
     if !context.is_null() {
+        if msg == WM_QUERYENDSESSION {
+            return 1;
+        }
+        if msg == WM_ENDSESSION && wparam != 0 {
+            unsafe { (*context).session_stop.notify_one() };
+            return 0;
+        }
         if msg == WM_DESTROY {
             unsafe {
                 Shell_NotifyIconW(NIM_DELETE, &icon(hwnd));

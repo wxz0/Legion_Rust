@@ -38,6 +38,8 @@ impl std::str::FromStr for PerformanceMode {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Snapshot {
     pub mock: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_version: Option<String>,
     pub performance_mode: Option<PerformanceMode>,
     #[serde(default)]
     pub performance_modes: Vec<PerformanceMode>,

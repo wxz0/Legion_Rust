@@ -87,6 +87,11 @@ impl<H: Hardware> LegionService<H> {
         self.state.borrow().clone()
     }
 
+    pub fn set_agent_version(&self, version: &str) {
+        self.state
+            .send_modify(|state| state.agent_version = Some(version.into()));
+    }
+
     pub fn events(&self) -> broadcast::Receiver<AutomationEvent> {
         self.events.subscribe()
     }
@@ -382,6 +387,7 @@ impl<H: Hardware> LegionService<H> {
                 .discrete_gpu
                 .clone_from(&current.advanced.discrete_gpu);
             snapshot.active_plugins.clone_from(&current.active_plugins);
+            snapshot.agent_version.clone_from(&current.agent_version);
             snapshot.extensions.clone_from(&current.extensions);
             if *current == snapshot {
                 return false;

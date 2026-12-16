@@ -16,6 +16,7 @@ use legion_protocol::{Call, Outcome};
 pub struct Client {
     endpoint: Endpoint,
     sequence: AtomicU64,
+    guard_controls: bool,
 }
 
 impl Client {
@@ -23,7 +24,19 @@ impl Client {
         Ok(Self {
             endpoint: Endpoint::current(mock)?,
             sequence: AtomicU64::new(1),
+            guard_controls: false,
         })
+    }
+
+    pub fn for_desktop(mock: bool) -> Result<Self, IpcError> {
+        Ok(Self {
+            guard_controls: true,
+            ..Self::new(mock)?
+        })
+    }
+
+    pub async fn shutdown(&self) -> Result<(), IpcError> {
+        self.request(Call::Shutdown).await.map(|_| ())
     }
 
     pub async fn snapshot(&self) -> Result<Snapshot, IpcError> {
@@ -180,10 +193,35 @@ impl Client {
     }
 
     async fn request(&self, call: Call) -> Result<Snapshot, IpcError> {
+        if self.guard_controls && call.is_control_write() {
+            let state = legion_ipc::request(&self.endpoint, self.next_id(), Call::GetState).await?;
+            if control_version_mismatch(&state) {
+                return Err(IpcError::Api(ApiError::IncompatibleVersion));
+            }
+        }
         legion_ipc::request(&self.endpoint, self.next_id(), call).await
     }
 
     fn next_id(&self) -> u64 {
         self.sequence.fetch_add(1, Ordering::Relaxed)
+    }
+}
+
+pub fn control_version_mismatch(state: &Snapshot) -> bool {
+    state.agent_version.as_deref() != Some(env!("CARGO_PKG_VERSION"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_writes_require_the_same_agent_version() {
+        let mut state: Snapshot = serde_json::from_str(r#"{"mock": true}"#).unwrap();
+        assert!(control_version_mismatch(&state));
+        state.agent_version = Some("0.0.1".into());
+        assert!(control_version_mismatch(&state));
+        state.agent_version = Some(env!("CARGO_PKG_VERSION").into());
+        assert!(!control_version_mismatch(&state));
     }
 }

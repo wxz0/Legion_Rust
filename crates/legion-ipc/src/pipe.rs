@@ -10,7 +10,10 @@ use std::{
 
 use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer, ServerOptions};
 use windows_sys::Win32::{
-    Foundation::{ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_PIPE_BUSY, LocalFree},
+    Foundation::{
+        ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_PIPE_BUSY,
+        GetLastError, LocalFree,
+    },
     Security::{
         Authorization::{
             ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -23,7 +26,7 @@ use windows_sys::Win32::{
         FILE_APPEND_DATA, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
         SECURITY_IDENTIFICATION,
     },
-    System::Threading::{GetCurrentProcess, OpenProcessToken},
+    System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken},
 };
 
 use crate::CONNECTION_LIMIT;
@@ -66,6 +69,20 @@ impl Endpoint {
             logon_sid,
             mock,
         })
+    }
+
+    pub fn claim_agent(&self) -> io::Result<Option<OwnedHandle>> {
+        // The pipe suffix already includes the production/mock mode and TokenLogonSid.
+        let suffix = self.path.rsplit_once('\\').expect("named pipe path").1;
+        let name = format!(r"Local\{suffix}.Instance");
+        let wide: Vec<_> = name.encode_utf16().chain([0]).collect();
+        let handle = unsafe { CreateMutexW(null_mut(), 0, wide.as_ptr()) };
+        let error = unsafe { GetLastError() };
+        if handle.is_null() {
+            return Err(io::Error::from_raw_os_error(error as i32));
+        }
+        let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+        Ok((error != ERROR_ALREADY_EXISTS).then_some(handle))
     }
 
     pub(crate) fn listener(&self) -> io::Result<Listener> {

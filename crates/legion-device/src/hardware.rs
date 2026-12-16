@@ -187,6 +187,7 @@ impl WindowsHardware {
         machine.applied_quirks.clone_from(&policy.applied);
         let snapshot = Snapshot {
             mock: false,
+            agent_version: None,
             performance_mode: detected.mode(),
             performance_modes: detected.vendor_modes,
             battery_conservation: battery.as_ref().map(|(_, state)| *state),

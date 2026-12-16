@@ -41,7 +41,10 @@ impl ViewState {
         self.overlay_editor
             .observe(&device, crate::overlay_editor::status(&snapshot));
         device.set_mock(snapshot.mock);
-        device.set_writable(snapshot.conflicts.as_ref().is_some_and(Vec::is_empty));
+        device.set_writable(
+            device.get_agent_version_warning().is_empty()
+                && snapshot.conflicts.as_ref().is_some_and(Vec::is_empty),
+        );
         if previous.is_none_or(|old| old.conflicts != snapshot.conflicts) {
             let (warning, conflict_warning) = match &snapshot.conflicts {
                 Some(names) if names.is_empty() => (String::new(), false),

@@ -83,6 +83,8 @@ pub struct Request {
     /// Opt in to Steam candidates in game scheduler discovery replies.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub include_steam: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lifecycle: bool,
     #[serde(flatten)]
     pub call: Call,
 }
@@ -103,6 +105,8 @@ pub enum Call {
     SetAgentAutostart { enabled: bool },
     #[serde(rename = "state.get")]
     GetState,
+    #[serde(rename = "agent.shutdown")]
+    Shutdown,
     #[serde(rename = "state.subscribe")]
     Subscribe,
     #[serde(rename = "state.subscribe_passive")]
@@ -155,6 +159,19 @@ pub enum Call {
 }
 
 impl Call {
+    pub fn is_control_write(&self) -> bool {
+        !matches!(
+            self,
+            Self::GetState
+                | Self::Subscribe
+                | Self::SubscribePassive
+                | Self::RefreshHostSettings
+                | Self::GameSchedulerGetConfig
+                | Self::GameSchedulerDiscoverGames
+                | Self::OverlayGetConfig
+        )
+    }
+
     pub fn is_game_scheduler(&self) -> bool {
         matches!(
             self,
@@ -279,6 +296,7 @@ mod tests {
         assert!(supports_rule(&rule, true, true, true, false));
         let state = Snapshot {
             mock: false,
+            agent_version: None,
             performance_mode: None,
             performance_modes: Vec::new(),
             battery_conservation: None,
@@ -318,6 +336,7 @@ mod tests {
         };
         let mut state = Snapshot {
             mock: true,
+            agent_version: None,
             performance_mode: None,
             performance_modes: Vec::new(),
             battery_conservation: None,
@@ -494,6 +513,7 @@ mod game_scheduler_compatibility {
                 display_controls: true,
                 peripheral_locks: true,
                 include_steam: false,
+                lifecycle: false,
                 call,
             })
             .unwrap();
@@ -643,6 +663,7 @@ fn overlay_methods_round_trip_in_v1_and_old_extensions_ignore_overlay() {
             display_controls: false,
             peripheral_locks: false,
             include_steam: false,
+            lifecycle: false,
             call,
         };
         let json = serde_json::to_value(request).unwrap();

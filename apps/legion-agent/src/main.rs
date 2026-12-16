@@ -32,6 +32,7 @@ mod windows {
     use legion_service::game_scheduler::InteractiveGameFiles;
     use legion_service::overlay_config::OverlayFiles;
     use legion_service::{AutomationEvent, ControlOrigin, LegionService, Pipelines};
+    use tokio::sync::Notify;
     use tokio::sync::{Mutex, broadcast, mpsc, oneshot, watch};
 
     struct Agent<H> {
@@ -43,11 +44,16 @@ mod windows {
         host: Mutex<Host>,
         scheduler: Option<SchedulerHandle>,
         overlay: OverlayHandle,
+        session_stop: Arc<Notify>,
     }
 
     impl<H: Hardware> Handler for Agent<H> {
         fn subscribe(&self, poll_gpu: bool) -> (watch::Receiver<Snapshot>, impl Send) {
             self.service.subscribe(poll_gpu)
+        }
+
+        fn on_shutdown_acknowledged(&self) {
+            self.session_stop.notify_one();
         }
 
         async fn dispatch_game(
@@ -68,7 +74,7 @@ mod windows {
 
         async fn dispatch(&self, call: Call) -> Result<Snapshot, ApiError> {
             let result = match call {
-                Call::GetState | Call::Subscribe | Call::SubscribePassive => {
+                Call::GetState | Call::Subscribe | Call::SubscribePassive | Call::Shutdown => {
                     return Ok(self.service.snapshot());
                 }
                 Call::RefreshHostSettings => {
@@ -195,21 +201,33 @@ mod windows {
             println!("{}", serde_json::to_string_pretty(&snapshot)?);
             return Ok(());
         }
+        let endpoint = Endpoint::current(options.mock)?;
+        let Some(_instance) = endpoint.claim_agent()? else {
+            tracing::info!("LegionAgent is already running in this logon session");
+            return Ok(());
+        };
+        let server = Server::bind(endpoint)?;
         if options.mock {
-            serve(options, MockHardware::default()).await
+            serve(options, server, MockHardware::default()).await
         } else {
-            serve(options, WindowsHardware::detect(quirks, true).await?).await
+            serve(
+                options,
+                server,
+                WindowsHardware::detect(quirks, true).await?,
+            )
+            .await
         }
     }
 
     async fn serve(
         options: Options,
+        server: Server,
         hardware: impl Hardware,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let mock = options.mock;
         tracing::info!(mock, "starting legion agent");
         let service = Arc::new(LegionService::new(hardware));
-        let server = Server::bind(Endpoint::current(mock)?)?;
+        service.set_agent_version(env!("CARGO_PKG_VERSION"));
         let automation_path = match options.automation {
             Some(ref path) => std::path::absolute(path)?,
             None => app_data::product_data()?.join(if mock {
@@ -279,12 +297,18 @@ mod windows {
         let (stop_overlay, overlay_stopped) = oneshot::channel();
         let overlay_task = tokio::spawn(overlay_runtime.run(overlay_stopped));
         let (tray_sender, tray_actions) = mpsc::channel(8);
+        let session_stop = Arc::new(Notify::new());
         let tray = if mock {
             None
         } else {
-            Tray::start(tray_sender, scheduler_menu, overlay_menu)
-                .inspect_err(|error| tracing::warn!(%error, "tray unavailable"))
-                .ok()
+            Tray::start(
+                tray_sender,
+                scheduler_menu,
+                overlay_menu,
+                session_stop.clone(),
+            )
+            .inspect_err(|error| tracing::warn!(%error, "tray unavailable"))
+            .ok()
         };
         let host = Host::new(exe.clone(), mock, tray.is_some());
         service.update_host_settings(host.snapshot().await);
@@ -295,7 +319,8 @@ mod windows {
                 task_finished = true;
                 result.map_err(std::io::Error::other)
             }
-            result = server.run(Agent { service: service.clone(), plugins: plugins.clone(), pipelines: pipelines.clone(), games, automation_path, host: Mutex::new(host), scheduler: scheduler.clone(), overlay: overlay.clone() }) => result,
+            result = server.run(Agent { service: service.clone(), plugins: plugins.clone(), pipelines: pipelines.clone(), games, automation_path, host: Mutex::new(host), scheduler: scheduler.clone(), overlay: overlay.clone(), session_stop: session_stop.clone() }) => result,
+            () = session_stop.notified() => Ok(()),
             () = service.monitor(mock) => Ok(()),
             () = service.listen() => Ok(()),
             () = handle_tray(&service, scheduler.as_ref(), &overlay, Desktop::next_to(&exe), tray_actions) => Ok(()),
@@ -310,6 +335,7 @@ mod windows {
             let _ = game_task.await;
         }
         let _ = overlay_task.await;
+        drop(tray);
         Ok(result?)
     }
 

@@ -144,6 +144,7 @@ mod tests {
     fn test_snapshot() -> Snapshot {
         Snapshot {
             mock: true,
+            agent_version: None,
             performance_mode: Some(PerformanceMode::Balanced),
             performance_modes: Vec::new(),
             battery_conservation: None,
