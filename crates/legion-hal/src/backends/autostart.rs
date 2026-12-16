@@ -145,7 +145,7 @@ pub fn require_protected_install_dir() -> Result<(), HalError> {
         }
         Err(error) => return Err(HalError::Backend(error.to_string())),
     };
-    ensure_protected(directory)
+    ensure_protected(directory, directory)
 }
 
 fn check_enable(exe: &Path) -> Result<(), (AgentAutostartBlocker, HalError)> {
@@ -164,7 +164,11 @@ fn check_enable(exe: &Path) -> Result<(), (AgentAutostartBlocker, HalError)> {
             )),
         ));
     }
-    ensure_protected(exe).map_err(|error| (AgentAutostartBlocker::UnsafeInstall, error))
+    let product = exe.parent().ok_or((
+        AgentAutostartBlocker::InstallPathUnavailable,
+        HalError::Unsupported,
+    ))?;
+    ensure_protected(exe, product).map_err(|error| (AgentAutostartBlocker::UnsafeInstall, error))
 }
 
 fn operation(exe: &Path, enabled: Option<bool>) -> Result<bool, HalError> {
@@ -398,7 +402,7 @@ pub(super) fn map(error: windows::core::Error) -> HalError {
 }
 
 // An elevated logon task must never execute a binary an ordinary desktop process can replace.
-fn ensure_protected(exe: &Path) -> Result<(), HalError> {
+fn ensure_protected(target: &Path, protected_directory: &Path) -> Result<(), HalError> {
     use std::{
         fs::OpenOptions,
         os::windows::fs::{MetadataExt, OpenOptionsExt},
@@ -407,26 +411,25 @@ fn ensure_protected(exe: &Path) -> Result<(), HalError> {
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
         FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
-    const MODIFY_CONTENT: [u32; 2] = [0x0002, 0x0004]; // FILE_WRITE_DATA and FILE_APPEND_DATA
+    const MODIFY_CONTENT: [u32; 2] = [0x0002, 0x0004]; // For directories: FILE_ADD_FILE and FILE_ADD_SUBDIRECTORY.
     const REPLACE: [u32; 3] = [0x0001_0000, 0x0004_0000, 0x0008_0000]; // DELETE, WRITE_DAC, WRITE_OWNER
     const DELETE_CHILD: u32 = 0x0040;
-    let checked = super::interactive_user::as_user(|| -> std::io::Result<bool> {
-        for (depth, path) in exe.ancestors().enumerate() {
+    let checked = super::interactive_user::as_user(|| -> std::io::Result<()> {
+        for path in target.ancestors() {
             let info = path.symlink_metadata()?;
             if info.file_attributes() & 0x400 != 0 {
-                return Ok(false);
+                return Err(std::io::Error::other(format!(
+                    "installation path contains a reparse point: {}",
+                    path.display()
+                )));
             }
-            let root = path.parent().is_none();
-            let modes = if depth == 0 {
-                MODIFY_CONTENT.to_vec()
-            } else if depth == 1 {
-                vec![DELETE_CHILD, 0x0002, 0x0004]
-            } else {
-                vec![DELETE_CHILD]
-            };
-            for right in modes
+            // Creation rights matter inside the directory containing the product or executable.
+            // At higher ancestors, only deleting a child or replacing the ancestor affects it.
+            for right in MODIFY_CONTENT
                 .into_iter()
-                .chain(REPLACE.into_iter().filter(|_| !root))
+                .filter(|_| path == target || path == protected_directory)
+                .chain([DELETE_CHILD].into_iter().filter(|_| info.is_dir()))
+                .chain(REPLACE.into_iter().filter(|_| path.parent().is_some()))
             {
                 match OpenOptions::new()
                     .access_mode(right)
@@ -434,20 +437,25 @@ fn ensure_protected(exe: &Path) -> Result<(), HalError> {
                     .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
                     .open(path)
                 {
-                    Ok(_) => return Ok(false),
+                    Ok(_) => {
+                        return Err(std::io::Error::other(format!(
+                            "the ordinary desktop user has access {right:#x} to {}",
+                            path.display()
+                        )));
+                    }
                     Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {}
                     Err(error) => return Err(error), // An ambiguous check is not a safety proof.
                 }
             }
         }
-        Ok(true)
+        Ok(())
     })
     .and_then(|result| result);
-    if checked.ok() == Some(true) {
-        Ok(())
-    } else {
-        Err(HalError::Backend("administrator startup requires LegionAgent.exe installed in a directory the ordinary desktop user cannot modify (such as Program Files)".into()))
-    }
+    checked.map_err(|error| {
+        HalError::Backend(format!(
+            "administrator startup requires a protected Legion Rust installation: {error}"
+        ))
+    })
 }
 
 #[cfg(test)]

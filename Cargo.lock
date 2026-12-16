@@ -2382,7 +2382,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "legion-agent"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "legion-common",
  "legion-device",
@@ -2400,7 +2400,7 @@ dependencies = [
 
 [[package]]
 name = "legion-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "legion-common",
  "legion-ipc",
@@ -2412,7 +2412,7 @@ dependencies = [
 
 [[package]]
 name = "legion-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "legion-app",
  "legion-common",
@@ -2426,7 +2426,7 @@ dependencies = [
 
 [[package]]
 name = "legion-common"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -2434,14 +2434,14 @@ dependencies = [
 
 [[package]]
 name = "legion-desktop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "legion-ui",
 ]
 
 [[package]]
 name = "legion-device"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "legion-common",
@@ -2456,7 +2456,7 @@ dependencies = [
 
 [[package]]
 name = "legion-hal"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "futures-util",
  "hidapi",
@@ -2472,7 +2472,7 @@ dependencies = [
 
 [[package]]
 name = "legion-ipc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "legion-common",
  "legion-protocol",
@@ -2486,7 +2486,7 @@ dependencies = [
 
 [[package]]
 name = "legion-plugin"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "legion-common",
  "legion-plugin-sdk",
@@ -2503,7 +2503,7 @@ dependencies = [
 
 [[package]]
 name = "legion-plugin-sdk"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "legion-common",
  "serde",
@@ -2511,7 +2511,7 @@ dependencies = [
 
 [[package]]
 name = "legion-protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "legion-common",
  "serde",
@@ -2521,7 +2521,7 @@ dependencies = [
 
 [[package]]
 name = "legion-service"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "legion-common",
  "legion-hal",
@@ -2538,7 +2538,7 @@ dependencies = [
 
 [[package]]
 name = "legion-trust"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ed25519-dalek",
  "semver",
@@ -2552,7 +2552,7 @@ dependencies = [
 
 [[package]]
 name = "legion-ui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "i-slint-backend-testing",
  "legion-app",
@@ -2573,7 +2573,7 @@ dependencies = [
 
 [[package]]
 name = "legion-update"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "legion-trust",
  "reqwest",

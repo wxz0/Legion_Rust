@@ -22,6 +22,7 @@ CloseApplicationsFilter=LegionUI.exe,LegionAgent.exe,LegionCLI.exe
 Compression=lzma2
 SolidCompression=yes
 SetupMutex=LegionRust.Setup
+SetupLogging=yes
 #if FileExists(RepoRoot + "\LICENSE")
 LicenseFile={#RepoRoot}\LICENSE
 #endif
@@ -52,8 +53,12 @@ var
 function RunHelper(FileName, Parameters: String; var ExitCode: Integer): Boolean;
 begin
   ExitCode := -1;
-  Result := Exec(FileName, 'installer ' + Parameters, ExpandConstant('{sys}'),
-                 SW_HIDE, ewWaitUntilTerminated, ExitCode);
+  Result := ExecAndLogOutput(FileName, 'installer ' + Parameters, ExpandConstant('{sys}'),
+                             SW_HIDE, ewWaitUntilTerminated, ExitCode, nil);
+  if Result then
+    Log(Format('Installer helper "%s" returned exit code %d.', [Parameters, ExitCode]))
+  else
+    Log(Format('Could not start installer helper "%s": %s', [Parameters, SysErrorMessage(ExitCode)]));
 end;
 
 function InitializeSetup(): Boolean;
@@ -64,7 +69,8 @@ begin
   StagedCLI := ExpandConstant('{tmp}\LegionCLI.exe');
   Result := RunHelper(StagedCLI, 'check', Code) and (Code = 0);
   if not Result then
-    MsgBox('Run Setup from the Legion Rust user account and approve elevation for that account.', mbError, MB_OK);
+    MsgBox('Legion Rust could not verify the Windows account or the protected installation directory.' + #13#10 +
+           'See the Setup log for details: ' + ExpandConstant('{log}'), mbError, MB_OK);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
