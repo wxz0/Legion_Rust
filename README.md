@@ -88,7 +88,7 @@ LegionCLI memory-clean --standby # 显式请求额外清理 Standby 列表
 
 ## 托盘、联想服务与登录自启
 
-- 启动同目录的 `LegionAgent.exe`（需管理员权限，开发构建可传 `--background` 静默运行）。关闭 `LegionUI.exe` 窗口会退出界面进程，Agent 继续运行；点击通知区域的 **Legion Rust** 图标可前置现有界面，或以普通权限打开设置页。右键菜单可控制性能档位、电池养护或退出 Agent，硬件写入仍受原有保护。
+- 启动同目录的 `LegionAgent.exe`（需管理员权限，开发构建可传 `--background` 静默运行）。关闭 `LegionUI.exe` 窗口会退出界面进程，Agent 继续运行。点击通知区域的 **Legion Rust** 图标，或从右键菜单选择「打开 Legion Rust」，会打开「性能总览」。界面已运行时会切到前台，未运行时会以普通权限启动。右键菜单可控制性能档位、电池养护或退出 Agent，硬件写入仍受原有保护。
 - 「设置与诊断 → 联想冲突组件」可临时暂停正在运行的 Vantage、Legion Zone、Legion Space 白名单服务（包括 `ImControllerService` 和 `LenovoLightingService`），不改启动类型、不关闭进程。恢复仅针对本应用本次 Windows 启动期间暂停的服务。用户手动停掉的服务不会被恢复。官方 `LenovoFnAndFunctionKeys` 仅展示；它仍运行时，`Fn+R` 由原厂处理，Legion Rust 只回读。
 - 「设置与诊断 → 联想启动应用与计划任务」是独立操作。确认「暂停联想自启」后，禁用可核对的经典启动应用（注册表 `Run` 与启动文件夹快捷方式）以及已识别的 Lenovo 登录任务，然后结束相应任务实例和当前用户的受控程序；不改 Windows 服务启动类型，也不影响 Lenovo Hotkeys。暂停跨 Windows 重启生效；「恢复联想自启」只还原本应用改过、且定义未被其他程序替换的项目，不立即启动它们。任务带有多个触发器时会暂停整项任务。本机已知任务是 `\Lenovo\LenovoNowTask`，同目录的更新和诊断任务不在范围内。
 - 「后台 Agent 管理员自启」与「登录时打开控制界面」是独立选项。前者只管理 `\LegionRust\LegionAgent` 计划任务。为避免以最高权限运行可被普通用户替换的开发构建，只有安装在 `%ProgramFiles%\LegionRust\LegionAgent.exe` 且目录权限检查通过时才能启用。开发版会显示原因并禁用启用按钮。此阶段没有自动安装程序：在管理员 PowerShell 中创建 `%ProgramFiles%\LegionRust` 目录，从同一构建复制 `LegionAgent.exe` 和 `LegionUI.exe`（保留系统默认目录权限），先从托盘退出开发版 Agent，再以管理员身份启动安装版 Agent，最后以普通权限打开安装版 `LegionUI.exe --settings` 并确认启用。

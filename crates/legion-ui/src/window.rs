@@ -13,7 +13,7 @@ use std::{
 use legion_app::{ApiError, Client, IpcError, config, diagnose};
 use legion_common::{
     AdvancedAction, AlwaysOnUsbMode, AutomationRule, Color, GraphicsMode, InstantBootMode,
-    PerformanceMode, PowerLimit, PowerSetting, Snapshot,
+    PerformanceMode, PowerLimit, PowerSetting, SHOW_DASHBOARD_MESSAGE, Snapshot,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::{CloseRequestResponse, ComponentHandle, Model, Timer, TimerMode, Weak};
@@ -29,7 +29,9 @@ use windows_sys::Win32::{
             OFN_PATHMUSTEXIST, OPENFILENAMEW,
         },
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
-        WindowsAndMessaging::{IsIconic, SIZE_MINIMIZED, WM_NCDESTROY, WM_SIZE},
+        WindowsAndMessaging::{
+            IsIconic, RegisterWindowMessageW, SIZE_MINIMIZED, WM_NCDESTROY, WM_SIZE,
+        },
     },
 };
 
@@ -139,6 +141,7 @@ pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::
     let view = window.as_weak();
     let timer = Timer::default();
     let refresh_state = state.clone();
+    let mut restore_settings_on_disconnect = settings;
     let mut last_theme = None;
     let mut preference = -1;
     let mut next_theme_check = Instant::now();
@@ -152,6 +155,13 @@ pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::
             && let Some(handle) = native_handle
         {
             native_events = NativeEvents::install(handle, demand.clone(), minimized.clone());
+        }
+        if native_events
+            .as_ref()
+            .is_some_and(|events| events.event_data.dashboard_requested.replace(false))
+        {
+            device.set_page(Page::Dashboard);
+            restore_settings_on_disconnect = false;
         }
         let active = if minimized.get()
             || native_handle.is_some_and(|handle| unsafe { IsIconic(handle) } != 0)
@@ -185,7 +195,7 @@ pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::
                 Event::Disconnected => {
                     if device.get_connected() {
                         show_dashboard(&device, Default::default());
-                        if settings {
+                        if restore_settings_on_disconnect {
                             device.set_page(Page::Settings);
                         }
                     }
@@ -707,12 +717,14 @@ fn hwnd(window: &AppWindow) -> Option<HWND> {
 
 struct NativeEvents {
     handle: HWND,
-    _event_data: Box<NativeEventData>,
+    event_data: Box<NativeEventData>,
 }
 
 struct NativeEventData {
     demand: watch::Sender<Demand>,
     minimized: Rc<Cell<bool>>,
+    show_dashboard_message: u32,
+    dashboard_requested: Cell<bool>,
 }
 
 impl NativeEvents {
@@ -721,13 +733,19 @@ impl NativeEvents {
         demand: watch::Sender<Demand>,
         minimized: Rc<Cell<bool>>,
     ) -> Option<Self> {
-        let data = Box::new(NativeEventData { demand, minimized });
+        let name: Vec<u16> = SHOW_DASHBOARD_MESSAGE.encode_utf16().chain([0]).collect();
+        let data = Box::new(NativeEventData {
+            demand,
+            minimized,
+            show_dashboard_message: unsafe { RegisterWindowMessageW(name.as_ptr()) },
+            dashboard_requested: Cell::new(false),
+        });
         let address = (&*data as *const NativeEventData) as usize;
         // The subclass runs on Slint's window thread and borrows these fields until removal.
         let installed = unsafe { SetWindowSubclass(handle, Some(window_event), 1, address) };
         (installed != 0).then_some(Self {
             handle,
-            _event_data: data,
+            event_data: data,
         })
     }
 }
@@ -747,13 +765,17 @@ unsafe extern "system" fn window_event(
     id: usize,
     data: usize,
 ) -> LRESULT {
+    // The reference remains valid for the lifetime of the installed subclass.
+    let events = unsafe { &*(data as *const NativeEventData) };
+    if events.show_dashboard_message != 0 && message == events.show_dashboard_message {
+        events.dashboard_requested.set(true);
+        return 0;
+    }
     if message == WM_SIZE {
-        // The reference remains valid for the lifetime of the installed subclass.
-        let data = unsafe { &*(data as *const NativeEventData) };
         let minimized = wparam == SIZE_MINIMIZED as usize;
-        data.minimized.set(minimized);
+        events.minimized.set(minimized);
         if minimized {
-            data.demand.send_replace(Demand::Dormant);
+            events.demand.send_replace(Demand::Dormant);
         }
     }
     if message == WM_NCDESTROY {

@@ -1,4 +1,4 @@
-use legion_common::PerformanceMode;
+use legion_common::{PerformanceMode, SHOW_DASHBOARD_MESSAGE};
 use std::{
     ffi::OsString,
     io,
@@ -319,7 +319,12 @@ impl Desktop {
             );
         }
         if !found.hwnd.is_null() {
+            let name: Vec<u16> = SHOW_DASHBOARD_MESSAGE.encode_utf16().chain([0]).collect();
             unsafe {
+                let message = RegisterWindowMessageW(name.as_ptr());
+                if message == 0 || PostMessageW(found.hwnd, message, 0, 0) == 0 {
+                    return Err(io::Error::last_os_error());
+                }
                 if IsIconic(found.hwnd) != 0 {
                     ShowWindowAsync(found.hwnd, SW_RESTORE);
                 }
@@ -333,7 +338,7 @@ impl Desktop {
         {
             return Ok(());
         }
-        legion_hal::backends::interactive_user::launch_settings(&self.exe)?;
+        legion_hal::backends::interactive_user::launch_desktop(&self.exe)?;
         tracing::info!("requested LegionUI from the ordinary desktop shell");
         self.last_launch = Some(Instant::now());
         Ok(())

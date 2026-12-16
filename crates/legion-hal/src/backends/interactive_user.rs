@@ -172,7 +172,7 @@ fn token_sid(token: &OwnedHandle) -> io::Result<String> {
         .map_err(|_| io::Error::other("invalid user SID"))
 }
 
-pub fn launch_settings(path: &Path) -> io::Result<()> {
+pub fn launch_desktop(path: &Path) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("UI directory is unavailable"))?;
@@ -184,7 +184,6 @@ pub fn launch_settings(path: &Path) -> io::Result<()> {
     }
     if desktop_token()?.is_none() {
         std::process::Command::new(path)
-            .arg("--settings")
             .creation_flags(CREATE_NO_WINDOW)
             .current_dir(parent)
             .spawn()?;
@@ -247,7 +246,7 @@ fn launch_from_explorer(path: &Path, parent: &Path) -> windows::core::Result<()>
         let shell: IShellDispatch2 = folder.Application()?.cast()?;
         shell.ShellExecute(
             &file,
-            &VARIANT::from(BSTR::from("--settings")),
+            &VARIANT::default(),
             &VARIANT::from(work),
             &VARIANT::from(BSTR::from("open")),
             &VARIANT::from(1i32),
