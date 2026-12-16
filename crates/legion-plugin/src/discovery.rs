@@ -5,7 +5,7 @@ use std::{cell::RefCell, collections::BTreeMap, io};
 #[cfg(windows)]
 use std::path::Path;
 
-use legion_common::plugin_discovery::Source;
+use legion_common::plugin_discovery::{RegisteredInstall, Source};
 use legion_plugin_sdk::{HOST_VERSION, Permission, TrustTier};
 use legion_trust::VerifiedPackage;
 use mlua::{ChunkMode, Function, StdLib, Value};
@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 use crate::{PluginError, runtime::sandbox};
 
 pub type Files = BTreeMap<String, Vec<u8>>;
+
+mod metadata;
 
 #[cfg(windows)]
 pub mod local;
@@ -44,6 +46,10 @@ pub trait Host {
     fn approve_root(&mut self, path: &str) -> io::Result<bool>;
     fn read_text(&mut self, path: &str) -> io::Result<Option<String>>;
     fn list_files(&mut self, directory: &str) -> io::Result<Vec<String>>;
+    fn registered_installs(&mut self) -> io::Result<Vec<RegisteredInstall>> {
+        Ok(Vec::new())
+    }
+    fn metadata_error(&mut self, _path: &str, _message: &str) {}
     fn candidate(&mut self, path: &str, title: &str, platform_id: Option<&str>)
     -> io::Result<bool>;
 }
@@ -157,6 +163,53 @@ impl Script {
                 })?,
             )?;
             api.set(
+                "install_metadata",
+                scope.create_function(|lua, path: String| {
+                    if !matches!(source, Source::Epic | Source::Ea) {
+                        return Ok(None);
+                    }
+                    let mut host = host.borrow_mut();
+                    let Some(text) = host.read_text(&path).map_err(mlua::Error::external)? else {
+                        return Ok(None);
+                    };
+                    match metadata::parse(source, &text) {
+                        Ok(Some(install)) => {
+                            let row = lua.create_table()?;
+                            row.set("id", install.id)?;
+                            row.set("title", install.title)?;
+                            row.set("directory", install.directory)?;
+                            row.set("executables", install.executables)?;
+                            Ok(Some(row))
+                        }
+                        Ok(None) => Ok(None),
+                        Err(message) => {
+                            host.metadata_error(&path, message);
+                            Ok(None)
+                        }
+                    }
+                })?,
+            )?;
+            api.set(
+                "registered_installs",
+                scope.create_function(|lua, ()| {
+                    let mut rows = Vec::new();
+                    if source == Source::Ubisoft {
+                        for install in host
+                            .borrow_mut()
+                            .registered_installs()
+                            .map_err(mlua::Error::external)?
+                        {
+                            let row = lua.create_table()?;
+                            row.set("id", install.id)?;
+                            row.set("directory", install.directory)?;
+                            row.set("executable", install.executable)?;
+                            rows.push(row);
+                        }
+                    }
+                    Ok(rows)
+                })?,
+            )?;
+            api.set(
                 "candidate",
                 scope.create_function(
                     |_, (path, title, id): (String, String, Option<String>)| {
@@ -194,10 +247,8 @@ impl Script {
     }
 }
 
-#[cfg(windows)]
 struct EmptyHost;
 
-#[cfg(windows)]
 impl Host for EmptyHost {
     fn roots(&mut self) -> io::Result<Vec<String>> {
         Ok(Vec::new())

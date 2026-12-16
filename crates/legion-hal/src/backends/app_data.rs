@@ -12,7 +12,11 @@ pub fn product_data() -> io::Result<PathBuf> {
 }
 
 pub fn machine_data() -> io::Result<PathBuf> {
-    Ok(known_folder(&FOLDERID_ProgramData)?.join("LegionRust"))
+    Ok(program_data()?.join("LegionRust"))
+}
+
+pub fn program_data() -> io::Result<PathBuf> {
+    known_folder(&FOLDERID_ProgramData)
 }
 
 pub fn install_agent() -> io::Result<PathBuf> {

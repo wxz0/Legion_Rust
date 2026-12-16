@@ -6,17 +6,34 @@ permissions:
   contents: read
 
 jobs:
-  validate:
-    runs-on: windows-2025
+  source:
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6.0.3
         with:
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - name: Install the Lua 5.4 compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y lua5.4
+      - name: Validate manifests and readable Lua source
+        shell: pwsh
+        run: ./scripts/check-source.ps1
+
+  validate:
+    if: github.event_name == 'push' && vars.LEGION_HOST_VALIDATION == 'enabled'
+    runs-on: windows-2025
+    environment: host-validation
+    steps:
+      - uses: actions/checkout@v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v6.0.3
         with:
           repository: wxz0/Legion_Rust
           ref: game-scheduler-release
           path: host
+          token: ${{ secrets.LEGION_HOST_READ_TOKEN }}
           persist-credentials: false
       - name: Build SDK checker
         working-directory: host

@@ -1,7 +1,7 @@
 {
   "name": "游戏库扫描",
   "author": "Legion Rust Team",
-  "summary": "从 Steam 和自选游戏库目录读取已安装游戏，供游戏自动调度确认导入。",
+  "summary": "从 Steam、Epic Games Store、EA app、Ubisoft Connect 和自选目录读取已安装游戏。",
   "min_app_version": "0.1.0",
-  "platforms": ["steam", "custom_dir"]
+  "platforms": ["steam", "epic", "ea", "ubisoft", "custom_dir"]
 }

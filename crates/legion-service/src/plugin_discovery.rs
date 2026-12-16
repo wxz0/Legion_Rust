@@ -11,7 +11,9 @@ use std::{
 
 use legion_common::{
     game_scheduler::{DiscoveredGame, GameSource},
-    plugin_discovery::{Candidate, PendingPath, ScanResult, Settings, Source, SourceError},
+    plugin_discovery::{
+        Candidate, PendingPath, RegisteredInstall, ScanResult, Settings, Source, SourceError,
+    },
 };
 use legion_hal::backends::{app_data, game_store, interactive_user};
 use legion_plugin::discovery::{Host, Script, local};
@@ -267,6 +269,7 @@ impl Registry {
                     Ok(scan) => {
                         result.candidates.extend(scan.candidates);
                         result.pending_paths.extend(scan.pending_paths);
+                        result.errors.extend(scan.errors);
                         result.truncated |= scan.truncated;
                     }
                     Err(message) => result.errors.push(SourceError {
@@ -372,6 +375,7 @@ struct Scanner<'a> {
     deadline: Instant,
     generation: &'a AtomicU64,
     current: u64,
+    mock: bool,
     reads: usize,
     bytes_left: usize,
     result: ScanResult,
@@ -388,7 +392,10 @@ impl<'a> Scanner<'a> {
     ) -> io::Result<Self> {
         let trusted = match source {
             Source::Steam if !mock => game_store::steam_roots()?,
-            Source::CustomDir => settings
+            Source::Epic if !mock => vec![display_path(
+                &app_data::program_data()?.join("Epic/EpicGamesLauncher/Data/Manifests"),
+            )],
+            Source::CustomDir | Source::Ea => settings
                 .custom_directories
                 .iter()
                 .filter(|entry| entry.enabled)
@@ -417,6 +424,7 @@ impl<'a> Scanner<'a> {
             rejected,
             generation,
             current,
+            mock,
             deadline: Instant::now() + Duration::from_secs(2),
             reads: 0,
             bytes_left: 8 * 1024 * 1024,
@@ -461,6 +469,29 @@ impl<'a> Scanner<'a> {
 }
 
 impl Host for Scanner<'_> {
+    fn registered_installs(&mut self) -> io::Result<Vec<RegisteredInstall>> {
+        self.budget()?;
+        if self.source == Source::Ubisoft && !self.mock {
+            return game_store::ubisoft_installs();
+        }
+        Ok(Vec::new())
+    }
+
+    fn metadata_error(&mut self, path: &str, message: &str) {
+        if self.result.errors.len() >= 16 {
+            return;
+        }
+        let file = Path::new(path)
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default();
+        self.result.errors.push(SourceError {
+            plugin_id: self.id.into(),
+            source: self.source,
+            message: format!("{message}: {}", file.chars().take(96).collect::<String>()),
+        });
+    }
+
     fn roots(&mut self) -> io::Result<Vec<String>> {
         self.budget()?;
         Ok(self.roots.iter().map(|path| display_path(path)).collect())
@@ -609,6 +640,7 @@ impl Host for Scanner<'_> {
             plugin_id: Some(self.id.into()),
             platform_id: platform_id
                 .map(|id| id.chars().filter(|ch| !ch.is_control()).take(64).collect()),
+            additional_sources: Vec::new(),
         });
         Ok(true)
     }
@@ -616,4 +648,22 @@ impl Host for Scanner<'_> {
 
 fn display_path(path: &Path) -> String {
     path.to_string_lossy().into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expired_source_budget_leaves_other_sources_available() {
+        let generation = AtomicU64::new(0);
+        let settings = Settings::default();
+        let mut epic =
+            Scanner::new("scanner", Source::Epic, &settings, true, &generation, 0).unwrap();
+        epic.deadline = Instant::now();
+        assert_eq!(epic.roots().unwrap_err().kind(), io::ErrorKind::TimedOut);
+
+        let mut ea = Scanner::new("scanner", Source::Ea, &settings, true, &generation, 0).unwrap();
+        assert!(ea.roots().unwrap().is_empty());
+    }
 }

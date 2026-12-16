@@ -58,14 +58,8 @@ impl Host for Fixture {
 }
 
 fn package() -> Files {
-    use std::{fs, path::PathBuf};
-    let directory = std::env::var_os("LEGION_SCANNER_FIXTURE_DIR").map_or_else(
-        || {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../plugin-registry/plugins/official/game-library-scanner")
-        },
-        PathBuf::from,
-    );
+    use std::fs;
+    let directory = fixture_dir();
     let mut files = Files::new();
     for path in ["manifest.toml", "plugin.lua"] {
         files.insert(path.into(), fs::read(directory.join(path)).unwrap());
@@ -76,6 +70,17 @@ fn package() -> Files {
         files.insert(path, fs::read(file.path()).unwrap());
     }
     files
+}
+
+fn fixture_dir() -> std::path::PathBuf {
+    use std::path::PathBuf;
+    std::env::var_os("LEGION_SCANNER_FIXTURE_DIR").map_or_else(
+        || {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../plugin-registry/plugins/official/game-library-scanner")
+        },
+        PathBuf::from,
+    )
 }
 
 #[test]
@@ -113,4 +118,142 @@ fn discovery_vm_has_no_unrestricted_io_and_enforces_instruction_budget() {
         .run(Source::Steam, &mut Fixture::default())
         .unwrap_err();
     assert!(error.to_string().contains("instruction budget"));
+}
+
+struct Platforms {
+    source: Source,
+    approved: bool,
+    paths: Vec<String>,
+    requests: Vec<String>,
+    errors: Vec<String>,
+}
+
+impl Platforms {
+    fn new(source: Source) -> Self {
+        Self {
+            source,
+            approved: false,
+            paths: Vec::new(),
+            requests: Vec::new(),
+            errors: Vec::new(),
+        }
+    }
+
+    fn sample(name: &str) -> String {
+        std::fs::read_to_string(fixture_dir().join("tests").join(name)).unwrap()
+    }
+}
+
+impl Host for Platforms {
+    fn roots(&mut self) -> io::Result<Vec<String>> {
+        let root = match self.source {
+            Source::Epic => "C:/Epic/Manifests",
+            Source::Ea => "E:/EA Games",
+            _ => return Ok(Vec::new()),
+        };
+        Ok(vec![root.into()])
+    }
+
+    fn approve_root(&mut self, path: &str) -> io::Result<bool> {
+        self.requests.push(path.replace('\\', "/"));
+        Ok(self.approved)
+    }
+
+    fn read_text(&mut self, path: &str) -> io::Result<Option<String>> {
+        Ok(match path {
+            "C:/Epic/Manifests/good.item" => Some(Self::sample("epic.item")),
+            "C:/Epic/Manifests/broken.item" => Some("{broken".into()),
+            "C:/Epic/Manifests/outside.item" => Some(
+                Self::sample("epic.item")
+                    .replace("Binaries/Win64/ExampleGame.exe", "../../Outside.exe"),
+            ),
+            "E:/EA Games/Example/__Installer/installerdata.xml" => {
+                Some(Self::sample("installerdata.xml"))
+            }
+            "E:/EA Games/Damaged/__Installer/installerdata.xml" => Some("<game><title>".into()),
+            _ => None,
+        })
+    }
+
+    fn list_files(&mut self, directory: &str) -> io::Result<Vec<String>> {
+        let files: &[&str] = match directory {
+            "C:/Epic/Manifests" => &["broken.item", "good.item", "outside.item"],
+            "E:/EA Games" => &["Damaged", "Example", "../Other"],
+            "D:/Ubisoft/Example" => &["Example11.exe", "Example12.exe", "uninstall.exe"],
+            _ => &[],
+        };
+        Ok(files.iter().map(|file| (*file).into()).collect())
+    }
+
+    fn registered_installs(&mut self) -> io::Result<Vec<RegisteredInstall>> {
+        let values: Vec<serde_json::Value> =
+            serde_json::from_str(&Self::sample("ubisoft-installs.json")).unwrap();
+        let mut installs = BTreeMap::new();
+        for value in values {
+            let id = value["id"].as_str().unwrap().to_owned();
+            installs
+                .entry(id.clone())
+                .or_insert_with(|| RegisteredInstall {
+                    id,
+                    directory: value["InstallDir"].as_str().unwrap().into(),
+                    executable: value["Executable"].as_str().map(str::to_owned),
+                });
+        }
+        Ok(installs.into_values().collect())
+    }
+
+    fn metadata_error(&mut self, _path: &str, message: &str) {
+        self.errors.push(message.into());
+    }
+
+    fn candidate(
+        &mut self,
+        path: &str,
+        _title: &str,
+        _platform_id: Option<&str>,
+    ) -> io::Result<bool> {
+        self.paths.push(path.replace('\\', "/"));
+        Ok(true)
+    }
+}
+
+#[test]
+fn launcher_manifests_and_ubisoft_paths_preserve_source_grants() {
+    let scanner = Script::from_files(package(), "plugin.lua").unwrap();
+    let mut epic = Platforms::new(Source::Epic);
+    scanner.run(Source::Epic, &mut epic).unwrap();
+    assert_eq!(epic.requests, ["D:/EpicLibrary/Example"]);
+    assert!(epic.paths.is_empty());
+    epic.approved = true;
+    scanner.run(Source::Epic, &mut epic).unwrap();
+    assert_eq!(
+        epic.paths,
+        ["D:/EpicLibrary/Example/Binaries/Win64/ExampleGame.exe"]
+    );
+    assert_eq!(epic.errors.len(), 2);
+    assert!(
+        epic.errors
+            .iter()
+            .all(|message| message.contains("invalid Epic"))
+    );
+
+    let mut ea = Platforms::new(Source::Ea);
+    scanner.run(Source::Ea, &mut ea).unwrap();
+    assert_eq!(ea.paths, ["E:/EA Games/Example/Bin/ExampleEA.exe"]);
+    assert_eq!(ea.errors, ["invalid EA installerdata.xml"]);
+
+    let mut ubi = Platforms::new(Source::Ubisoft);
+    scanner.run(Source::Ubisoft, &mut ubi).unwrap();
+    assert_eq!(ubi.requests, ["D:/Ubisoft/Example", "E:/Ubisoft/Other"]);
+    assert!(ubi.paths.is_empty());
+    ubi.approved = true;
+    scanner.run(Source::Ubisoft, &mut ubi).unwrap();
+    assert_eq!(
+        ubi.paths,
+        [
+            "D:/Ubisoft/Example/Example11.exe",
+            "D:/Ubisoft/Example/Example12.exe",
+            "E:/Ubisoft/Other/bin/OtherGame.exe",
+        ]
+    );
 }

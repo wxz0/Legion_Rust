@@ -206,26 +206,22 @@ impl Editor {
             }
             Ok(Response::Discover(report)) => {
                 crate::release_controls::show_scan(device, &report);
+                device.set_game_discoveries(model(report.candidates.iter().map(|candidate| {
+                    let game = &candidate.game;
+                    let label =
+                        crate::bindings::format_game_label(&game.display_name, &game.executable);
+                    let names = std::iter::once(game.source)
+                        .chain(candidate.additional_sources.iter().copied())
+                        .map(game_source_name)
+                        .collect::<Vec<_>>()
+                        .join(" / ");
+                    format!("{label} · {names}").into()
+                })));
                 self.discoveries = report
                     .candidates
                     .into_iter()
                     .map(|candidate| candidate.game)
                     .collect();
-                device.set_game_discoveries(model(self.discoveries.iter().map(|game| {
-                    let label =
-                        crate::bindings::format_game_label(&game.display_name, &game.executable);
-                    let source = match game.source {
-                        GameSource::Steam => "Steam",
-                        GameSource::Epic => "Epic Games Store",
-                        GameSource::Ea => "EA app",
-                        GameSource::Ubisoft => "Ubisoft Connect",
-                        GameSource::CustomDir => "自选目录",
-                        GameSource::GameConfigStore => "Windows",
-                        GameSource::Profile => "已有配置",
-                        GameSource::DiscreteGpu => "独显",
-                    };
-                    format!("{label} · {source}").into()
-                })));
                 device.set_game_discovered(true);
                 message(device, "", false);
             }
@@ -522,6 +518,19 @@ impl Editor {
         {
             *point = value.clamp(MIN_FAN_TABLE[index].into(), MAX_FAN_LEVEL.into()) as u16;
         }
+    }
+}
+
+fn game_source_name(source: GameSource) -> &'static str {
+    match source {
+        GameSource::Steam => "Steam",
+        GameSource::Epic => "Epic Games Store",
+        GameSource::Ea => "EA app",
+        GameSource::Ubisoft => "Ubisoft Connect",
+        GameSource::CustomDir => "自选目录",
+        GameSource::GameConfigStore => "Windows",
+        GameSource::Profile => "已有配置",
+        GameSource::DiscreteGpu => "独显",
     }
 }
 

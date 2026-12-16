@@ -1,7 +1,8 @@
 # Legion Rust plugin registry
 
 Legion Rust installs the game's library scanner from signed GitHub Release
-assets. The scanner supports Steam and player-selected library directories.
+assets. The scanner supports Steam, Epic Games Store, EA app, Ubisoft Connect
+and player-selected library directories.
 Plugins remain disabled until the user grants the declared permission.
 
 - `plugins/official` contains plugins maintained with Legion Rust.
@@ -15,6 +16,13 @@ Set the repository's finalized `LICENSE`. Create the protected
 `LEGION_PLUGIN_PUBLIC_KEY` (32 raw bytes encoded as 64 hex characters) and
 its PEM private key in the `LEGION_PLUGIN_SIGNING_KEY` secret. Embed the
 same public key when building Legion Rust.
+
+The host repository is private. Set `LEGION_HOST_READ_TOKEN` in the
+`plugins-release` environment to a dedicated token with read-only
+`Contents` access to `wxz0/Legion_Rust`. To run the Windows host tests
+on reviewed pushes as well, configure the same read-only access in the
+`host-validation` environment and set `LEGION_HOST_VALIDATION=enabled`.
+Public pull requests run the source and Lua syntax checks without secrets.
 
 Tag the reviewed source commit with `<plugin-id>-v<version>`, where the
 version matches the manifest. The workflow validates and signs the package,

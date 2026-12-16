@@ -1,0 +1,8 @@
+{
+  "AppName": "fixture-epic",
+  "DisplayName": "Example Epic Game",
+  "InstallLocation": "D:\\EpicLibrary\\Example",
+  "LaunchExecutable": "Binaries/Win64/ExampleGame.exe",
+  "bIsIncompleteInstall": false,
+  "bIsApplication": true
+}

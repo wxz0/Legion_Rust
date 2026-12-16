@@ -180,6 +180,7 @@ impl Client {
                         game,
                         plugin_id: None,
                         platform_id: None,
+                        additional_sources: Vec::new(),
                     })
                     .collect(),
                 ..ScanResult::default()

@@ -104,7 +104,7 @@ pub fn merge_discovery(
     mut scan: ScanResult,
     max_bytes: usize,
 ) -> ScanResult {
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = std::collections::HashMap::new();
     let candidates =
         std::mem::take(&mut scan.candidates)
             .into_iter()
@@ -112,7 +112,28 @@ pub fn merge_discovery(
                 game,
                 plugin_id: None,
                 platform_id: None,
+                additional_sources: Vec::new(),
             }));
+    let mut unique: Vec<Candidate> = Vec::new();
+    for candidate in candidates {
+        if let Some(path) = candidate
+            .game
+            .full_path
+            .as_deref()
+            .and_then(game_store::normalize_process_path)
+        {
+            let index = *seen.entry(path).or_insert(unique.len());
+            if let Some(existing) = unique.get_mut(index) {
+                let source = candidate.game.source;
+                if existing.game.source != source && !existing.additional_sources.contains(&source)
+                {
+                    existing.additional_sources.push(source);
+                }
+                continue;
+            }
+        }
+        unique.push(candidate);
+    }
     let mut available = max_bytes.saturating_sub(512);
     let truncated = &mut scan.truncated;
     let mut reserve = |size: Option<usize>| {
@@ -129,16 +150,9 @@ pub fn merge_discovery(
         .retain(|value| reserve(serde_json::to_vec(value).ok().map(|data| data.len())));
     scan.errors
         .retain(|value| reserve(serde_json::to_vec(value).ok().map(|data| data.len())));
-    scan.candidates = candidates
-        .filter(|candidate| {
-            let unique = candidate
-                .game
-                .full_path
-                .as_deref()
-                .and_then(game_store::normalize_process_path)
-                .is_none_or(|path| seen.insert(path));
-            unique && reserve(serde_json::to_vec(candidate).ok().map(|data| data.len()))
-        })
+    scan.candidates = unique
+        .into_iter()
+        .filter(|candidate| reserve(serde_json::to_vec(candidate).ok().map(|data| data.len())))
         .collect();
     scan
 }
@@ -231,6 +245,46 @@ fn gpu_excluded(exe: &str) -> bool {
 mod tests {
     use super::*;
     use legion_common::game_scheduler::{GameProfile, GameProfileOverride};
+
+    #[test]
+    fn discovery_merges_sources_for_one_executable_and_keeps_distinct_choices() {
+        let game = |path: &str, source| DiscoveredGame {
+            display_name: "Example".into(),
+            executable: path.rsplit(['/', '\\']).next().unwrap().into(),
+            full_path: Some(path.into()),
+            source,
+        };
+        let candidate = |path, source| Candidate {
+            game: game(path, source),
+            plugin_id: Some("game-library-scanner".into()),
+            platform_id: None,
+            additional_sources: Vec::new(),
+        };
+        let scan = ScanResult {
+            candidates: vec![
+                candidate(r"D:\Games\Example\Game.exe", GameSource::Epic),
+                candidate("d:/games/example/game.exe", GameSource::Ubisoft),
+                candidate(r"D:\Games\Example\GameDX12.exe", GameSource::Ubisoft),
+            ],
+            ..ScanResult::default()
+        };
+        let result = merge_discovery(
+            vec![game(
+                r"D:\GAMES\Example\game.exe",
+                GameSource::GameConfigStore,
+            )],
+            scan,
+            4096,
+        );
+        assert!(!result.truncated);
+        assert_eq!(result.candidates.len(), 2);
+        assert_eq!(result.candidates[0].game.source, GameSource::Epic);
+        assert_eq!(
+            result.candidates[0].additional_sources,
+            [GameSource::Ubisoft, GameSource::GameConfigStore]
+        );
+        assert_eq!(result.candidates[1].game.executable, "GameDX12.exe");
+    }
 
     fn process(name: &str, path: Option<&str>) -> ProcessInfo {
         ProcessInfo {

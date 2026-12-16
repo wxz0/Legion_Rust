@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-use crate::game_scheduler::DiscoveredGame;
+use crate::game_scheduler::{DiscoveredGame, GameSource};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -95,4 +95,13 @@ pub struct Candidate {
     pub plugin_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_sources: Vec<GameSource>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RegisteredInstall {
+    pub id: String,
+    pub directory: String,
+    pub executable: Option<String>,
 }

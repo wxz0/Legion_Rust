@@ -1,10 +1,12 @@
-local steam = legion.include("lib/steam.lua")
-local custom = legion.include("lib/custom_dir.lua")
+local sources = {
+    steam = "lib/steam.lua",
+    epic = "lib/epic.lua",
+    ea = "lib/ea.lua",
+    ubisoft = "lib/ubisoft.lua",
+    custom_dir = "lib/custom_dir.lua",
+}
 
 return function(source)
-    if source == "steam" then
-        steam.scan()
-    elseif source == "custom_dir" then
-        custom.scan()
-    end
+    local module = sources[source]
+    if module then legion.include(module).scan() end
 end
