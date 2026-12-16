@@ -2286,6 +2286,7 @@ version = "0.1.0"
 dependencies = [
  "legion-app",
  "legion-common",
+ "legion-plugin",
  "serde",
  "serde_json",
  "tokio",
@@ -2357,11 +2358,13 @@ version = "0.1.0"
 dependencies = [
  "legion-common",
  "legion-plugin-sdk",
+ "legion-trust",
  "mlua",
  "serde",
  "thiserror 2.0.21",
  "toml 0.9.12+spec-1.1.0",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2388,6 +2391,8 @@ version = "0.1.0"
 dependencies = [
  "legion-common",
  "legion-hal",
+ "legion-plugin",
+ "legion-trust",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

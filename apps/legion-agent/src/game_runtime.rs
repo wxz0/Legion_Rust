@@ -36,16 +36,8 @@ use tokio::{
 pub(super) struct SchedulerHandle(mpsc::Sender<Command>);
 
 impl SchedulerHandle {
-    pub(super) async fn request(
-        &self,
-        call: Call,
-        include_steam: bool,
-    ) -> Result<Outcome, ApiError> {
-        self.send(Operation::Call {
-            call,
-            include_steam,
-        })
-        .await
+    pub(super) async fn request(&self, call: Call) -> Result<Outcome, ApiError> {
+        self.send(Operation::Call { call }).await
     }
 
     pub(super) async fn toggle_pause(&self) -> Result<(), ApiError> {
@@ -68,7 +60,7 @@ struct Command {
 }
 
 enum Operation {
-    Call { call: Call, include_steam: bool },
+    Call { call: Call },
     TogglePause,
 }
 
@@ -385,7 +377,6 @@ impl<H: Hardware> Runtime<H> {
             Operation::TogglePause => self.pause(!self.scheduler.status().paused).await?,
             Operation::Call {
                 call: Call::GameSchedulerDiscoverGames,
-                include_steam,
             } => {
                 let games = if self.mock {
                     vec![mock_game()]
@@ -395,7 +386,7 @@ impl<H: Hardware> Runtime<H> {
                         detector
                             .lock()
                             .map_err(|_| io::Error::other("game detector lock poisoned"))?
-                            .discover_games(include_steam)
+                            .discover_games()
                     })
                     .await
                     .map_err(backend)?

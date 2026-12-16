@@ -31,6 +31,7 @@ mod windows {
     use legion_protocol::{ApiError, Call, Outcome};
     use legion_service::game_scheduler::InteractiveGameFiles;
     use legion_service::overlay_config::OverlayFiles;
+    use legion_service::plugin_discovery::{Error as DiscoveryError, Registry};
     use legion_service::{AutomationEvent, ControlOrigin, LegionService, Pipelines};
     use tokio::sync::Notify;
     use tokio::sync::{Mutex, broadcast, mpsc, oneshot, watch};
@@ -45,6 +46,7 @@ mod windows {
         scheduler: Option<SchedulerHandle>,
         overlay: OverlayHandle,
         session_stop: Arc<Notify>,
+        discoveries: Arc<Registry>,
     }
 
     impl<H: Hardware> Handler for Agent<H> {
@@ -59,17 +61,99 @@ mod windows {
         async fn dispatch_game(
             &self,
             call: Call,
-            include_steam: bool,
+            _include_steam: bool,
         ) -> Result<Outcome, ApiError> {
             self.scheduler
                 .as_ref()
                 .ok_or(ApiError::Unsupported)?
-                .request(call, include_steam)
+                .request(call)
                 .await
         }
 
         async fn dispatch_overlay(&self, call: Call) -> Result<Outcome, ApiError> {
             self.overlay.request(call).await
+        }
+
+        async fn dispatch_discovery(
+            &self,
+            include_steam: bool,
+            extended: bool,
+        ) -> Result<Outcome, ApiError> {
+            let Outcome::DiscoveredGames(windows) = self
+                .dispatch_game(Call::GameSchedulerDiscoverGames, false)
+                .await?
+            else {
+                return Err(ApiError::Backend);
+            };
+            if !include_steam && !extended {
+                return Ok(Outcome::DiscoveredGames(windows));
+            }
+            let registry = self.discoveries.clone();
+            let generation = registry.generation();
+            let result = tokio::task::spawn_blocking(move || registry.scan(!extended))
+                .await
+                .map_err(|error| {
+                    tracing::warn!(%error, "discovery worker stopped");
+                    ApiError::Backend
+                })?;
+            let plugins = match result {
+                Ok(result) if generation == self.discoveries.generation() => result,
+                Ok(_) => Default::default(),
+                Err(error) => {
+                    tracing::warn!(%error, "game discovery plugin store unavailable");
+                    Default::default()
+                }
+            };
+            let merged = legion_service::game_scheduler::detection::merge_discovery(
+                windows,
+                plugins,
+                legion_protocol::MAX_FRAME,
+            );
+            if extended {
+                Ok(Outcome::DiscoveryReport(Box::new(merged)))
+            } else {
+                Ok(Outcome::DiscoveredGames(
+                    merged
+                        .candidates
+                        .into_iter()
+                        .map(|item| item.game)
+                        .collect(),
+                ))
+            }
+        }
+
+        async fn dispatch_plugin_registry(&self, call: Call) -> Result<Outcome, ApiError> {
+            let registry = self.discoveries.clone();
+            let settings = tokio::task::spawn_blocking(move || {
+                let id = match call {
+                    Call::PluginInstallLocal { id, version } => {
+                        registry.register(&id, &version)?;
+                        id
+                    }
+                    Call::PluginGetDiscoverySettings { id } => id,
+                    Call::PluginReplaceDiscoverySettings {
+                        id,
+                        revision,
+                        settings,
+                    } => {
+                        registry.replace(&id, revision, *settings)?;
+                        id
+                    }
+                    _ => return Err(DiscoveryError::Invalid),
+                };
+                registry.settings(&id)
+            })
+            .await
+            .map_err(|_| ApiError::Backend)?
+            .map_err(|error| {
+                tracing::warn!(%error, "plugin registry operation rejected");
+                match error {
+                    DiscoveryError::Invalid => ApiError::InvalidValue,
+                    DiscoveryError::Changed => ApiError::PluginSettingsChanged,
+                    _ => ApiError::Backend,
+                }
+            })?;
+            Ok(Outcome::PluginDiscoverySettings(Box::new(settings)))
         }
 
         async fn dispatch(&self, call: Call) -> Result<Snapshot, ApiError> {
@@ -144,6 +228,9 @@ mod windows {
                     return Ok(self.service.snapshot());
                 }
                 call @ (Call::ReloadPlugins | Call::SetPluginEnabled { .. }) => {
+                    if matches!(call, Call::ReloadPlugins) {
+                        audit_discovery(self.discoveries.clone()).await;
+                    }
                     let mut plugins = self.plugins.lock().await;
                     let released = match call {
                         Call::SetPluginEnabled { id, enabled } => plugins.set_enabled(&id, enabled),
@@ -263,6 +350,8 @@ mod windows {
         let events = service.events();
         let exe = std::env::current_exe()?;
         let mock_dir = options.mock_game_dir.map(std::path::absolute).transpose()?;
+        let discoveries = Arc::new(Registry::new(mock, mock_dir.clone()));
+        audit_discovery(discoveries.clone()).await;
         let settings = match &mock_dir {
             Some(path) => InteractiveGameFiles::isolated_mock(path.clone()),
             None => InteractiveGameFiles::new(mock),
@@ -319,7 +408,7 @@ mod windows {
                 task_finished = true;
                 result.map_err(std::io::Error::other)
             }
-            result = server.run(Agent { service: service.clone(), plugins: plugins.clone(), pipelines: pipelines.clone(), games, automation_path, host: Mutex::new(host), scheduler: scheduler.clone(), overlay: overlay.clone(), session_stop: session_stop.clone() }) => result,
+            result = server.run(Agent { service: service.clone(), plugins: plugins.clone(), pipelines: pipelines.clone(), games, automation_path, host: Mutex::new(host), scheduler: scheduler.clone(), overlay: overlay.clone(), session_stop: session_stop.clone(), discoveries }) => result,
             () = session_stop.notified() => Ok(()),
             () = service.monitor(mock) => Ok(()),
             () = service.listen() => Ok(()),
@@ -337,6 +426,14 @@ mod windows {
         let _ = overlay_task.await;
         drop(tray);
         Ok(result?)
+    }
+
+    async fn audit_discovery(registry: Arc<Registry>) {
+        match tokio::task::spawn_blocking(move || registry.audit()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "discovery plugin audit failed"),
+            Err(error) => tracing::warn!(%error, "discovery plugin audit worker stopped"),
+        }
     }
 
     async fn handle_tray<H: Hardware>(

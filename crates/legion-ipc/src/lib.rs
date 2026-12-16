@@ -44,6 +44,19 @@ pub trait Handler: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Outcome, ApiError>> + Send {
         std::future::ready(Err(ApiError::Unsupported))
     }
+    fn dispatch_discovery(
+        &self,
+        include_steam: bool,
+        _extended: bool,
+    ) -> impl Future<Output = Result<Outcome, ApiError>> + Send {
+        self.dispatch_game(Call::GameSchedulerDiscoverGames, include_steam)
+    }
+    fn dispatch_plugin_registry(
+        &self,
+        _call: Call,
+    ) -> impl Future<Output = Result<Outcome, ApiError>> + Send {
+        std::future::ready(Err(ApiError::Unsupported))
+    }
     fn dispatch_overlay(
         &self,
         _call: Call,
@@ -93,30 +106,38 @@ async fn serve_connection(pipe: NamedPipeServer, handler: &impl Handler) -> Resu
     let id = request.id;
     let game_call = request.call.is_game_scheduler();
     let overlay_call = request.call.is_overlay();
+    let plugin_call = request.call.is_plugin_registry();
     let shutdown = matches!(request.call, Call::Shutdown);
     let mut subscription = None;
     let godmode_v2 = request.godmode_v2;
     let power_settings = request.power_settings;
     let display_controls = request.display_controls;
     let peripheral_locks = request.peripheral_locks;
-    let result = if request.version == VERSION && game_call {
-        handler
-            .dispatch_game(request.call, request.include_steam)
-            .await
-    } else if request.version == VERSION && overlay_call {
-        handler.dispatch_overlay(request.call).await
-    } else if request.version == VERSION
-        && matches!(request.call, Call::Subscribe | Call::SubscribePassive)
-    {
-        let (mut stream, interest) = handler.subscribe(matches!(request.call, Call::Subscribe));
-        let initial = stream.borrow_and_update().clone();
-        subscription = Some((stream, interest));
-        Ok(Outcome::Result(Box::new(initial)))
-    } else {
-        dispatch_snapshot(handler, request)
-            .await
-            .map(|snapshot| Outcome::Result(Box::new(snapshot)))
-    };
+    let result =
+        if request.version == VERSION && matches!(request.call, Call::GameSchedulerDiscoverGames) {
+            handler
+                .dispatch_discovery(request.include_steam, request.plugin_game_discovery)
+                .await
+        } else if request.version == VERSION && plugin_call && request.plugin_game_discovery {
+            handler.dispatch_plugin_registry(request.call).await
+        } else if request.version == VERSION && game_call {
+            handler
+                .dispatch_game(request.call, request.include_steam)
+                .await
+        } else if request.version == VERSION && overlay_call {
+            handler.dispatch_overlay(request.call).await
+        } else if request.version == VERSION
+            && matches!(request.call, Call::Subscribe | Call::SubscribePassive)
+        {
+            let (mut stream, interest) = handler.subscribe(matches!(request.call, Call::Subscribe));
+            let initial = stream.borrow_and_update().clone();
+            subscription = Some((stream, interest));
+            Ok(Outcome::Result(Box::new(initial)))
+        } else {
+            dispatch_snapshot(handler, request)
+                .await
+                .map(|snapshot| Outcome::Result(Box::new(snapshot)))
+        };
     let accepted_shutdown = shutdown && result.is_ok();
     let outcome = match result {
         Ok(Outcome::Result(snapshot)) => Outcome::Result(Box::new(legion_protocol::adapt_state(
@@ -134,7 +155,7 @@ async fn serve_connection(pipe: NamedPipeServer, handler: &impl Handler) -> Resu
         id,
         outcome,
     });
-    if (game_call || overlay_call)
+    if (game_call || overlay_call || plugin_call)
         && serde_json::to_vec(&response)
             .map_err(io::Error::other)?
             .len()
@@ -215,7 +236,12 @@ pub async fn request_outcome(
     id: u64,
     call: Call,
 ) -> Result<Outcome, IpcError> {
-    let (_, outcome) = connect(endpoint, id, call).await?;
+    let (_, outcome) = connect(endpoint, id, call, false).await?;
+    Ok(outcome)
+}
+
+pub async fn discovery_report(endpoint: &Endpoint, id: u64) -> Result<Outcome, IpcError> {
+    let (_, outcome) = connect(endpoint, id, Call::GameSchedulerDiscoverGames, true).await?;
     Ok(outcome)
 }
 
@@ -249,7 +275,7 @@ pub async fn subscribe_with_gpu(
     } else {
         Call::SubscribePassive
     };
-    let (pipe, outcome) = connect(endpoint, id, call).await?;
+    let (pipe, outcome) = connect(endpoint, id, call, false).await?;
     match outcome {
         Outcome::Result(snapshot) => Ok((*snapshot, Subscription { pipe })),
         _ => Err(IpcError::UnexpectedResponse),
@@ -260,6 +286,7 @@ async fn connect(
     endpoint: &Endpoint,
     id: u64,
     call: Call,
+    discovery: bool,
 ) -> Result<(BufStream<NamedPipeClient>, Outcome), IpcError> {
     let pipe = timeout(IO_TIMEOUT, async {
         loop {
@@ -279,7 +306,7 @@ async fn connect(
         Call::ManageConflictSuite { .. } | Call::ManageLenovoStartup { .. }
     ) {
         Duration::from_secs(35)
-    } else if call.is_game_scheduler() {
+    } else if call.is_game_scheduler() || call.is_plugin_registry() {
         Duration::from_secs(15)
     } else {
         IO_TIMEOUT
@@ -295,6 +322,7 @@ async fn connect(
             peripheral_locks: true,
             include_steam: matches!(call, Call::GameSchedulerDiscoverGames),
             lifecycle: true,
+            plugin_game_discovery: discovery || call.is_plugin_registry(),
             call,
         },
     )

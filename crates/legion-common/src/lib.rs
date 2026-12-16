@@ -1,5 +1,6 @@
 pub mod game_scheduler;
 pub mod overlay;
+pub mod plugin_discovery;
 
 use serde::{Deserialize, Serialize};
 
@@ -80,6 +81,8 @@ pub struct PluginInfo {
     pub enabled: bool,
     pub can_enable: bool,
     pub permissions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_tier: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]

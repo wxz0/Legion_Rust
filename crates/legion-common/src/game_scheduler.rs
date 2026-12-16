@@ -366,4 +366,8 @@ pub enum GameSource {
     GameConfigStore,
     DiscreteGpu,
     Steam,
+    Epic,
+    Ea,
+    Ubisoft,
+    CustomDir,
 }

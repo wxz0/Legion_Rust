@@ -27,6 +27,7 @@ export component PluginsPage inherits VerticalLayout {
                 VerticalLayout {
                     spacing: 4px; horizontal-stretch: 1;
                     Heading { text: plugin.id; }
+                    if plugin.trust != "": Detail { text: plugin.trust; }
                     Detail { text: plugin.permissions; }
                 }
                 ToggleSwitch {

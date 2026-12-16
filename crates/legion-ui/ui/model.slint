@@ -4,7 +4,7 @@ export struct Metric { name: string, value: string, detail: string, fill: float,
 export struct Choice { label: string, value: int }
 export struct PowerControl { name: string, id: int, watts: int, low: int, high: int, step: int, unit: string, thermal: bool, choices: [int], choice-index: int }
 export struct Curve { label: string, plot: string, points: string }
-export struct PluginRow { id: string, enabled: bool, can-enable: bool, permissions: string }
+export struct PluginRow { id: string, enabled: bool, can-enable: bool, permissions: string, trust: string }
 export struct ConflictRow { id: int, name: string, status: string, can-stop: bool }
 export struct RuleRow { label: string, enabled: bool }
 export struct RuleFields { trigger: int, executable: string, celsius: int, cooldown: int }

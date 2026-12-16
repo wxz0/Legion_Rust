@@ -21,6 +21,7 @@ legion-plugin = { path = "crates/legion-plugin" }
 legion-plugin-sdk = { path = "crates/legion-plugin-sdk" }
 legion-protocol = { path = "crates/legion-protocol" }
 legion-service = { path = "crates/legion-service" }
+legion-trust = { path = "crates/legion-trust" }
 legion-ui = { path = "crates/legion-ui" }
 mlua = { version = "0.11.6", features = ["lua54", "vendored", "send"] }
 semver = "1"

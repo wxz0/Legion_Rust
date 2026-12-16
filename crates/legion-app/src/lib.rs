@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use legion_common::game_scheduler::{DiscoveredGame, GameSchedulerConfig, MemoryCleanupMode};
 use legion_common::overlay::OverlayConfig;
+use legion_common::plugin_discovery::{Candidate, ScanResult, Settings};
 use legion_common::{AdvancedAction, AutomationRule, PerformanceMode, PowerSetting, Snapshot};
 pub use legion_ipc::IpcError;
 use legion_ipc::{Endpoint, Subscription};
@@ -155,6 +156,60 @@ impl Client {
         }
     }
 
+    pub async fn discovery_report(&self) -> Result<ScanResult, IpcError> {
+        match legion_ipc::discovery_report(&self.endpoint, self.next_id()).await? {
+            Outcome::DiscoveryReport(report) => Ok(*report),
+            Outcome::DiscoveredGames(games) => Ok(ScanResult {
+                candidates: games
+                    .into_iter()
+                    .map(|game| Candidate {
+                        game,
+                        plugin_id: None,
+                        platform_id: None,
+                    })
+                    .collect(),
+                ..ScanResult::default()
+            }),
+            _ => Err(IpcError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn plugin_install_local(
+        &self,
+        id: String,
+        version: String,
+    ) -> Result<Settings, IpcError> {
+        self.plugin_request(Call::PluginInstallLocal { id, version })
+            .await
+    }
+
+    pub async fn plugin_discovery_settings(&self, id: String) -> Result<Settings, IpcError> {
+        self.plugin_request(Call::PluginGetDiscoverySettings { id })
+            .await
+    }
+
+    pub async fn replace_plugin_discovery_settings(
+        &self,
+        id: String,
+        revision: u32,
+        settings: Settings,
+    ) -> Result<Settings, IpcError> {
+        self.plugin_request(Call::PluginReplaceDiscoverySettings {
+            id,
+            revision,
+            settings: Box::new(settings),
+        })
+        .await
+    }
+
+    async fn plugin_request(&self, call: Call) -> Result<Settings, IpcError> {
+        self.check_control(&call).await?;
+        match legion_ipc::request_outcome(&self.endpoint, self.next_id(), call).await? {
+            Outcome::PluginDiscoverySettings(settings) => Ok(*settings),
+            _ => Err(IpcError::UnexpectedResponse),
+        }
+    }
+
     pub async fn test_game_popup(&self) -> Result<Snapshot, IpcError> {
         self.request(Call::GameSchedulerTestPopup).await
     }
@@ -193,13 +248,18 @@ impl Client {
     }
 
     async fn request(&self, call: Call) -> Result<Snapshot, IpcError> {
+        self.check_control(&call).await?;
+        legion_ipc::request(&self.endpoint, self.next_id(), call).await
+    }
+
+    async fn check_control(&self, call: &Call) -> Result<(), IpcError> {
         if self.guard_controls && call.is_control_write() {
             let state = legion_ipc::request(&self.endpoint, self.next_id(), Call::GetState).await?;
             if control_version_mismatch(&state) {
                 return Err(IpcError::Api(ApiError::IncompatibleVersion));
             }
         }
-        legion_ipc::request(&self.endpoint, self.next_id(), call).await
+        Ok(())
     }
 
     fn next_id(&self) -> u64 {

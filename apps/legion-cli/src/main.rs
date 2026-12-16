@@ -14,6 +14,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some((flag, rest)) if flag == "--mock" => (true, rest),
         _ => (false, args.as_slice()),
     };
+    if let [command, dir] = args
+        && command == "plugin-validate"
+    {
+        let dir = std::path::absolute(dir)?;
+        legion_plugin::discovery::Script::validate_directory(&dir)?;
+        println!("Plugin manifest, Lua source and sandbox checks passed.");
+        return Ok(());
+    }
     let client = legion_app::Client::new(mock)?;
     match args {
         [command] if command == "shutdown" => client.shutdown().await?,
@@ -35,6 +43,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             print_state(game_status(&snapshot)?)?;
         }
         [command] if command == "game-discover" => print_state(&client.discover_games().await?)?,
+        [command] if command == "game-discover-report" => print_state(&client.discovery_report().await?)?,
+        [command, id, version] if command == "plugin-install-local" => {
+            print_state(&client.plugin_install_local(id.clone(), version.clone()).await?)?;
+        }
+        [command, id] if command == "plugin-discovery-settings" => {
+            print_state(&client.plugin_discovery_settings(id.clone()).await?)?;
+        }
+        [command, id, path] if command == "plugin-discovery-replace" => {
+            use std::io::Read;
+            let mut content = Vec::new();
+            std::fs::File::open(path)?.take(32 * 1024 + 1).read_to_end(&mut content)?;
+            if content.len() > 32 * 1024 {
+                return Err("plugin discovery settings exceed 32 KiB".into());
+            }
+            let settings: legion_common::plugin_discovery::Settings = serde_json::from_slice(&content)?;
+            print_state(&client.replace_plugin_discovery_settings(id.clone(), settings.revision, settings).await?)?;
+        }
         [command] if command == "game-popup-test" => print_state(game_status(&client.test_game_popup().await?)?)?,
         [command, rest @ ..] if command == "memory-clean" => {
             let mode = match rest {

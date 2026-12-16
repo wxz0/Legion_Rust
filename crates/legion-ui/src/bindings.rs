@@ -475,6 +475,11 @@ impl ViewState {
                         id: plugin.id.as_str().into(),
                         enabled: plugin.enabled,
                         can_enable: plugin.can_enable,
+                        trust: if plugin.trust_tier.as_deref() == Some("development") {
+                            "本地开发插件".into()
+                        } else {
+                            "".into()
+                        },
                         permissions: if !plugin.can_enable {
                             "清单未授权执行".into()
                         } else if plugin.permissions.is_empty() {
@@ -497,6 +502,7 @@ impl ViewState {
                     enabled: true,
                     can_enable: false,
                     permissions: "已加载".into(),
+                    trust: "".into(),
                 })));
                 device.set_plugin_log(model([]));
             }

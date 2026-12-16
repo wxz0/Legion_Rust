@@ -900,6 +900,7 @@ pub(crate) fn command_error(error: IpcError) -> String {
         IpcError::Api(ApiError::NoActiveGame) => "未检测到运行中的游戏，未执行内存清理。",
         IpcError::Api(ApiError::AutomationChanged) => "规则已在其他窗口更改，请撤销修改后重试。",
         IpcError::Api(ApiError::OverlayChanged) => "悬浮监控配置已在其他窗口更改。",
+        IpcError::Api(ApiError::PluginSettingsChanged) => "插件授权已在其他窗口更改，请重新读取。",
         IpcError::Timeout => "等待 Agent 响应超时。",
         IpcError::UnexpectedResponse => "Agent 返回了无法识别的响应。",
         IpcError::Io(error) => return format!("无法连接 Agent（{error}）"),

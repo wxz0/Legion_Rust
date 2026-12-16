@@ -8,7 +8,7 @@ use legion_plugin_sdk::{ACTION_LIMIT, ControlAction, Permission, Trigger};
 use mlua::{ChunkMode, Function, HookTriggers, Lua, LuaOptions, RegistryKey, StdLib, VmState};
 
 const MEMORY_LIMIT: usize = 1024 * 1024;
-const CALLBACK_TICKS: u32 = 100;
+pub(crate) const CALLBACK_TICKS: u32 = 100;
 
 pub(crate) struct Runtime {
     lua: Lua,
@@ -20,41 +20,8 @@ pub(crate) struct Runtime {
 
 impl Runtime {
     pub fn load(id: &str, source: &str, permissions: &[Permission]) -> mlua::Result<Self> {
-        let lua = Lua::new_with(StdLib::MATH | StdLib::TABLE, LuaOptions::default())?;
-        lua.set_memory_limit(MEMORY_LIMIT)?;
-        let ticks = Arc::new(AtomicU32::new(CALLBACK_TICKS));
-        let budget = ticks.clone();
-        lua.set_hook(
-            HookTriggers::new().every_nth_instruction(1000),
-            move |_, _| {
-                let remaining = budget
-                    .load(Ordering::Relaxed)
-                    .checked_sub(1)
-                    .ok_or_else(|| mlua::Error::runtime("Lua instruction budget exceeded"))?;
-                budget.store(remaining, Ordering::Relaxed);
-                Ok(VmState::Continue)
-            },
-        )?;
+        let (lua, ticks) = sandbox(StdLib::MATH | StdLib::TABLE, MEMORY_LIMIT, CALLBACK_TICKS)?;
         let globals = lua.globals();
-        for key in [
-            "load",
-            "loadfile",
-            "dofile",
-            "require",
-            "io",
-            "os",
-            "package",
-            "debug",
-            "pcall",
-            "xpcall",
-            "getmetatable",
-            "setmetatable",
-            "collectgarbage",
-            "print",
-            "warn",
-        ] {
-            globals.raw_set(key, mlua::Value::Nil)?;
-        }
         let queue = Arc::new(Mutex::new(Vec::new()));
         let host = lua.create_table()?;
         if permissions.contains(&Permission::SetPerformance) {
@@ -113,6 +80,54 @@ impl Runtime {
         let actions = std::mem::take(&mut *self.queue.lock().unwrap());
         result.map(|()| actions)
     }
+}
+
+pub(crate) fn sandbox(
+    libraries: StdLib,
+    memory_limit: usize,
+    instruction_ticks: u32,
+) -> mlua::Result<(Lua, Arc<AtomicU32>)> {
+    let lua = Lua::new_with(libraries, LuaOptions::default())?;
+    lua.set_memory_limit(memory_limit)?;
+    let ticks = Arc::new(AtomicU32::new(instruction_ticks));
+    let budget = ticks.clone();
+    lua.set_hook(
+        HookTriggers::new().every_nth_instruction(1000),
+        move |_, _| {
+            let remaining = budget
+                .load(Ordering::Relaxed)
+                .checked_sub(1)
+                .ok_or_else(|| mlua::Error::runtime("Lua instruction budget exceeded"))?;
+            budget.store(remaining, Ordering::Relaxed);
+            Ok(VmState::Continue)
+        },
+    )?;
+    let globals = lua.globals();
+    for key in [
+        "load",
+        "loadfile",
+        "dofile",
+        "require",
+        "io",
+        "os",
+        "package",
+        "debug",
+        "pcall",
+        "xpcall",
+        "getmetatable",
+        "setmetatable",
+        "collectgarbage",
+        "print",
+        "warn",
+    ] {
+        globals.raw_set(key, mlua::Value::Nil)?;
+    }
+    if libraries.contains(StdLib::STRING) {
+        globals
+            .get::<mlua::Table>("string")?
+            .raw_set("dump", mlua::Value::Nil)?;
+    }
+    Ok((lua, ticks))
 }
 
 fn push(queue: &Mutex<Vec<ControlAction>>, action: ControlAction) -> mlua::Result<()> {

@@ -3,6 +3,8 @@ mod automation;
 pub mod game_scheduler;
 #[cfg(windows)]
 pub mod overlay_config;
+#[cfg(windows)]
+pub mod plugin_discovery;
 mod presets;
 #[cfg(any(windows, test))]
 mod user_config;

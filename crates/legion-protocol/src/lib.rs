@@ -85,6 +85,8 @@ pub struct Request {
     pub include_steam: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lifecycle: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plugin_game_discovery: bool,
     #[serde(flatten)]
     pub call: Call,
 }
@@ -121,6 +123,16 @@ pub enum Call {
     ReloadPlugins,
     #[serde(rename = "plugins.set_enabled")]
     SetPluginEnabled { id: String, enabled: bool },
+    #[serde(rename = "plugins.install_local")]
+    PluginInstallLocal { id: String, version: String },
+    #[serde(rename = "plugins.get_discovery_settings")]
+    PluginGetDiscoverySettings { id: String },
+    #[serde(rename = "plugins.replace_discovery_settings")]
+    PluginReplaceDiscoverySettings {
+        id: String,
+        revision: u32,
+        settings: Box<legion_common::plugin_discovery::Settings>,
+    },
     #[serde(rename = "automation.replace")]
     ReplaceAutomation {
         revision: u32,
@@ -169,6 +181,16 @@ impl Call {
                 | Self::GameSchedulerGetConfig
                 | Self::GameSchedulerDiscoverGames
                 | Self::OverlayGetConfig
+                | Self::PluginGetDiscoverySettings { .. }
+        )
+    }
+
+    pub fn is_plugin_registry(&self) -> bool {
+        matches!(
+            self,
+            Self::PluginInstallLocal { .. }
+                | Self::PluginGetDiscoverySettings { .. }
+                | Self::PluginReplaceDiscoverySettings { .. }
         )
     }
 
@@ -216,6 +238,8 @@ pub enum Outcome {
     Result(Box<Snapshot>),
     GameSchedulerConfig(Box<legion_common::game_scheduler::GameSchedulerConfig>),
     DiscoveredGames(Vec<legion_common::game_scheduler::DiscoveredGame>),
+    DiscoveryReport(Box<legion_common::plugin_discovery::ScanResult>),
+    PluginDiscoverySettings(Box<legion_common::plugin_discovery::Settings>),
     OverlayConfig(Box<legion_common::overlay::OverlayConfig>),
     Error(ApiError),
 }
@@ -257,6 +281,8 @@ pub enum ApiError {
     AutomationChanged,
     #[error("overlay settings changed in another client")]
     OverlayChanged,
+    #[error("plugin authorization changed in another client")]
+    PluginSettingsChanged,
     #[error("hardware operation failed; see agent logs")]
     Backend,
 }
@@ -514,6 +540,7 @@ mod game_scheduler_compatibility {
                 peripheral_locks: true,
                 include_steam: false,
                 lifecycle: false,
+                plugin_game_discovery: false,
                 call,
             })
             .unwrap();
@@ -664,6 +691,7 @@ fn overlay_methods_round_trip_in_v1_and_old_extensions_ignore_overlay() {
             peripheral_locks: false,
             include_steam: false,
             lifecycle: false,
+            plugin_game_discovery: false,
             call,
         };
         let json = serde_json::to_value(request).unwrap();

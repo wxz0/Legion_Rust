@@ -31,7 +31,7 @@ use windows_sys::{
 use super::interactive_user;
 
 mod steam;
-pub use steam::discover_steam_games;
+pub use steam::steam_roots;
 
 const MAX_ENTRIES: u32 = 4096;
 const MAX_VERSION_INFO_BYTES: u32 = 4 * 1024 * 1024;
@@ -374,6 +374,10 @@ pub(super) fn under(path: &str, directory: &str) -> bool {
 pub fn eligible_path(path: &str, windows: &str) -> Option<String> {
     let path = normalize_local(path)?;
     (path.ends_with(".exe") && !under(&path, windows)).then_some(path)
+}
+
+pub fn discovery_executable(path: &str) -> Option<String> {
+    eligible_path(path, &windows_directory().ok()?)
 }
 
 struct Key(HKEY);

@@ -1,5 +1,6 @@
 //! Lifecycle and execution of script plugins.
 
+pub mod discovery;
 mod runtime;
 
 use std::{
@@ -9,7 +10,7 @@ use std::{
 };
 
 use legion_common::{PluginInfo, Snapshot};
-use legion_plugin_sdk::{ControlAction, HOST_VERSION, Permission, Trigger};
+use legion_plugin_sdk::{ControlAction, HOST_VERSION, Permission, Trigger, TrustTier};
 use serde::Deserialize;
 
 use runtime::Runtime;
@@ -41,6 +42,8 @@ struct Manifest {
     permissions: Vec<Permission>,
     #[serde(default)]
     enabled: bool,
+    #[serde(default)]
+    trust_tier: TrustTier,
 }
 
 pub struct Manager {
@@ -149,6 +152,7 @@ impl Manager {
                 .values()
                 .map(|manifest| PluginInfo {
                     id: manifest.id.clone(),
+                    trust_tier: Some("development".into()),
                     enabled: self.loaded.contains_key(&manifest.id),
                     can_enable: manifest.enabled,
                     permissions: manifest
@@ -159,6 +163,7 @@ impl Manager {
                                 Permission::ReadState => "读取设备状态",
                                 Permission::SetPerformance => "切换性能模式",
                                 Permission::SetConservation => "切换电池养护",
+                                Permission::GameDiscoveryRead => "读取获准的游戏库",
                             }
                             .into()
                         })
@@ -220,12 +225,16 @@ impl Manager {
 
 fn read_manifest(path: &Path) -> Result<Manifest, PluginError> {
     let manifest: Manifest = toml::from_str(&bounded_text(path)?)?;
-    if manifest.host_version != HOST_VERSION
+    if !matches!(manifest.host_version, 1 | HOST_VERSION)
         || !valid_id(&manifest.id)
         || path.file_stem().and_then(|stem| stem.to_str()) != Some(manifest.id.as_str())
         || manifest.events.is_empty()
         || manifest.events.len() > 16
         || manifest.permissions.len() > 3
+        || manifest
+            .permissions
+            .contains(&Permission::GameDiscoveryRead)
+        || manifest.trust_tier != TrustTier::Development
     {
         return Err(PluginError::InvalidManifest);
     }

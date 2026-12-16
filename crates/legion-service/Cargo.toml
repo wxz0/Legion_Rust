@@ -7,6 +7,8 @@ publish.workspace = true
 [dependencies]
 legion-common.workspace = true
 legion-hal.workspace = true
+legion-plugin.workspace = true
+legion-trust.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
