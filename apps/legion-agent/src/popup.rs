@@ -1,6 +1,7 @@
 //! A single passive notification window on a dedicated Win32 message thread.
 
 mod paint;
+pub(crate) use paint::{Buffer, rounded_rect_sdf};
 
 use std::{
     cell::RefCell,

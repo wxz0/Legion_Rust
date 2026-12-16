@@ -31,7 +31,7 @@ const fn bgra(r: u8, g: u8, b: u8) -> u32 {
     b as u32 | (g as u32) << 8 | (r as u32) << 16
 }
 
-pub(super) fn rounded_rect_sdf(x: i32, y: i32, width: i32, height: i32, radius: f64) -> f64 {
+pub(crate) fn rounded_rect_sdf(x: i32, y: i32, width: i32, height: i32, radius: f64) -> f64 {
     let hx = f64::from(width) * 0.5;
     let hy = f64::from(height) * 0.5;
     let r = radius.clamp(0.0, hx.min(hy));
@@ -480,8 +480,8 @@ impl Card {
     }
 }
 
-struct Buffer {
-    dc: HDC,
+pub(crate) struct Buffer {
+    pub(crate) dc: HDC,
     previous: HGDIOBJ,
     _bitmap: Object,
     bits: *mut u32,
@@ -490,7 +490,7 @@ struct Buffer {
 }
 
 impl Buffer {
-    fn new(width: i32, height: i32) -> Option<Self> {
+    pub(crate) fn new(width: i32, height: i32) -> Option<Self> {
         if width <= 0 || height <= 0 {
             return None;
         }
@@ -545,7 +545,7 @@ impl Buffer {
         }
     }
 
-    fn pixels_mut(&mut self) -> &mut [u32] {
+    pub(crate) fn pixels_mut(&mut self) -> &mut [u32] {
         unsafe { std::slice::from_raw_parts_mut(self.bits, (self.width * self.height) as usize) }
     }
 }

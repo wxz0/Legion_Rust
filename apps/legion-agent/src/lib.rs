@@ -1,4 +1,7 @@
-//! Windows notification components, kept independent of the agent's scheduler wiring.
+//! Windows notification and overlay components.
+
+#[cfg(windows)]
+pub mod overlay;
 
 #[cfg(windows)]
 pub mod popup;
