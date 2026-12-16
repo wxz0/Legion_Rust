@@ -19,6 +19,7 @@ use legion_common::{
     AdvancedAction, AlwaysOnUsbMode, AutomationRule, Color, GraphicsMode, InstantBootMode,
     PerformanceMode, PowerLimit, PowerSetting, SHOW_DASHBOARD_MESSAGE, Snapshot,
 };
+use legion_hal::backends::{app_data, autostart};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::{CloseRequestResponse, ComponentHandle, Model, Timer, TimerMode, Weak};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -75,6 +76,7 @@ enum Event {
     GameFinished(Result<GameResponse, IpcError>),
     OverlayFinished(Result<OverlayResponse, IpcError>),
     Disconnected,
+    AgentStartup(String),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -137,6 +139,7 @@ pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::
                 tokio::select! {
                     () = observe(&client, &events, activity) => {},
                     () = apply_commands(&client, &events, incoming) => {},
+                    () = start_installed_agent(&client, &events, mock) => unreachable!(),
                     _ = stop => {},
                 }
             });
@@ -214,6 +217,7 @@ pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::
         for update in updates.try_iter() {
             match update {
                 Event::Snapshot(snapshot) => {
+                    device.set_agent_startup_notice("".into());
                     let mismatch = control_version_mismatch(&snapshot);
                     let warning = if mismatch {
                         format!(
@@ -275,6 +279,10 @@ pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::
                     device.set_writable(false);
                     device.set_agent_version_warning("".into());
                 }
+                Event::AgentStartup(notice) if !device.get_connected() => {
+                    device.set_agent_startup_notice(notice.into());
+                }
+                Event::AgentStartup(_) => {}
             }
         }
         game::refresh(&mut state, &device, active == Demand::Game, |request| {
@@ -303,6 +311,51 @@ pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::
         .map_err(|_| io::Error::other("desktop IPC worker stopped unexpectedly"))?;
     result?;
     Ok(())
+}
+
+async fn start_installed_agent(client: &Client, events: &ui_channel::Sender<Event>, mock: bool) {
+    if !mock && is_installed_ui() {
+        let connected = tokio::time::timeout(Duration::from_millis(400), client.snapshot()).await;
+        if !matches!(connected, Ok(Ok(_))) {
+            let post = |notice: &str| {
+                let _ = events.send(Event::AgentStartup(notice.into()));
+            };
+            post("正在启动后台 Agent…");
+            let launch = async {
+                match tokio::task::spawn_blocking(|| autostart::demand_start(true)).await {
+                    Ok(Ok(autostart::DemandStart::Requested)) => {}
+                    _ => return Err("无法使用后台启动任务。请修复安装后重试。"),
+                }
+                loop {
+                    let result =
+                        tokio::time::timeout(Duration::from_millis(500), client.snapshot()).await;
+                    if let Ok(Ok(snapshot)) = result {
+                        let _ = events.send(Event::Snapshot(Box::new(snapshot)));
+                        return Ok(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+            };
+            match tokio::time::timeout(Duration::from_secs(10), launch).await {
+                Ok(Ok(())) => {}
+                Ok(Err(message)) => post(message),
+                Err(_) => post("后台 Agent 启动超时。请修复安装后重试。"),
+            }
+        }
+    }
+    // The IPC worker stays active for its other futures until the UI closes.
+    std::future::pending().await
+}
+
+fn is_installed_ui() -> bool {
+    let Ok(running) = std::env::current_exe() else {
+        return false;
+    };
+    app_data::install_agent().is_ok_and(|agent| {
+        running
+            .as_os_str()
+            .eq_ignore_ascii_case(agent.with_file_name("LegionUI.exe").as_os_str())
+    })
 }
 
 const WINDOW_PROPERTY: windows_sys::core::PCWSTR = windows_sys::w!("LegionRust.PrimaryUI");

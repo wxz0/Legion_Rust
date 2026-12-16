@@ -102,7 +102,7 @@ export component SettingsPage inherits VerticalLayout {
             if Device.host-supported: VerticalLayout {
                 spacing: 8px;
                 if Device.agent-autostart >= 0: ToggleRow {
-                    title: "开机启动后台服务";
+                    title: "登录时启动后台 Agent";
                     checked: Device.agent-autostart == 1;
                     enabled: Device.connected && !Device.busy && Device.agent-autostart-can-toggle;
                     toggled(value) => { Device.set-agent-autostart(value); }

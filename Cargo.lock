@@ -2416,6 +2416,7 @@ dependencies = [
  "i-slint-backend-testing",
  "legion-app",
  "legion-common",
+ "legion-hal",
  "raw-window-handle",
  "serde_json",
  "slint",

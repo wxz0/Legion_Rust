@@ -7,6 +7,7 @@ publish.workspace = true
 [target.'cfg(windows)'.dependencies]
 legion-app.workspace = true
 legion-common.workspace = true
+legion-hal.workspace = true
 raw-window-handle = "0.6"
 serde_json.workspace = true
 slint = { workspace = true, features = ["raw-window-handle-06"] }

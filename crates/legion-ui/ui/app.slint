@@ -53,12 +53,12 @@ export component AppWindow inherits Window {
                     tint: Device.connected ? Theme.positive : Theme.warning; dot: true;
                 }
             }
-            if Device.error != "" || Device.notice != "" || Device.warning != "" || Device.agent-version-warning != "": Rectangle {
+            if Device.error != "" || Device.notice != "" || Device.warning != "" || Device.agent-version-warning != "" || Device.agent-startup-notice != "": Rectangle {
                 background: Theme.card; border-width: 1px; border-radius: 6px; border-color: Theme.border;
                 HorizontalLayout {
                     padding: 10px; spacing: 10px;
                     Detail {
-                        text: Device.agent-version-warning != "" ? Device.agent-version-warning : Device.error != "" ? Device.error : Device.notice != "" ? Device.notice : Device.warning;
+                        text: Device.agent-version-warning != "" ? Device.agent-version-warning : Device.agent-startup-notice != "" ? Device.agent-startup-notice : Device.error != "" ? Device.error : Device.notice != "" ? Device.notice : Device.warning;
                         color: Device.agent-version-warning != "" || Device.error != "" || Device.notice == "" ? Theme.warning : Theme.positive;
                         horizontal-stretch: 1; vertical-alignment: center;
                     }
