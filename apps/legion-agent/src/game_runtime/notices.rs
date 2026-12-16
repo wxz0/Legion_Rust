@@ -89,16 +89,16 @@ impl PopupSink for Notices {
             };
             host.update_if_visible(PopupNotice {
                 title: if blocked {
-                    "Legion Rust · 电池模式已限档"
+                    "Legion Rust · 电池模式"
                 } else {
-                    "Legion Rust · 游戏调度"
+                    "Legion Rust · 游戏模式已开启"
                 }
                 .into(),
                 headline: format!("{} · {}", game.display_name, mode),
                 detail: reclaimed.map_or_else(
                     || {
                         if blocked {
-                            "未确认接入交流电，未尝试升档".into()
+                            "电池供电，已限制切入高性能模式".into()
                         } else {
                             String::new()
                         }
@@ -118,9 +118,9 @@ impl PopupSink for Notices {
     fn restored(&self, duration: Duration) {
         if let Some(host) = &self.host {
             host.show(PopupNotice {
-                title: "Legion Rust · 游戏会话已结束".into(),
-                headline: "已恢复由游戏调度接管的设置".into(),
-                detail: "保留了您手动修改的设置".into(),
+                title: "Legion Rust · 游戏已退出".into(),
+                headline: "已恢复原设置".into(),
+                detail: String::new(),
                 accent: PopupAccent::Restored,
                 duration_secs: duration.as_secs() as u8,
             });
@@ -162,7 +162,7 @@ fn entering_notice(
         }
     }
     PopupNotice {
-        title: "Legion Rust · 即将应用游戏设置".into(),
+        title: "Legion Rust · 游戏启动".into(),
         headline: format!("{} → {}", game.display_name, mode),
         detail: actions.join(" · "),
         accent: if blocked {

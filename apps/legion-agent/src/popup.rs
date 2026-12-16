@@ -12,9 +12,9 @@ use std::{
 };
 use windows_sys::{
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Gdi::{
-            GetDC, GetDeviceCaps, InvalidateRect, LOGPIXELSX, ReleaseDC, UpdateWindow,
+            BeginPaint, EndPaint, GetDC, GetDeviceCaps, LOGPIXELSX, PAINTSTRUCT, ReleaseDC,
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
@@ -28,7 +28,7 @@ use windows_sys::{
 const CLASS: windows_sys::core::PCWSTR = w!("LegionRust.GameSchedulerPopup");
 const WM_APP_SHOW: u32 = WM_APP + 1;
 const TIMER_TICK: usize = 1;
-const TICK_MS: u32 = 100;
+const TICK_MS: u32 = 16;
 const EX_STYLE: u32 = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -147,8 +147,16 @@ struct Context {
 
 struct Active {
     card: paint::Card,
+    origin: POINT,
     started: Instant,
     duration: Duration,
+    last_bar: Option<paint::ProgressBar>,
+}
+
+impl Active {
+    fn remaining(&self) -> f64 {
+        1.0 - (self.started.elapsed().as_secs_f64() / self.duration.as_secs_f64()).min(1.0)
+    }
 }
 
 fn run_window(pending: Mailbox, ready: mpsc::SyncSender<io::Result<usize>>) {
@@ -186,7 +194,7 @@ fn run_window(pending: Mailbox, ready: mpsc::SyncSender<io::Result<usize>>) {
             instance,
             (&*context as *const Context).cast(),
         );
-        let result = if hwnd.is_null() || SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA) == 0 {
+        let result = if hwnd.is_null() {
             Err(io::Error::last_os_error())
         } else {
             Ok(hwnd as usize)
@@ -236,26 +244,38 @@ unsafe extern "system" fn window_proc(
             WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
             WM_LBUTTONUP | WM_RBUTTONUP => hide(hwnd, context),
             WM_TIMER if wparam == TIMER_TICK => {
-                let active = context.active.borrow();
-                if let Some(active) = active.as_ref()
+                if let Some(mut active) = context.active.take()
                     && active.started.elapsed() < active.duration
                 {
                     let rect = active.card.progress_rect();
-                    unsafe { InvalidateRect(hwnd, &rect, 0) };
+                    let bar = paint::progress_bar(rect.right - rect.left, active.remaining());
+                    if active.last_bar != Some(bar) {
+                        let _ = paint::present(hwnd, &mut active, false);
+                    }
+                    if unsafe { IsWindow(hwnd) } != 0 {
+                        context.active.replace(Some(active));
+                    }
                     return 0;
                 }
-                drop(active);
                 hide(hwnd, context);
             }
-            WM_PAINT => paint::paint(hwnd, &context.active),
+            WM_PAINT => unsafe {
+                let mut ps = PAINTSTRUCT::default();
+                if !BeginPaint(hwnd, &mut ps).is_null() {
+                    EndPaint(hwnd, &ps);
+                }
+            },
             WM_ERASEBKGND => return 1, // WM_PAINT covers the full invalidated area.
             WM_CLOSE => unsafe {
                 DestroyWindow(hwnd);
             },
-            WM_DESTROY => unsafe {
-                KillTimer(hwnd, TIMER_TICK);
-                PostQuitMessage(0);
-            },
+            WM_DESTROY => {
+                context.active.replace(None);
+                unsafe {
+                    KillTimer(hwnd, TIMER_TICK);
+                    PostQuitMessage(0);
+                }
+            }
             WM_NCDESTROY => unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 return DefWindowProcW(hwnd, message, wparam, lparam);
@@ -269,13 +289,17 @@ unsafe extern "system" fn window_proc(
 
 fn display(hwnd: HWND, context: &Context, pending: Pending) -> io::Result<()> {
     if !pending.show_if_hidden {
-        let mut state = context.active.borrow_mut();
-        if let Some(active) = state.as_mut()
-            && active.started.elapsed() < active.duration
-        {
-            active.card.update(pending.notice);
-            drop(state);
-            unsafe { InvalidateRect(hwnd, null(), 0) };
+        if let Some(mut active) = context.active.take() {
+            if active.started.elapsed() < active.duration {
+                active.card.update(pending.notice);
+                active.last_bar = None;
+                let result = paint::present(hwnd, &mut active, false);
+                if unsafe { IsWindow(hwnd) } != 0 {
+                    context.active.replace(Some(active));
+                }
+                return result;
+            }
+            hide(hwnd, context);
         }
         return Ok(());
     }
@@ -290,17 +314,26 @@ fn display(hwnd: HWND, context: &Context, pending: Pending) -> io::Result<()> {
         .ok_or_else(|| io::Error::other("primary monitor has no usable work area"))?;
     let width = bounds.right - bounds.left;
     let height = bounds.bottom - bounds.top;
-    paint::set_shape(hwnd, width, height, dpi)?;
     let duration = popup_duration(notice.duration_secs);
     let card = paint::Card::new(notice, width, height, dpi);
     if unsafe { SetTimer(hwnd, TIMER_TICK, TICK_MS, None) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    context.active.replace(Some(Active {
+    let mut active = Active {
         card,
+        origin: POINT {
+            x: bounds.left,
+            y: bounds.top,
+        },
         started: Instant::now(),
         duration,
-    }));
+        last_bar: None,
+    };
+    if let Err(error) = paint::present(hwnd, &mut active, true) {
+        hide(hwnd, context);
+        return Err(error);
+    }
+    context.active.replace(Some(active));
     unsafe {
         if SetWindowPos(
             hwnd,
@@ -316,8 +349,6 @@ fn display(hwnd: HWND, context: &Context, pending: Pending) -> io::Result<()> {
             hide(hwnd, context);
             return Err(error);
         }
-        InvalidateRect(hwnd, null(), 0);
-        UpdateWindow(hwnd);
     }
     Ok(())
 }

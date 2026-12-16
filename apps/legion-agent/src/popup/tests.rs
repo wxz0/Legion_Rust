@@ -58,6 +58,188 @@ fn clamps_duration_to_two_through_fifteen_seconds() {
     }
 }
 
+#[test]
+fn computes_subpixel_progress_bar_and_edge_blend() {
+    assert_eq!(
+        paint::progress_bar(0, 0.5),
+        paint::ProgressBar {
+            filled_px: 0,
+            edge_alpha: 0,
+        }
+    );
+    assert_eq!(
+        paint::progress_bar(300, 0.0),
+        paint::ProgressBar {
+            filled_px: 0,
+            edge_alpha: 0,
+        }
+    );
+    assert_eq!(
+        paint::progress_bar(300, 1.0),
+        paint::ProgressBar {
+            filled_px: 300,
+            edge_alpha: 0,
+        }
+    );
+    assert_eq!(
+        paint::progress_bar(100, 0.505),
+        paint::ProgressBar {
+            filled_px: 50,
+            edge_alpha: 128,
+        }
+    );
+    assert_eq!(
+        paint::progress_bar(100, 0.5099),
+        paint::ProgressBar {
+            filled_px: 50,
+            edge_alpha: 252,
+        }
+    );
+    assert_eq!(
+        paint::progress_bar(100, 0.50999),
+        paint::ProgressBar {
+            filled_px: 51,
+            edge_alpha: 0,
+        }
+    );
+
+    let bg = 10u32 | (20u32 << 8) | (30u32 << 16);
+    let fg = 210u32 | (120u32 << 8) | (230u32 << 16);
+    assert_eq!(paint::blend_color(bg, fg, 0), bg);
+    assert_eq!(paint::blend_color(bg, fg, 255), fg);
+    let mid = paint::blend_color(bg, fg, 128);
+    assert_eq!(mid & 0xFF, 110);
+    assert_eq!((mid >> 8) & 0xFF, 70);
+    assert_eq!((mid >> 16) & 0xFF, 130);
+}
+
+#[test]
+fn computes_antialiased_rounded_corners_and_premultiplies_alpha() {
+    let width = px(340, 144);
+    let height = px(116, 144);
+    let radius = f64::from(px(12, 144));
+    // Outer corners are fully transparent; flat edges and interior are fully opaque.
+    assert_eq!(paint::rounded_rect_alpha(0, 0, width, height, radius), 0);
+    assert_eq!(
+        paint::rounded_rect_alpha(width - 1, height - 1, width, height, radius),
+        0
+    );
+    assert_eq!(
+        paint::rounded_rect_alpha(width / 2, 0, width, height, radius),
+        255
+    );
+    assert_eq!(
+        paint::rounded_rect_alpha(width / 2, height / 2, width, height, radius),
+        255
+    );
+    // Corner arc must contain smooth intermediate anti-aliased alpha values.
+    let mut partial = 0usize;
+    let span = radius.ceil() as i32;
+    for y in 0..span {
+        for x in 0..span {
+            let a = paint::rounded_rect_alpha(x, y, width, height, radius);
+            if a > 0 && a < 255 {
+                partial += 1;
+            }
+        }
+    }
+    assert!(
+        partial >= 10,
+        "expected smooth partial-alpha corner arc, got {partial} partial pixels"
+    );
+    // Premultiplication check (BGRA layout).
+    assert_eq!(paint::premultiply_bgra(0x00FF_8040, 0), 0);
+    assert_eq!(paint::premultiply_bgra(0x00FF_8040, 255), 0xFFFF_8040);
+    assert_eq!(paint::premultiply_bgra(0x00FF_8040, 128), 0x8080_4020);
+}
+
+#[test]
+fn update_layered_window_succeeds_for_initial_and_progress_tick_presents() {
+    let instance = unsafe { GetModuleHandleW(null()) };
+    assert!(!instance.is_null());
+    let hwnd = unsafe {
+        CreateWindowExW(
+            EX_STYLE,
+            w!("STATIC"),
+            null(),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            null_mut(),
+            null_mut(),
+            instance,
+            null(),
+        )
+    };
+    assert!(!hwnd.is_null());
+    let width = px(340, 144);
+    let height = px(116, 144);
+    let mut active = Active {
+        card: paint::Card::new(example(PopupAccent::Boost, 4), width, height, 144),
+        origin: POINT { x: 0, y: 0 },
+        started: Instant::now(),
+        duration: Duration::from_secs(4),
+        last_bar: None,
+    };
+    let initial = paint::present(hwnd, &mut active, true);
+    active.started = Instant::now() - Duration::from_secs(2);
+    let tick = paint::present(hwnd, &mut active, false);
+    unsafe { DestroyWindow(hwnd) };
+    initial.expect("initial UpdateLayeredWindow with reposition=true must succeed");
+    tick.expect("progress tick UpdateLayeredWindow with reposition=false must succeed");
+}
+
+#[test]
+fn paints_empty_lines_without_passing_dangling_pointer_to_draw_text() {
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, SelectObject,
+    };
+
+    let screen = unsafe { GetDC(null_mut()) };
+    assert!(!screen.is_null());
+    let mem_dc = unsafe { CreateCompatibleDC(screen) };
+    let width = px(340, 144);
+    let height = px(116, 144);
+    let bitmap = unsafe { CreateCompatibleBitmap(screen, width, height) };
+    unsafe { ReleaseDC(null_mut(), screen) };
+    assert!(!mem_dc.is_null() && !bitmap.is_null());
+    let old = unsafe { SelectObject(mem_dc, bitmap) };
+
+    let mut card = paint::Card::new(
+        PopupNotice {
+            title: "Legion Rust · 游戏调度".into(),
+            headline: "Stardew Valley · 野兽模式".into(),
+            detail: String::new(),
+            accent: PopupAccent::Boost,
+            duration_secs: 4,
+        },
+        width,
+        height,
+        144,
+    );
+    card.paint_into_dc(mem_dc, 0.75);
+    assert!(card.sample_text_fits(mem_dc));
+
+    // Also verify all-empty lines on in-place update (e.g. when cleanup skipped due to cooldown).
+    card.update(PopupNotice {
+        title: String::new(),
+        headline: String::new(),
+        detail: String::new(),
+        accent: PopupAccent::Restored,
+        duration_secs: 4,
+    });
+    card.paint_into_dc(mem_dc, 0.25);
+    assert!(card.sample_text_fits(mem_dc));
+
+    unsafe {
+        SelectObject(mem_dc, old);
+        DeleteDC(mem_dc);
+        DeleteObject(bitmap);
+    }
+}
+
 fn example(accent: PopupAccent, duration_secs: u8) -> PopupNotice {
     let (title, detail) = match accent {
         PopupAccent::Boost => (
