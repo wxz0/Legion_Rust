@@ -2286,10 +2286,12 @@ version = "0.1.0"
 dependencies = [
  "legion-app",
  "legion-common",
+ "legion-hal",
  "legion-plugin",
  "serde",
  "serde_json",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

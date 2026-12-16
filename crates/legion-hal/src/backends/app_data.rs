@@ -2,13 +2,17 @@ use std::{ffi::OsString, io, os::windows::ffi::OsStringExt, path::PathBuf, ptr::
 use windows_sys::Win32::{
     System::Com::CoTaskMemFree,
     UI::Shell::{
-        FOLDERID_LocalAppData, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86,
-        SHGetKnownFolderPath,
+        FOLDERID_LocalAppData, FOLDERID_ProgramData, FOLDERID_ProgramFiles,
+        FOLDERID_ProgramFilesX86, SHGetKnownFolderPath,
     },
 };
 
 pub fn product_data() -> io::Result<PathBuf> {
     Ok(known_folder(&FOLDERID_LocalAppData)?.join("LegionRust"))
+}
+
+pub fn machine_data() -> io::Result<PathBuf> {
+    Ok(known_folder(&FOLDERID_ProgramData)?.join("LegionRust"))
 }
 
 pub fn install_agent() -> io::Result<PathBuf> {

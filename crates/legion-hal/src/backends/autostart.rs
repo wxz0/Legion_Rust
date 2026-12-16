@@ -25,6 +25,43 @@ pub fn set(exe: &Path, enabled: bool) -> Result<bool, HalError> {
     operation(exe, Some(enabled))
 }
 
+pub fn pause_installed_task() -> Result<Option<bool>, HalError> {
+    maintain_task(|_, task| {
+        let enabled = logon_enabled(task)?;
+        unsafe { task.SetEnabled(VARIANT_FALSE).map_err(map)? };
+        Ok(enabled)
+    })
+}
+
+pub fn resume_installed_task() -> Result<(), HalError> {
+    maintain_task(|_, task| unsafe { task.SetEnabled(VARIANT_TRUE).map_err(map) }).map(|_| ())
+}
+
+pub fn remove_installed_task() -> Result<(), HalError> {
+    maintain_task(|folder, _| unsafe { folder.DeleteTask(&BSTR::from(TASK), 0).map_err(map) })
+        .map(|_| ())
+}
+
+fn maintain_task<T>(
+    action: impl FnOnce(&ITaskFolder, &IRegisteredTask) -> Result<T, HalError>,
+) -> Result<Option<T>, HalError> {
+    let installed =
+        super::app_data::install_agent().map_err(|error| HalError::Backend(error.to_string()))?;
+    let sid = user_sid()?;
+    let (_apartment, service) = connect()?;
+    let Some(folder) = optional(unsafe { service.GetFolder(&BSTR::from(FOLDER)) })? else {
+        return Ok(None);
+    };
+    let Some(task) = optional(unsafe { folder.GetTask(&BSTR::from(TASK)) })? else {
+        return Ok(None);
+    };
+    ensure_owned(&task, &marker(&sid))?;
+    if !matches_path(&task, &installed)? {
+        return Err(HalError::Conflict);
+    }
+    action(&folder, &task).map(Some)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DemandStart {
     Missing,
@@ -94,6 +131,21 @@ fn connect() -> Result<(Apartment, ITaskService), HalError> {
 /// Read-only preflight for Settings. Enabling repeats the same checks at write time.
 pub fn enable_blocker(exe: &Path) -> Option<AgentAutostartBlocker> {
     check_enable(exe).err().map(|(blocker, _)| blocker)
+}
+
+pub fn require_protected_install_dir() -> Result<(), HalError> {
+    let exe =
+        super::app_data::install_agent().map_err(|error| HalError::Backend(error.to_string()))?;
+    let product = exe.parent().ok_or(HalError::Unsupported)?;
+    let directory = match product.symlink_metadata() {
+        Ok(metadata) if metadata.is_dir() => product,
+        Ok(_) => return Err(HalError::Conflict),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            product.parent().ok_or(HalError::Unsupported)?
+        }
+        Err(error) => return Err(HalError::Backend(error.to_string())),
+    };
+    ensure_protected(directory)
 }
 
 fn check_enable(exe: &Path) -> Result<(), (AgentAutostartBlocker, HalError)> {

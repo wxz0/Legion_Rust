@@ -26,7 +26,10 @@ use windows_sys::Win32::{
         FILE_APPEND_DATA, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
         SECURITY_IDENTIFICATION,
     },
-    System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken},
+    System::{
+        Pipes::GetNamedPipeServerProcessId,
+        Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken},
+    },
 };
 
 use crate::CONNECTION_LIMIT;
@@ -39,6 +42,7 @@ pub struct Endpoint {
     path: String,
     logon_sid: String,
     mock: bool,
+    server_pid: Option<u32>,
 }
 
 impl Endpoint {
@@ -68,7 +72,12 @@ impl Endpoint {
             path,
             logon_sid,
             mock,
+            server_pid: None,
         })
+    }
+
+    pub fn expect_server_pid(&mut self, pid: u32) {
+        self.server_pid = Some(pid);
     }
 
     pub fn claim_agent(&self) -> io::Result<Option<OwnedHandle>> {
@@ -125,6 +134,18 @@ impl Endpoint {
             .security_qos_flags(SECURITY_IDENTIFICATION)
             .custom_flags(FILE_FLAG_OVERLAPPED)
             .open(&self.path)?;
+        if let Some(expected) = self.server_pid {
+            let mut pid = 0;
+            if unsafe { GetNamedPipeServerProcessId(file.as_raw_handle(), &mut pid) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if pid != expected {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "the pipe belongs to a different Agent process",
+                ));
+            }
+        }
         // The handle is an overlapped pipe in byte mode. Ownership transfers to Tokio.
         unsafe { NamedPipeClient::from_raw_handle(file.into_raw_handle()) }
     }

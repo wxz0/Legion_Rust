@@ -1,4 +1,7 @@
 #[cfg(windows)]
+mod installer;
+
+#[cfg(windows)]
 use legion_common::{
     AdvancedAction, AlwaysOnUsbMode, Color, ConflictSuite, GraphicsMode, InstantBootMode,
     PowerLimit, Snapshot,
@@ -14,6 +17,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some((flag, rest)) if flag == "--mock" => (true, rest),
         _ => (false, args.as_slice()),
     };
+    if let [command, rest @ ..] = args
+        && command == "installer"
+    {
+        if mock {
+            return Err("the installer helper requires the desktop session".into());
+        }
+        let status = installer::run(rest).await?;
+        if status != 0 {
+            std::process::exit(status);
+        }
+        return Ok(());
+    }
     if let [command, dir] = args
         && command == "plugin-validate"
     {

@@ -90,6 +90,16 @@ fn desktop_token() -> io::Result<Option<OwnedHandle>> {
     Ok(Some(shell))
 }
 
+pub fn require_same_account_elevation() -> io::Result<()> {
+    if desktop_token()?.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "setup requires the elevated token of the desktop user",
+        ));
+    }
+    Ok(())
+}
+
 fn limited(kind: TOKEN_TYPE, access: u32) -> io::Result<Option<OwnedHandle>> {
     let Some(shell) = desktop_token()? else {
         return Ok(None);

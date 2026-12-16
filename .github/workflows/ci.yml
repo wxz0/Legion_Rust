@@ -1,0 +1,21 @@
+name: Windows CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - run: cargo +stable fmt --all -- --check
+      - run: cargo +stable clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo +stable test --locked --workspace
+      - name: Compile the Windows installer
+        run: |
+          ./scripts/build.ps1
+          ./scripts/package.ps1 -AppId '9a594707-a53b-4cf9-8f8d-e76e5d018ccc'

@@ -1,0 +1,55 @@
+name: Publish Legion Rust
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag to publish
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: legion-stable-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-2025
+    environment: release
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+      LEGION_RELEASE_PUBLIC_KEY: ${{ vars.LEGION_RELEASE_PUBLIC_KEY }}
+      LEGION_PLUGIN_PUBLIC_KEY: ${{ vars.LEGION_PLUGIN_PUBLIC_KEY }}
+      LEGION_INSTALLER_APP_ID: ${{ vars.LEGION_INSTALLER_APP_ID }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+          persist-credentials: false
+      - name: Check release inputs
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Could not read the Cargo version.' }
+          $version = ($metadata.packages | Where-Object name -eq 'legion-desktop').version
+          if ($env:RELEASE_TAG -cne "v$version" -or $version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Tag does not match the stable Cargo version.' }
+          if (!(Test-Path LICENSE -PathType Leaf)) { throw 'A finalized LICENSE is required.' }
+          if ([guid]::Parse($env:LEGION_INSTALLER_APP_ID) -eq [guid]::Empty) { throw 'A stable, nonempty installer AppId is required.' }
+          if ($env:LEGION_RELEASE_PUBLIC_KEY -notmatch '^[0-9a-fA-F]{64}$' -or
+              $env:LEGION_PLUGIN_PUBLIC_KEY -notmatch '^[0-9a-fA-F]{64}$' -or
+              $env:LEGION_RELEASE_PUBLIC_KEY -eq $env:LEGION_PLUGIN_PUBLIC_KEY) { throw 'Configure two distinct Ed25519 public keys.' }
+      - name: Build and package
+        run: |
+          ./scripts/build.ps1
+          ./scripts/package.ps1 -AppId $env:LEGION_INSTALLER_APP_ID -PublicRelease
+      - name: Sign, verify and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LEGION_RELEASE_SIGNING_KEY: ${{ secrets.LEGION_RELEASE_SIGNING_KEY }}
+        run: ./scripts/release.ps1 -Tag $env:RELEASE_TAG -Repository $env:GITHUB_REPOSITORY -Publish

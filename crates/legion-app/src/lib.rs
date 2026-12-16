@@ -40,6 +40,11 @@ impl Client {
         self.request(Call::Shutdown).await.map(|_| ())
     }
 
+    pub async fn shutdown_process(mut self, pid: u32) -> Result<(), IpcError> {
+        self.endpoint.expect_server_pid(pid);
+        self.shutdown().await
+    }
+
     pub async fn snapshot(&self) -> Result<Snapshot, IpcError> {
         self.request(Call::GetState).await
     }
