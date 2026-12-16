@@ -2,6 +2,8 @@
 
 面向联想拯救者的 Windows 性能控制工具。Agent 保持运行，桌面程序和 CLI 通过本机命名管道连接。工程包含三个可执行程序及十个分层库。
 
+Legion Rust 主仓库代码采用 GPL-3.0-only。参见[许可证全文](LICENSE)和[第三方许可声明](THIRD-PARTY-NOTICES.md)。
+
 ## 使用模拟设备
 
 在两个 Windows 终端里分别运行以下命令。模拟设备的状态保存在 Agent 进程内。
