@@ -1,6 +1,6 @@
 //! Read-only game hints from the interactive user's Windows GameConfigStore.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     io,
     path::Path,
     ptr::{null, null_mut},
@@ -13,7 +13,9 @@ use windows_sys::{
         Foundation::{
             ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS,
         },
-        Storage::FileSystem::GetDriveTypeW,
+        Storage::FileSystem::{
+            GetDriveTypeW, GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+        },
         System::{
             Registry::{
                 HKEY, KEY_READ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegCloseKey, RegEnumKeyExW,
@@ -29,11 +31,13 @@ use windows_sys::{
 use super::interactive_user;
 
 const MAX_ENTRIES: u32 = 4096;
+const MAX_VERSION_INFO_BYTES: u32 = 4 * 1024 * 1024;
 const REFRESH: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub struct GameStoreCache {
     games: Vec<DiscoveredGame>,
+    version_names: HashMap<String, Option<String>>,
     last_attempt: Option<Instant>,
 }
 
@@ -44,7 +48,15 @@ impl GameStoreCache {
 
     /// Throttles failures too. A temporary registry error does not erase a previous good index.
     pub fn refresh(&mut self) -> io::Result<&[DiscoveredGame]> {
-        self.refresh_with(Instant::now(), discover_games)
+        let mut version_names = std::mem::take(&mut self.version_names);
+        let result = self
+            .refresh_with(Instant::now(), || {
+                interactive_user::as_user(|| read_store_with_cache(&mut version_names))?
+            })
+            .map(|_| ());
+        self.version_names = version_names;
+        result?;
+        Ok(&self.games)
     }
 
     pub fn cached(&self) -> &[DiscoveredGame] {
@@ -68,10 +80,13 @@ impl GameStoreCache {
 }
 
 pub fn discover_games() -> io::Result<Vec<DiscoveredGame>> {
-    interactive_user::as_user(read_store)?
+    let mut version_names = HashMap::new();
+    interactive_user::as_user(|| read_store_with_cache(&mut version_names))?
 }
 
-fn read_store() -> io::Result<Vec<DiscoveredGame>> {
+fn read_store_with_cache(
+    version_names: &mut HashMap<String, Option<String>>,
+) -> io::Result<Vec<DiscoveredGame>> {
     let mut raw = null_mut();
     // Unlike the predefined HKCU handle, this resolves the calling thread's impersonated hive.
     status(unsafe { RegOpenCurrentUser(KEY_READ, &mut raw) })?;
@@ -126,18 +141,13 @@ fn read_store() -> io::Result<Vec<DiscoveredGame>> {
             continue;
         }
         let executable = path.rsplit('\\').next().unwrap_or(&path).to_owned();
-        let display_name = entry
-            .string(w!("DisplayName"))
-            .or_else(|| entry.string(w!("TitleId")))
-            .map(|name| {
-                name.trim()
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .take(128)
-                    .collect::<String>()
-            })
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| executable.clone());
+        let display_name = resolve_display_name(
+            entry.string(w!("DisplayName")).as_deref(),
+            &path,
+            &real_path,
+            &executable,
+            version_names,
+        );
         games.entry(path.clone()).or_insert(DiscoveredGame {
             display_name,
             executable,
@@ -145,7 +155,145 @@ fn read_store() -> io::Result<Vec<DiscoveredGame>> {
             source: GameSource::GameConfigStore,
         });
     }
+    version_names.retain(|path, _| games.contains_key(path));
     Ok(games.into_values().collect())
+}
+
+pub fn stem_display_name(full_path: Option<&Path>, executable: &str) -> String {
+    full_path
+        .and_then(|path| path.file_stem())
+        .and_then(|stem| stem.to_str())
+        .and_then(clean_display_name)
+        .unwrap_or_else(|| {
+            executable
+                .strip_suffix(".exe")
+                .or_else(|| executable.strip_suffix(".EXE"))
+                .filter(|stem| !stem.is_empty())
+                .unwrap_or(executable)
+                .to_owned()
+        })
+}
+
+fn resolve_display_name(
+    registry_name: Option<&str>,
+    normalized_path: &str,
+    real_path: &Path,
+    executable: &str,
+    version_names: &mut HashMap<String, Option<String>>,
+) -> String {
+    if let Some(name) = registry_name.and_then(clean_display_name) {
+        return name;
+    }
+    let version_name = version_names
+        .entry(normalized_path.to_owned())
+        .or_insert_with(|| read_exe_display_name(real_path));
+    if let Some(name) = version_name.clone() {
+        return name;
+    }
+    stem_display_name(Some(real_path), executable)
+}
+
+fn clean_display_name(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(128)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed.starts_with('@') || trimmed.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("ms-resource:")
+        || lower.starts_with("todo:")
+        || matches!(
+            lower.as_str(),
+            "unrealengine"
+                | "unreal engine"
+                | "unityplayer"
+                | "unity"
+                | "bootstrappackagedgame"
+                | "application"
+                | "game"
+                | "client"
+                | "launcher"
+                | "executable"
+        )
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn read_exe_display_name(path: &Path) -> Option<String> {
+    let raw = path.to_string_lossy();
+    let plain = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let wide: Vec<u16> = plain.encode_utf16().chain([0]).collect();
+    let mut handle = 0u32;
+    let size = unsafe { GetFileVersionInfoSizeW(wide.as_ptr(), &mut handle) };
+    if size == 0 || size > MAX_VERSION_INFO_BYTES {
+        return None;
+    }
+    let mut buffer = vec![0u8; size as usize];
+    if unsafe { GetFileVersionInfoW(wide.as_ptr(), 0, size, buffer.as_mut_ptr().cast()) } == 0 {
+        return None;
+    }
+    let mut translations = Vec::new();
+    let mut ptr = null_mut();
+    let mut len = 0u32;
+    if unsafe {
+        VerQueryValueW(
+            buffer.as_ptr().cast(),
+            w!("\\VarFileInfo\\Translation"),
+            &mut ptr,
+            &mut len,
+        )
+    } != 0
+        && !ptr.is_null()
+        && len >= 4
+    {
+        let count = (len as usize / 4).min(8);
+        let pairs = unsafe { std::slice::from_raw_parts(ptr as *const [u16; 2], count) };
+        translations.extend_from_slice(pairs);
+    }
+    for fallback in [[0x0409, 0x04B0], [0x0409, 0x04E4]] {
+        if !translations.contains(&fallback) {
+            translations.push(fallback);
+        }
+    }
+    for field in ["FileDescription", "ProductName"] {
+        for &[lang, codepage] in &translations {
+            let query: Vec<u16> = format!("\\StringFileInfo\\{lang:04x}{codepage:04x}\\{field}")
+                .encode_utf16()
+                .chain([0])
+                .collect();
+            let mut value_ptr = null_mut();
+            let mut value_len = 0u32;
+            if unsafe {
+                VerQueryValueW(
+                    buffer.as_ptr().cast(),
+                    query.as_ptr(),
+                    &mut value_ptr,
+                    &mut value_len,
+                )
+            } != 0
+                && !value_ptr.is_null()
+                && value_len > 0
+            {
+                let slice = unsafe {
+                    std::slice::from_raw_parts(value_ptr as *const u16, value_len as usize)
+                };
+                let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+                let text = String::from_utf16_lossy(&slice[..end]);
+                if let Some(name) = clean_display_name(&text) {
+                    return Some(name);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn regular_local_file(path: &str) -> bool {
@@ -332,6 +480,28 @@ mod tests {
                 .refresh_with(now + REFRESH, || Err(io::Error::other("retry immediately")))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn rejects_numeric_or_generic_display_names_and_falls_back_to_original_case_stem() {
+        assert_eq!(clean_display_name("1757939507"), None);
+        assert_eq!(clean_display_name(" 2081130223 "), None);
+        assert_eq!(clean_display_name("@C:\\App\\res.dll,-101"), None);
+        assert_eq!(clean_display_name("ms-resource:AppDisplayName"), None);
+        assert_eq!(clean_display_name("Unreal Engine"), None);
+        assert_eq!(clean_display_name("BootstrapPackagedGame"), None);
+        assert_eq!(
+            clean_display_name("Stardew Valley").as_deref(),
+            Some("Stardew Valley")
+        );
+        assert_eq!(
+            stem_display_name(
+                Some(Path::new(r"D:\Steam\Stardew Valley\Stardew Valley.exe")),
+                "stardew valley.exe"
+            ),
+            "Stardew Valley"
+        );
+        assert_eq!(stem_display_name(None, "justcause3.exe"), "justcause3");
     }
 
     #[test]

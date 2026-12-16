@@ -138,7 +138,10 @@ fn classify(
             .is_some_and(|(windows, path)| game_store::eligible_path(path, windows).is_some())
         && !gpu_excluded(&exe)
     {
-        (GameSource::DiscreteGpu, exe.clone())
+        (
+            GameSource::DiscreteGpu,
+            game_store::stem_display_name(process.full_path.as_deref(), &exe),
+        )
     } else {
         return None;
     };
