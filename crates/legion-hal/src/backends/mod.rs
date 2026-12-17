@@ -16,6 +16,7 @@ mod nvapi;
 pub mod power;
 mod power_setting;
 pub mod processes;
+pub mod protected_data;
 pub mod telemetry;
 pub mod touchpad;
 pub mod uefi;

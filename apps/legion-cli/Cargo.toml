@@ -12,6 +12,9 @@ path = "src/main.rs"
 [target.'cfg(windows)'.dependencies]
 legion-app.workspace = true
 legion-common.workspace = true
+legion-hal.workspace = true
+legion-plugin.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Registry"] }

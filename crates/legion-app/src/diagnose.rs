@@ -107,6 +107,7 @@ mod tests {
     fn excludes_plugin_identifiers_and_contains_report_version() {
         let state = Snapshot {
             mock: true,
+            agent_version: None,
             performance_mode: None,
             performance_modes: Vec::new(),
             battery_conservation: None,

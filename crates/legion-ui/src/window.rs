@@ -2,27 +2,34 @@ use std::{
     cell::{Cell, RefCell},
     ffi::OsString,
     io,
-    os::windows::{ffi::OsStringExt, process::CommandExt},
+    os::windows::{
+        ffi::OsStringExt,
+        io::{FromRawHandle, OwnedHandle},
+        process::CommandExt,
+    },
     path::PathBuf,
-    rc::Rc,
+    rc::{Rc, Weak as RcWeak},
     sync::mpsc as ui_channel,
     thread,
     time::{Duration, Instant},
 };
 
-use legion_app::{ApiError, Client, IpcError, config, diagnose};
+use legion_app::{ApiError, Client, IpcError, config, control_version_mismatch, diagnose};
+use legion_common::plugin_ui::UiActionValue;
 use legion_common::{
     AdvancedAction, AlwaysOnUsbMode, AutomationRule, Color, GraphicsMode, InstantBootMode,
     PerformanceMode, PowerLimit, PowerSetting, SHOW_DASHBOARD_MESSAGE, Snapshot,
 };
+use legion_hal::backends::{app_data, autostart};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::{CloseRequestResponse, ComponentHandle, Model, Timer, TimerMode, Weak};
 use tokio::sync::{mpsc, oneshot, watch};
 use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+    Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, WPARAM},
     Graphics::Dwm::{
         DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
     },
+    System::Threading::CreateMutexW,
     UI::{
         Controls::Dialogs::{
             CommDlgExtendedError, GetSaveFileNameW, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
@@ -30,7 +37,9 @@ use windows_sys::Win32::{
         },
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
-            IsIconic, RegisterWindowMessageW, SIZE_MINIMIZED, WM_NCDESTROY, WM_SIZE,
+            EnumWindows, GetPropW, IsIconic, PostMessageW, RegisterWindowMessageW, RemovePropW,
+            SIZE_MINIMIZED, SW_RESTORE, SetForegroundWindow, SetPropW, ShowWindowAsync,
+            WM_NCDESTROY, WM_SIZE,
         },
     },
 };
@@ -48,6 +57,12 @@ enum Command {
     Advanced(AdvancedAction),
     ReloadPlugins,
     Plugin(String, bool),
+    PluginUiAction {
+        plugin_id: String,
+        view_id: String,
+        control_id: String,
+        value: UiActionValue,
+    },
     Automation(u32, Vec<AutomationRule>),
     Game(GameRequest),
     Overlay(OverlayRequest),
@@ -68,6 +83,62 @@ enum Event {
     GameFinished(Result<GameResponse, IpcError>),
     OverlayFinished(Result<OverlayResponse, IpcError>),
     Disconnected,
+    AgentStartup(String),
+}
+
+const VISUAL_BUSY_DELAY: Duration = Duration::from_millis(180);
+
+#[derive(Default)]
+struct CommandGate {
+    in_flight: Cell<bool>,
+    seq: Cell<u64>,
+}
+
+impl CommandGate {
+    fn is_busy(&self) -> bool {
+        self.in_flight.get()
+    }
+
+    fn start(self: &Rc<Self>, window: &AppWindow) {
+        self.in_flight.set(true);
+        let seq = self.seq.get().wrapping_add(1);
+        self.seq.set(seq);
+        let gate = Rc::downgrade(self);
+        let view = window.as_weak();
+        Timer::single_shot(VISUAL_BUSY_DELAY, move || {
+            if let (Some(gate), Some(window)) = (gate.upgrade(), view.upgrade())
+                && gate.in_flight.get()
+                && gate.seq.get() == seq
+            {
+                window.global::<Device>().set_busy(true);
+            }
+        });
+    }
+
+    fn finish(&self, device: &Device) {
+        self.in_flight.set(false);
+        self.seq.set(self.seq.get().wrapping_add(1));
+        if device.get_busy() {
+            device.set_busy(false);
+        }
+    }
+}
+
+thread_local! {
+    static ACTIVE_DRAIN: RefCell<Option<RcWeak<dyn Fn()>>> = const { RefCell::new(None) };
+}
+
+fn send_event(events: &ui_channel::Sender<Event>, event: Event) {
+    if events.send(event).is_ok() {
+        let _ = slint::invoke_from_event_loop(|| {
+            ACTIVE_DRAIN.with(|active| {
+                let drain = active.borrow().as_ref().and_then(RcWeak::upgrade);
+                if let Some(drain) = drain {
+                    drain();
+                }
+            });
+        });
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -97,6 +168,10 @@ pub fn run(mock: bool) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(_instance) = acquire_instance()? else {
+        activate_existing();
+        return Ok(());
+    };
     slint::BackendSelector::new()
         .backend_name("winit".into())
         .renderer_name("software".into())
@@ -111,7 +186,7 @@ pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::
     }
     let state = Rc::new(RefCell::new(ViewState::default()));
 
-    let client = Client::new(mock)?;
+    let client = Client::for_desktop(mock)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -126,6 +201,7 @@ pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::
                 tokio::select! {
                     () = observe(&client, &events, activity) => {},
                     () = apply_commands(&client, &events, incoming) => {},
+                    () = start_installed_agent(&client, &events, mock) => unreachable!(),
                     _ = stop => {},
                 }
             });
@@ -141,10 +217,12 @@ pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::
         overlay_commands.try_send(Command::Overlay(request)).is_ok()
     });
     let overlay_reads = commands.clone();
-    bind_commands(&window, commands, &state);
+    let command_gate = Rc::new(CommandGate::default());
+    bind_commands(&window, commands, &state, &command_gate);
     bind_preferences(&window, &state);
     crate::editor::bind(&window, &state);
     crate::presets::bind(&window, &state);
+    let releases = crate::release_controls::bind(&window, mock);
     let close_demand = demand.clone();
     window.window().on_close_requested(move || {
         close_demand.send_replace(Demand::Dormant);
@@ -158,10 +236,105 @@ pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::
     let minimized = Rc::new(Cell::new(false));
     let mut native_events = None;
 
+    let restore_settings_on_disconnect = Rc::new(Cell::new(settings));
+    let drain_events: Rc<dyn Fn()> = {
+        let view = window.as_weak();
+        let refresh_state = state.clone();
+        let gate = command_gate.clone();
+        let restore_settings = restore_settings_on_disconnect.clone();
+        Rc::new(move || {
+            let Some(window) = view.upgrade() else { return };
+            let Ok(mut state) = refresh_state.try_borrow_mut() else {
+                return;
+            };
+            let device = window.global::<Device>();
+            for update in updates.try_iter() {
+                match update {
+                    Event::Snapshot(snapshot) => {
+                        if !device.get_agent_startup_notice().is_empty() {
+                            device.set_agent_startup_notice("".into());
+                        }
+                        let mismatch = control_version_mismatch(&snapshot);
+                        let warning = if mismatch {
+                            format!(
+                                "界面 {} 与后台 {} 版本不一致，控制已停用。请修复安装并重启。",
+                                env!("CARGO_PKG_VERSION"),
+                                snapshot.agent_version.as_deref().unwrap_or("版本未知")
+                            )
+                        } else {
+                            String::new()
+                        };
+                        if device.get_agent_version_warning() != warning.as_str() {
+                            device.set_agent_version_warning(warning.into());
+                        }
+                        state.update(&window, *snapshot);
+                    }
+                    Event::CommandFinished { result, automation } => {
+                        gate.finish(&device);
+                        match result {
+                            Ok(snapshot) => {
+                                if automation && let Some(extensions) = &snapshot.extensions {
+                                    state.editor.accept(&window, extensions);
+                                    device.set_notice("规则已应用到 Agent。".into());
+                                }
+                                state.update(&window, *snapshot);
+                            }
+                            Err(error) => device.set_error(error.into()),
+                        }
+                    }
+                    Event::GameFinished(result) => {
+                        let ViewState {
+                            game_editor,
+                            latest,
+                            ..
+                        } = &mut *state;
+                        if let Some(snapshot) = game_editor.finish(
+                            &device,
+                            latest
+                                .as_ref()
+                                .and_then(|state| state.advanced.custom_power.as_ref()),
+                            result,
+                        ) {
+                            state.update(&window, *snapshot);
+                        }
+                    }
+                    Event::OverlayFinished(result) => {
+                        if let Some(snapshot) = state.overlay_editor.finish(&device, result) {
+                            state.update(&window, *snapshot);
+                        }
+                    }
+                    Event::Disconnected => {
+                        gate.finish(&device);
+                        state.game_editor.disconnect();
+                        state.overlay_editor.observe(&device, None);
+                        show_game_status(&device, None);
+                        crate::bindings::clear_plugin_ui(&device);
+                        if device.get_connected() {
+                            show_dashboard(&device, Default::default());
+                            if restore_settings.get() {
+                                device.set_page(Page::Settings);
+                            }
+                        }
+                        device.set_connected(false);
+                        device.set_writable(false);
+                        device.set_agent_version_warning("".into());
+                    }
+                    Event::AgentStartup(notice) if !device.get_connected() => {
+                        device.set_agent_startup_notice(notice.into());
+                    }
+                    Event::AgentStartup(_) => {}
+                }
+            }
+        })
+    };
+    ACTIVE_DRAIN.with(|active| {
+        *active.borrow_mut() = Some(Rc::downgrade(&drain_events));
+    });
+
     let view = window.as_weak();
     let timer = Timer::default();
     let refresh_state = state.clone();
-    let mut restore_settings_on_disconnect = settings;
+    let drain_on_tick = drain_events.clone();
     let mut last_theme = None;
     let mut preference = -1;
     let mut next_theme_check = Instant::now();
@@ -181,7 +354,7 @@ pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::
             .is_some_and(|events| events.event_data.dashboard_requested.replace(false))
         {
             device.set_page(Page::Dashboard);
-            restore_settings_on_disconnect = false;
+            restore_settings_on_disconnect.set(false);
         }
         let active = if minimized.get()
             || native_handle.is_some_and(|handle| unsafe { IsIconic(handle) } != 0)
@@ -194,70 +367,21 @@ pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::
                 device.get_overlay_detail(),
             )
         };
+        releases.poll(&window);
         demand.send_if_modified(|value| {
             let changed = *value != active;
             *value = active;
             changed
         });
-        let mut state = refresh_state.borrow_mut();
-        for update in updates.try_iter() {
-            match update {
-                Event::Snapshot(snapshot) => state.update(&window, *snapshot),
-                Event::CommandFinished { result, automation } => {
-                    device.set_busy(false);
-                    match result {
-                        Ok(snapshot) => {
-                            if automation && let Some(extensions) = &snapshot.extensions {
-                                state.editor.accept(&window, extensions);
-                                device.set_notice("规则已应用到 Agent。".into());
-                            }
-                            state.update(&window, *snapshot);
-                        }
-                        Err(error) => device.set_error(error.into()),
-                    }
-                }
-                Event::GameFinished(result) => {
-                    let ViewState {
-                        game_editor,
-                        latest,
-                        ..
-                    } = &mut *state;
-                    if let Some(snapshot) = game_editor.finish(
-                        &device,
-                        latest
-                            .as_ref()
-                            .and_then(|state| state.advanced.custom_power.as_ref()),
-                        result,
-                    ) {
-                        state.update(&window, *snapshot);
-                    }
-                }
-                Event::OverlayFinished(result) => {
-                    if let Some(snapshot) = state.overlay_editor.finish(&device, result) {
-                        state.update(&window, *snapshot);
-                    }
-                }
-                Event::Disconnected => {
-                    state.game_editor.disconnect();
-                    state.overlay_editor.observe(&device, None);
-                    show_game_status(&device, None);
-                    if device.get_connected() {
-                        show_dashboard(&device, Default::default());
-                        if restore_settings_on_disconnect {
-                            device.set_page(Page::Settings);
-                        }
-                    }
-                    device.set_connected(false);
-                    device.set_writable(false);
-                }
-            }
+        drain_on_tick();
+        if let Ok(mut state) = refresh_state.try_borrow_mut() {
+            game::refresh(&mut state, &device, active == Demand::Game, |request| {
+                game_reads.try_send(Command::Game(request)).is_ok()
+            });
+            overlay::refresh(&mut state, &device, active == Demand::Overlay, |request| {
+                overlay_reads.try_send(Command::Overlay(request)).is_ok()
+            });
         }
-        game::refresh(&mut state, &device, active == Demand::Game, |request| {
-            game_reads.try_send(Command::Game(request)).is_ok()
-        });
-        overlay::refresh(&mut state, &device, active == Demand::Overlay, |request| {
-            overlay_reads.try_send(Command::Overlay(request)).is_ok()
-        });
         let mode = device.get_theme_mode();
         if mode != preference
             || (mode == 0 && Instant::now() >= next_theme_check)
@@ -270,6 +394,10 @@ pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::
     });
 
     let result = window.run();
+    ACTIVE_DRAIN.with(|active| {
+        *active.borrow_mut() = None;
+    });
+    drop(drain_events);
     timer.stop();
     drop(timer);
     let _ = shutdown.send(());
@@ -278,6 +406,101 @@ pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::
         .map_err(|_| io::Error::other("desktop IPC worker stopped unexpectedly"))?;
     result?;
     Ok(())
+}
+
+async fn start_installed_agent(client: &Client, events: &ui_channel::Sender<Event>, mock: bool) {
+    if !mock && is_installed_ui() {
+        let connected = tokio::time::timeout(Duration::from_millis(400), client.snapshot()).await;
+        if !matches!(connected, Ok(Ok(_))) {
+            let post = |notice: &str| {
+                send_event(events, Event::AgentStartup(notice.into()));
+            };
+            post("正在启动后台 Agent…");
+            let launch = async {
+                match tokio::task::spawn_blocking(|| autostart::demand_start(true)).await {
+                    Ok(Ok(autostart::DemandStart::Requested)) => {}
+                    _ => return Err("无法使用后台启动任务。请修复安装后重试。"),
+                }
+                loop {
+                    let result =
+                        tokio::time::timeout(Duration::from_millis(500), client.snapshot()).await;
+                    if let Ok(Ok(snapshot)) = result {
+                        send_event(events, Event::Snapshot(Box::new(snapshot)));
+                        return Ok(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+            };
+            match tokio::time::timeout(Duration::from_secs(10), launch).await {
+                Ok(Ok(())) => {}
+                Ok(Err(message)) => post(message),
+                Err(_) => post("后台 Agent 启动超时。请修复安装后重试。"),
+            }
+        }
+    }
+    // The IPC worker stays active for its other futures until the UI closes.
+    std::future::pending().await
+}
+
+fn is_installed_ui() -> bool {
+    let Ok(running) = std::env::current_exe() else {
+        return false;
+    };
+    app_data::install_agent().is_ok_and(|agent| {
+        running
+            .as_os_str()
+            .eq_ignore_ascii_case(agent.with_file_name("LegionUI.exe").as_os_str())
+    })
+}
+
+const WINDOW_PROPERTY: windows_sys::core::PCWSTR = windows_sys::w!("LegionRust.PrimaryUI");
+
+fn acquire_instance() -> io::Result<Option<OwnedHandle>> {
+    let name = windows_sys::w!(r"Local\LegionRust.UI");
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name) };
+    let error = unsafe { GetLastError() };
+    if handle.is_null() {
+        return Err(io::Error::from_raw_os_error(error as i32));
+    }
+    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+    Ok((error != ERROR_ALREADY_EXISTS).then_some(handle))
+}
+
+fn dashboard_message() -> u32 {
+    let name: Vec<_> = SHOW_DASHBOARD_MESSAGE.encode_utf16().chain([0]).collect();
+    unsafe { RegisterWindowMessageW(name.as_ptr()) }
+}
+
+fn activate_existing() {
+    unsafe extern "system" fn find(hwnd: HWND, data: LPARAM) -> i32 {
+        if unsafe { GetPropW(hwnd, WINDOW_PROPERTY) }.is_null() {
+            return 1;
+        }
+        unsafe { *(data as *mut HWND) = hwnd };
+        0
+    }
+    let wait = Instant::now() + Duration::from_secs(3);
+    let message = dashboard_message();
+    if message == 0 {
+        return;
+    }
+    loop {
+        let mut hwnd: HWND = std::ptr::null_mut();
+        unsafe { EnumWindows(Some(find), (&raw mut hwnd) as LPARAM) };
+        if !hwnd.is_null() && unsafe { PostMessageW(hwnd, message, 0, 0) } != 0 {
+            unsafe {
+                if IsIconic(hwnd) != 0 {
+                    ShowWindowAsync(hwnd, SW_RESTORE);
+                }
+                SetForegroundWindow(hwnd);
+            }
+            return;
+        }
+        if Instant::now() >= wait {
+            return;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn fan_draft(device: &Device) -> Option<[u16; 10]> {
@@ -291,8 +514,16 @@ fn fan_draft(device: &Device) -> Option<[u16; 10]> {
         .ok()
 }
 
-fn bind_commands(window: &AppWindow, queue: mpsc::Sender<Command>, state: &Rc<RefCell<ViewState>>) {
+fn bind_commands(
+    window: &AppWindow,
+    queue: mpsc::Sender<Command>,
+    state: &Rc<RefCell<ViewState>>,
+    gate: &Rc<CommandGate>,
+) {
     let device = window.global::<Device>();
+    let submitter = |window: &AppWindow, queue: mpsc::Sender<Command>| {
+        submitter_with_gate(window.as_weak(), queue, gate.clone())
+    };
     let send = submitter(window, queue.clone());
     device.on_set_mode(move |index| match index {
         0 => send(Command::Mode(PerformanceMode::Quiet)),
@@ -470,6 +701,50 @@ fn bind_commands(window: &AppWindow, queue: mpsc::Sender<Command>, state: &Rc<Re
     device.on_reload_plugins(move || send(Command::ReloadPlugins));
     let send = submitter(window, queue.clone());
     device.on_toggle_plugin(move |id, enabled| send(Command::Plugin(id.into(), enabled)));
+    let view = window.as_weak();
+    let data = state.clone();
+    device.on_select_plugin_view(move |plugin_id, view_id| {
+        if let Some(window) = view.upgrade() {
+            data.borrow()
+                .open_plugin_view(&window, &plugin_id, &view_id);
+        }
+    });
+    let send = submitter(window, queue.clone());
+    device.on_plugin_ui_toggle(move |plugin_id, view_id, control_id, value| {
+        send(Command::PluginUiAction {
+            plugin_id: plugin_id.into(),
+            view_id: view_id.into(),
+            control_id: control_id.into(),
+            value: UiActionValue::Bool(value),
+        });
+    });
+    let send = submitter(window, queue.clone());
+    device.on_plugin_ui_select(move |plugin_id, view_id, control_id, value| {
+        send(Command::PluginUiAction {
+            plugin_id: plugin_id.into(),
+            view_id: view_id.into(),
+            control_id: control_id.into(),
+            value: UiActionValue::String(value.into()),
+        });
+    });
+    let send = submitter(window, queue.clone());
+    device.on_plugin_ui_slider(move |plugin_id, view_id, control_id, value| {
+        send(Command::PluginUiAction {
+            plugin_id: plugin_id.into(),
+            view_id: view_id.into(),
+            control_id: control_id.into(),
+            value: UiActionValue::Int(value),
+        });
+    });
+    let send = submitter(window, queue.clone());
+    device.on_plugin_ui_button(move |plugin_id, view_id, control_id| {
+        send(Command::PluginUiAction {
+            plugin_id: plugin_id.into(),
+            view_id: view_id.into(),
+            control_id: control_id.into(),
+            value: UiActionValue::Trigger,
+        });
+    });
     let send = submitter(window, queue.clone());
     let view = window.as_weak();
     let data = state.clone();
@@ -539,15 +814,26 @@ fn parse_color(input: &str) -> Option<Color> {
     Some(Color { red, green, blue })
 }
 
-fn submitter(window: &AppWindow, queue: mpsc::Sender<Command>) -> impl Fn(Command) + 'static {
-    let view = window.as_weak();
+fn submitter_with_gate(
+    view: Weak<AppWindow>,
+    queue: mpsc::Sender<Command>,
+    gate: Rc<CommandGate>,
+) -> impl Fn(Command) + 'static {
     move |command| {
         if let Some(window) = view.upgrade() {
             let device = window.global::<Device>();
-            if device.get_connected() && !device.get_busy() && queue.try_send(command).is_ok() {
-                device.set_busy(true);
-                device.set_error("".into());
-                device.set_notice("".into());
+            if device.get_connected()
+                && !gate.is_busy()
+                && !device.get_busy()
+                && queue.try_send(command).is_ok()
+            {
+                gate.start(&window);
+                if !device.get_error().is_empty() {
+                    device.set_error("".into());
+                }
+                if !device.get_notice().is_empty() {
+                    device.set_notice("".into());
+                }
             }
         }
     }
@@ -675,9 +961,9 @@ async fn observe_while(client: &Client, events: &ui_channel::Sender<Event>, dema
             };
             match result {
                 Ok((snapshot, mut subscription)) => {
-                    let _ = events.send(Event::Snapshot(Box::new(snapshot)));
+                    send_event(events, Event::Snapshot(Box::new(snapshot)));
                     while let Ok(snapshot) = subscription.next().await {
-                        let _ = events.send(Event::Snapshot(Box::new(snapshot)));
+                        send_event(events, Event::Snapshot(Box::new(snapshot)));
                     }
                 }
                 Err(_) if demand == Demand::Passive => {
@@ -687,7 +973,7 @@ async fn observe_while(client: &Client, events: &ui_channel::Sender<Event>, dema
                 }
                 Err(_) => {}
             }
-            let _ = events.send(Event::Disconnected);
+            send_event(events, Event::Disconnected);
             tokio::time::sleep(Duration::from_secs(1)).await;
         },
     }
@@ -697,7 +983,7 @@ fn send_snapshot<E>(events: &ui_channel::Sender<Event>, result: Result<Snapshot,
     let event = result.map_or(Event::Disconnected, |state| {
         Event::Snapshot(Box::new(state))
     });
-    let _ = events.send(event);
+    send_event(events, event);
 }
 
 async fn apply_commands(
@@ -708,11 +994,17 @@ async fn apply_commands(
     while let Some(command) = queue.recv().await {
         let command = match command {
             Command::Game(request) => {
-                let _ = events.send(Event::GameFinished(game::run(client, request).await));
+                send_event(
+                    events,
+                    Event::GameFinished(game::run(client, request).await),
+                );
                 continue;
             }
             Command::Overlay(request) => {
-                let _ = events.send(Event::OverlayFinished(overlay::run(client, request).await));
+                send_event(
+                    events,
+                    Event::OverlayFinished(overlay::run(client, request).await),
+                );
                 continue;
             }
             command => command,
@@ -725,6 +1017,16 @@ async fn apply_commands(
             Command::Advanced(action) => client.apply(action).await,
             Command::ReloadPlugins => client.reload_plugins().await,
             Command::Plugin(id, enabled) => client.set_plugin_enabled(id, enabled).await,
+            Command::PluginUiAction {
+                plugin_id,
+                view_id,
+                control_id,
+                value,
+            } => {
+                client
+                    .plugin_ui_action(plugin_id, view_id, control_id, value)
+                    .await
+            }
             Command::Automation(revision, rules) => {
                 client.replace_automation(revision, rules).await
             }
@@ -752,10 +1054,13 @@ async fn apply_commands(
             Command::AgentAutostart(enabled) => client.set_agent_autostart(enabled).await,
             Command::ManageLenovoStartup(pause) => client.manage_lenovo_startup(pause).await,
         };
-        let _ = events.send(Event::CommandFinished {
-            result: result.map(Box::new).map_err(command_error),
-            automation,
-        });
+        send_event(
+            events,
+            Event::CommandFinished {
+                result: result.map(Box::new).map_err(command_error),
+                automation,
+            },
+        );
     }
 }
 
@@ -772,6 +1077,10 @@ pub(crate) fn command_error(error: IpcError) -> String {
         IpcError::Api(ApiError::NoActiveGame) => "未检测到运行中的游戏，未执行内存清理。",
         IpcError::Api(ApiError::AutomationChanged) => "规则已在其他窗口更改，请撤销修改后重试。",
         IpcError::Api(ApiError::OverlayChanged) => "悬浮监控配置已在其他窗口更改。",
+        IpcError::Api(ApiError::PluginSettingsChanged) => "插件授权已在其他窗口更改，请重新读取。",
+        IpcError::Api(ApiError::PluginFingerprintMismatch) => {
+            "本地插件文件与批准的 SHA-256 指纹不匹配。"
+        }
         IpcError::Timeout => "等待 Agent 响应超时。",
         IpcError::UnexpectedResponse => "Agent 返回了无法识别的响应。",
         IpcError::Io(error) => return format!("无法连接 Agent（{error}）"),
@@ -779,7 +1088,7 @@ pub(crate) fn command_error(error: IpcError) -> String {
     .into()
 }
 
-fn hwnd(window: &AppWindow) -> Option<HWND> {
+pub(crate) fn hwnd(window: &AppWindow) -> Option<HWND> {
     let handle = window.window().window_handle();
     match handle.window_handle().ok()?.as_raw() {
         RawWindowHandle::Win32(handle) => Some(handle.hwnd.get() as HWND),
@@ -805,17 +1114,21 @@ impl NativeEvents {
         demand: watch::Sender<Demand>,
         minimized: Rc<Cell<bool>>,
     ) -> Option<Self> {
-        let name: Vec<u16> = SHOW_DASHBOARD_MESSAGE.encode_utf16().chain([0]).collect();
         let data = Box::new(NativeEventData {
             demand,
             minimized,
-            show_dashboard_message: unsafe { RegisterWindowMessageW(name.as_ptr()) },
+            show_dashboard_message: dashboard_message(),
             dashboard_requested: Cell::new(false),
         });
         let address = (&*data as *const NativeEventData) as usize;
         // The subclass runs on Slint's window thread and borrows these fields until removal.
         let installed = unsafe { SetWindowSubclass(handle, Some(window_event), 1, address) };
-        (installed != 0).then_some(Self {
+        if installed == 0 {
+            return None;
+        }
+        let marker = std::ptr::dangling_mut::<core::ffi::c_void>();
+        unsafe { SetPropW(handle, WINDOW_PROPERTY, marker) };
+        Some(Self {
             handle,
             event_data: data,
         })
@@ -825,7 +1138,10 @@ impl NativeEvents {
 impl Drop for NativeEvents {
     fn drop(&mut self) {
         // Unregister before releasing the callback data. A destroyed HWND was already unregistered.
-        unsafe { RemoveWindowSubclass(self.handle, Some(window_event), 1) };
+        unsafe {
+            RemovePropW(self.handle, WINDOW_PROPERTY);
+            RemoveWindowSubclass(self.handle, Some(window_event), 1);
+        }
     }
 }
 
@@ -851,7 +1167,10 @@ unsafe extern "system" fn window_event(
         }
     }
     if message == WM_NCDESTROY {
-        unsafe { RemoveWindowSubclass(hwnd, Some(window_event), id) };
+        unsafe {
+            RemovePropW(hwnd, WINDOW_PROPERTY);
+            RemoveWindowSubclass(hwnd, Some(window_event), id);
+        }
     }
     unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
 }
@@ -950,6 +1269,7 @@ mod battery_subscription_tests {
         assert!(page_demand(Page::Automation, true, true) == Demand::Overlay);
         assert!(page_demand(Page::Automation, true, false) == Demand::Game);
         assert!(page_demand(Page::Automation, false, true) == Demand::State);
+        assert!(page_demand(Page::PluginView, false, false) == Demand::State);
         assert!(page_demand(Page::Dashboard, true, true) == Demand::Dashboard);
     }
 

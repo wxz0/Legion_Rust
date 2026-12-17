@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<game manifestVersion="2.1">
+  <contentIDs>
+    <contentID>123456</contentID>
+  </contentIDs>
+  <localeInfo locale="en_US">
+    <title>Example EA Game</title>
+  </localeInfo>
+  <executable>
+    <filePath>[INSTALLDIR]\Bin\ExampleEA.exe</filePath>
+  </executable>
+</game>

@@ -30,6 +30,11 @@ impl Host {
                         paused_by_us: false,
                     },
                     LenovoStartupItem {
+                        label: "模拟 · LZService（Windows 服务）".into(),
+                        enabled: true,
+                        paused_by_us: false,
+                    },
+                    LenovoStartupItem {
                         label: "模拟 · 已停用的联想自启项".into(),
                         enabled: false,
                         paused_by_us: false,

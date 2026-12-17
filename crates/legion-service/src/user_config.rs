@@ -74,11 +74,9 @@ pub(crate) fn as_user<T, E: From<io::Error>>(
     action: impl FnOnce(&Path) -> Result<T, E>,
 ) -> Result<T, E> {
     use legion_hal::backends::{app_data, interactive_user};
-    interactive_user::as_user(|| {
-        let dir = match mock_dir {
-            Some(dir) => dir.to_path_buf(),
-            None => app_data::product_data()?,
-        };
-        action(&dir.join(name))
-    })?
+    // An explicitly isolated mock uses the test runner's own directory and identity.
+    if let Some(dir) = mock_dir {
+        return action(&dir.join(name));
+    }
+    interactive_user::as_user(|| action(&app_data::product_data()?.join(name)))?
 }

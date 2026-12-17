@@ -4,6 +4,7 @@ use std::io;
 use legion_common::game_scheduler::{
     DiscoveredGame, GameMatchTarget, GameSchedulerConfig, GameSource,
 };
+use legion_common::plugin_discovery::{Candidate, ScanResult};
 use legion_hal::backends::{
     game_store::{self, GameStoreCache},
     gpu,
@@ -27,42 +28,8 @@ impl GameDetector {
         self.store.invalidate();
     }
 
-    pub fn discover_games(&mut self, include_steam: bool) -> io::Result<Vec<DiscoveredGame>> {
-        let windows = self.store.refresh();
-        if !include_steam {
-            return windows.map(<[DiscoveredGame]>::to_vec);
-        }
-        let mut games = match game_store::discover_steam_games() {
-            Ok(games) => games,
-            Err(error) => {
-                tracing::debug!(%error, "Steam game catalog unavailable");
-                return windows.map(<[DiscoveredGame]>::to_vec);
-            }
-        };
-        let windows = match windows {
-            Ok(windows) => windows,
-            Err(error) if games.is_empty() => return Err(error),
-            Err(error) => {
-                tracing::debug!(%error, "Windows game catalog unavailable");
-                return Ok(games);
-            }
-        };
-        let steam_paths: std::collections::HashSet<_> = games
-            .iter()
-            .filter_map(|game| game.full_path.clone())
-            .collect();
-        games.extend(
-            windows
-                .iter()
-                .filter(|game| {
-                    !game
-                        .full_path
-                        .as_ref()
-                        .is_some_and(|path| steam_paths.contains(path))
-                })
-                .cloned(),
-        );
-        Ok(games)
+    pub fn discover_games(&mut self) -> io::Result<Vec<DiscoveredGame>> {
+        self.store.refresh().map(<[DiscoveredGame]>::to_vec)
     }
 
     /// This is a blocking, read-only pass. Run it from the caller's blocking worker.
@@ -130,6 +97,64 @@ impl GameDetector {
             foreground_pid,
         })
     }
+}
+
+pub fn merge_discovery(
+    windows: Vec<DiscoveredGame>,
+    mut scan: ScanResult,
+    max_bytes: usize,
+) -> ScanResult {
+    let mut seen = std::collections::HashMap::new();
+    let candidates =
+        std::mem::take(&mut scan.candidates)
+            .into_iter()
+            .chain(windows.into_iter().map(|game| Candidate {
+                game,
+                plugin_id: None,
+                platform_id: None,
+                additional_sources: Vec::new(),
+            }));
+    let mut unique: Vec<Candidate> = Vec::new();
+    for candidate in candidates {
+        if let Some(path) = candidate
+            .game
+            .full_path
+            .as_deref()
+            .and_then(game_store::normalize_process_path)
+        {
+            let index = *seen.entry(path).or_insert(unique.len());
+            if let Some(existing) = unique.get_mut(index) {
+                let source = candidate.game.source;
+                if existing.game.source != source && !existing.additional_sources.contains(&source)
+                {
+                    existing.additional_sources.push(source);
+                }
+                continue;
+            }
+        }
+        unique.push(candidate);
+    }
+    let mut available = max_bytes.saturating_sub(512);
+    let truncated = &mut scan.truncated;
+    let mut reserve = |size: Option<usize>| {
+        if let Some(cost) = size.and_then(|bytes| bytes.checked_add(1))
+            && cost <= available
+        {
+            available -= cost;
+            return true;
+        }
+        *truncated = true;
+        false
+    };
+    scan.pending_paths
+        .retain(|value| reserve(serde_json::to_vec(value).ok().map(|data| data.len())));
+    scan.errors
+        .retain(|value| reserve(serde_json::to_vec(value).ok().map(|data| data.len())));
+    scan.candidates = unique
+        .into_iter()
+        .filter(|candidate| reserve(serde_json::to_vec(candidate).ok().map(|data| data.len())))
+        .collect();
+    scan
 }
 
 fn classify(
@@ -220,6 +245,46 @@ fn gpu_excluded(exe: &str) -> bool {
 mod tests {
     use super::*;
     use legion_common::game_scheduler::{GameProfile, GameProfileOverride};
+
+    #[test]
+    fn discovery_merges_sources_for_one_executable_and_keeps_distinct_choices() {
+        let game = |path: &str, source| DiscoveredGame {
+            display_name: "Example".into(),
+            executable: path.rsplit(['/', '\\']).next().unwrap().into(),
+            full_path: Some(path.into()),
+            source,
+        };
+        let candidate = |path, source| Candidate {
+            game: game(path, source),
+            plugin_id: Some("game-library-scanner".into()),
+            platform_id: None,
+            additional_sources: Vec::new(),
+        };
+        let scan = ScanResult {
+            candidates: vec![
+                candidate(r"D:\Games\Example\Game.exe", GameSource::Epic),
+                candidate("d:/games/example/game.exe", GameSource::Ubisoft),
+                candidate(r"D:\Games\Example\GameDX12.exe", GameSource::Ubisoft),
+            ],
+            ..ScanResult::default()
+        };
+        let result = merge_discovery(
+            vec![game(
+                r"D:\GAMES\Example\game.exe",
+                GameSource::GameConfigStore,
+            )],
+            scan,
+            4096,
+        );
+        assert!(!result.truncated);
+        assert_eq!(result.candidates.len(), 2);
+        assert_eq!(result.candidates[0].game.source, GameSource::Epic);
+        assert_eq!(
+            result.candidates[0].additional_sources,
+            [GameSource::Ubisoft, GameSource::GameConfigStore]
+        );
+        assert_eq!(result.candidates[1].game.executable, "GameDX12.exe");
+    }
 
     fn process(name: &str, path: Option<&str>) -> ProcessInfo {
         ProcessInfo {

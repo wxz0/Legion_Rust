@@ -1,6 +1,7 @@
 import { Device } from "../model.slint";
 import { Theme } from "../theme/tokens.slint";
 import { Action, Divider, Heading, InfoRow, Panel, SettingRow, ToggleRow } from "../components/controls.slint";
+import { PluginSlotHost } from "../components/plugin_ui.slint";
 
 export component BatteryPage inherits VerticalLayout {
     spacing: Theme.gap;
@@ -68,5 +69,8 @@ export component BatteryPage inherits VerticalLayout {
                 }
             }
         }
+    }
+    if Device.slot-battery-sections.length > 0: PluginSlotHost {
+        sections: Device.slot-battery-sections;
     }
 }

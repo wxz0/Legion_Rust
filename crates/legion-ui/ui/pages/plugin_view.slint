@@ -1,0 +1,39 @@
+import { Device, Page } from "../model.slint";
+import { Theme } from "../theme/tokens.slint";
+import { Action, Detail, Panel } from "../components/controls.slint";
+import { PluginSectionPanel } from "../components/plugin_ui.slint";
+
+export component PluginViewPage inherits VerticalLayout {
+    spacing: Theme.gap;
+    if Device.active-plugin-view.plugin-id != "": HorizontalLayout {
+        spacing: 8px;
+        alignment: space-between;
+        Detail {
+            text: "由插件「" + Device.active-plugin-view.plugin-id + "」提供，停用后将自动移除此页面。";
+            horizontal-stretch: 1;
+            vertical-alignment: center;
+        }
+        Action {
+            label: "管理插件";
+            activated => { Device.page = Page.plugins; }
+        }
+    }
+    if Device.active-plugin-view.plugin-id != "": PluginSectionPanel {
+        section: Device.active-plugin-view;
+        show-plugin-badge: false;
+    }
+    if Device.active-plugin-view.plugin-id == "": Panel {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 8px;
+            Detail { text: "当前扩展页面已不可用。"; }
+            HorizontalLayout {
+                alignment: start;
+                Action {
+                    label: "返回插件与扩展";
+                    activated => { Device.page = Page.plugins; }
+                }
+            }
+        }
+    }
+}

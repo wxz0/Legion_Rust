@@ -1,9 +1,29 @@
-import { Device } from "../model.slint";
+import { Device, ReleaseAction } from "../model.slint";
 import { Theme } from "../theme/tokens.slint";
 import { Action, Detail, Divider, Heading, InfoRow, Panel, SettingRow, ToggleRow } from "../components/controls.slint";
 
 export component SettingsPage inherits VerticalLayout {
     spacing: Theme.gap;
+    Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 10px;
+            Heading { text: "主程序更新"; }
+            if Device.release-status != "": Detail { text: Device.release-status; wrap: word-wrap; }
+            HorizontalLayout {
+                alignment: start; spacing: 8px;
+                Action { label: "检查更新"; enabled: !Device.release-busy; activated => { Device.release-action(ReleaseAction.check); } }
+                if Device.release-available && !Device.release-prepared: Action {
+                    label: "下载安装包"; enabled: !Device.release-busy; activated => { Device.release-action(ReleaseAction.download); }
+                }
+                if Device.release-prepared: Action {
+                    label: "安装更新"; enabled: !Device.release-busy; activated => { Device.release-action(ReleaseAction.install); }
+                }
+                if Device.release-busy: Action {
+                    label: "取消"; activated => { Device.release-action(ReleaseAction.cancel); }
+                }
+            }
+        }
+    }
     Panel {
         VerticalLayout {
             padding: 16px; spacing: 10px;
@@ -33,6 +53,14 @@ export component SettingsPage inherits VerticalLayout {
             if Device.identity != "": Detail { text: Device.identity; }
             if Device.drivers.length == 0: Detail { text: Device.mock ? "模拟模式" : "正在检测..."; }
             for row in Device.drivers: InfoRow { label: row.label; value: row.value; }
+        }
+    }
+    Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 8px;
+            Heading { text: "生效的 BIOS 规则"; }
+            if Device.quirks.length == 0: Detail { text: "当前没有匹配的兼容规则。"; }
+            for rule in Device.quirks: Detail { text: rule; }
         }
     }
     if Device.host-supported: Panel {
@@ -89,7 +117,7 @@ export component SettingsPage inherits VerticalLayout {
                     activated => { Device.manage-lenovo-startup(false); }
                 }
             }
-            Detail { text: "禁用联想软件开机自启，避免重启后再次冲突。"; }
+            Detail { text: "禁用识别到的开机和登录启动项，停止对应的 Vantage、Legion Zone 后台服务。恢复时会还原原启动类型。"; }
             if !Device.lenovo-startup-known: Detail { text: "暂时无法读取开机自启项。"; }
             if Device.lenovo-startup-known && Device.lenovo-startup-items.length == 0: Detail { text: "未发现联想开机自启项。"; }
             for item in Device.lenovo-startup-items: InfoRow { label: item.label; value: item.value; }
@@ -102,7 +130,7 @@ export component SettingsPage inherits VerticalLayout {
             if Device.host-supported: VerticalLayout {
                 spacing: 8px;
                 if Device.agent-autostart >= 0: ToggleRow {
-                    title: "开机启动后台服务";
+                    title: "登录时启动后台 Agent";
                     checked: Device.agent-autostart == 1;
                     enabled: Device.connected && !Device.busy && Device.agent-autostart-can-toggle;
                     toggled(value) => { Device.set-agent-autostart(value); }

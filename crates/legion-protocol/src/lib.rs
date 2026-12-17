@@ -65,6 +65,7 @@ pub fn adapt_state(
 
 pub const VERSION: u16 = 1;
 pub const MAX_FRAME: usize = 64 * 1024;
+pub const MAX_GAME_CONFIG_BYTES: usize = MAX_FRAME - 512;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Request {
@@ -83,6 +84,10 @@ pub struct Request {
     /// Opt in to Steam candidates in game scheduler discovery replies.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub include_steam: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lifecycle: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plugin_game_discovery: bool,
     #[serde(flatten)]
     pub call: Call,
 }
@@ -103,6 +108,8 @@ pub enum Call {
     SetAgentAutostart { enabled: bool },
     #[serde(rename = "state.get")]
     GetState,
+    #[serde(rename = "agent.shutdown")]
+    Shutdown,
     #[serde(rename = "state.subscribe")]
     Subscribe,
     #[serde(rename = "state.subscribe_passive")]
@@ -117,6 +124,39 @@ pub enum Call {
     ReloadPlugins,
     #[serde(rename = "plugins.set_enabled")]
     SetPluginEnabled { id: String, enabled: bool },
+    #[serde(rename = "plugins.ui_action")]
+    PluginUiAction {
+        plugin_id: String,
+        view_id: String,
+        control_id: String,
+        value: legion_common::plugin_ui::UiActionValue,
+    },
+    #[serde(rename = "plugins.install_local")]
+    PluginInstallLocal { id: String, version: String },
+    #[serde(rename = "plugins.set_installed_enabled")]
+    PluginSetInstalledEnabled { id: String, enabled: bool },
+    #[serde(rename = "plugins.uninstall")]
+    PluginUninstall { id: String },
+    #[serde(rename = "plugins.get_discovery_settings")]
+    PluginGetDiscoverySettings { id: String },
+    #[serde(rename = "plugins.local_status")]
+    PluginLocalStatus,
+    #[serde(rename = "plugins.allow_unsigned")]
+    PluginAllowUnsigned { allow: bool },
+    #[serde(rename = "plugins.import_unsigned")]
+    PluginImportUnsigned { directory: String },
+    #[serde(rename = "plugins.approve_unsigned")]
+    PluginApproveUnsigned { id: String, fingerprint: String },
+    #[serde(rename = "plugins.revoke_unsigned")]
+    PluginRevokeUnsigned { id: String },
+    #[serde(rename = "plugins.remove_unsigned")]
+    PluginRemoveUnsigned { id: String },
+    #[serde(rename = "plugins.replace_discovery_settings")]
+    PluginReplaceDiscoverySettings {
+        id: String,
+        revision: u32,
+        settings: Box<legion_common::plugin_discovery::Settings>,
+    },
     #[serde(rename = "automation.replace")]
     ReplaceAutomation {
         revision: u32,
@@ -155,6 +195,38 @@ pub enum Call {
 }
 
 impl Call {
+    pub fn is_control_write(&self) -> bool {
+        !matches!(
+            self,
+            Self::GetState
+                | Self::Subscribe
+                | Self::SubscribePassive
+                | Self::RefreshHostSettings
+                | Self::GameSchedulerGetConfig
+                | Self::GameSchedulerDiscoverGames
+                | Self::OverlayGetConfig
+                | Self::PluginGetDiscoverySettings { .. }
+                | Self::PluginLocalStatus
+        )
+    }
+
+    pub fn is_plugin_registry(&self) -> bool {
+        matches!(
+            self,
+            Self::PluginInstallLocal { .. }
+                | Self::PluginSetInstalledEnabled { .. }
+                | Self::PluginUninstall { .. }
+                | Self::PluginGetDiscoverySettings { .. }
+                | Self::PluginReplaceDiscoverySettings { .. }
+                | Self::PluginLocalStatus
+                | Self::PluginAllowUnsigned { .. }
+                | Self::PluginImportUnsigned { .. }
+                | Self::PluginApproveUnsigned { .. }
+                | Self::PluginRevokeUnsigned { .. }
+                | Self::PluginRemoveUnsigned { .. }
+        )
+    }
+
     pub fn is_game_scheduler(&self) -> bool {
         matches!(
             self,
@@ -199,6 +271,9 @@ pub enum Outcome {
     Result(Box<Snapshot>),
     GameSchedulerConfig(Box<legion_common::game_scheduler::GameSchedulerConfig>),
     DiscoveredGames(Vec<legion_common::game_scheduler::DiscoveredGame>),
+    DiscoveryReport(Box<legion_common::plugin_discovery::ScanResult>),
+    PluginDiscoverySettings(Box<legion_common::plugin_discovery::Settings>),
+    LocalPlugins(Box<legion_common::plugin_discovery::LocalPlugins>),
     OverlayConfig(Box<legion_common::overlay::OverlayConfig>),
     Error(ApiError),
 }
@@ -240,6 +315,10 @@ pub enum ApiError {
     AutomationChanged,
     #[error("overlay settings changed in another client")]
     OverlayChanged,
+    #[error("plugin authorization changed in another client")]
+    PluginSettingsChanged,
+    #[error("local plugin files do not match the approved SHA-256 fingerprints")]
+    PluginFingerprintMismatch,
     #[error("hardware operation failed; see agent logs")]
     Backend,
 }
@@ -279,6 +358,7 @@ mod tests {
         assert!(supports_rule(&rule, true, true, true, false));
         let state = Snapshot {
             mock: false,
+            agent_version: None,
             performance_mode: None,
             performance_modes: Vec::new(),
             battery_conservation: None,
@@ -318,6 +398,7 @@ mod tests {
         };
         let mut state = Snapshot {
             mock: true,
+            agent_version: None,
             performance_mode: None,
             performance_modes: Vec::new(),
             battery_conservation: None,
@@ -494,6 +575,8 @@ mod game_scheduler_compatibility {
                 display_controls: true,
                 peripheral_locks: true,
                 include_steam: false,
+                lifecycle: false,
+                plugin_game_discovery: false,
                 call,
             })
             .unwrap();
@@ -643,6 +726,8 @@ fn overlay_methods_round_trip_in_v1_and_old_extensions_ignore_overlay() {
             display_controls: false,
             peripheral_locks: false,
             include_steam: false,
+            lifecycle: false,
+            plugin_game_discovery: false,
             call,
         };
         let json = serde_json::to_value(request).unwrap();
@@ -678,4 +763,62 @@ fn overlay_methods_round_trip_in_v1_and_old_extensions_ignore_overlay() {
     let old: OldExtensions =
         serde_json::from_value(serde_json::to_value(extensions).unwrap()).unwrap();
     assert_eq!(old.automation_revision, 9);
+}
+
+#[test]
+fn plugin_ui_action_and_snapshot_extensions_round_trip_in_v1() {
+    use legion_common::{
+        Extensions,
+        plugin_ui::{UiActionValue, UiBadgeTone, UiContribution, UiControl, UiSlot},
+    };
+
+    let request = Request {
+        version: VERSION,
+        id: 11,
+        godmode_v2: true,
+        power_settings: true,
+        display_controls: true,
+        peripheral_locks: true,
+        include_steam: false,
+        lifecycle: true,
+        plugin_game_discovery: false,
+        call: Call::PluginUiAction {
+            plugin_id: "quick-controls".into(),
+            view_id: "main".into(),
+            control_id: "eco".into(),
+            value: UiActionValue::Bool(true),
+        },
+    };
+    assert!(request.call.is_control_write());
+    let wire = serde_json::to_value(&request).unwrap();
+    assert_eq!(wire["method"], "plugins.ui_action");
+    let decoded: Request = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
+
+    let extensions = Extensions {
+        automation_revision: 4,
+        plugin_ui: vec![UiContribution {
+            plugin_id: "quick-controls".into(),
+            id: "main".into(),
+            slot: UiSlot::Sidebar,
+            title: "快捷控制".into(),
+            summary: None,
+            icon: Some("sliders".into()),
+            controls: vec![UiControl::Badge {
+                id: "status".into(),
+                label: "已启用".into(),
+                tone: UiBadgeTone::Positive,
+            }],
+        }],
+        ..Default::default()
+    };
+    #[derive(Deserialize)]
+    struct LegacyExtensions {
+        automation_revision: u32,
+    }
+    let json = serde_json::to_value(&extensions).unwrap();
+    let legacy: LegacyExtensions = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(legacy.automation_revision, 4);
+    let roundtrip: Extensions = serde_json::from_value(json).unwrap();
+    assert_eq!(roundtrip.plugin_ui, extensions.plugin_ui);
 }

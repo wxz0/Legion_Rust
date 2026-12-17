@@ -386,22 +386,43 @@ mod startup_process_tests {
                 .unwrap(),
             path,
         };
-        let expected = |p: &std::path::Path| p.to_string_lossy().to_ascii_lowercase();
-        let canonical = fixture.path.canonicalize().unwrap();
+        let victim = MatchIndex {
+            pids: [fixture.child.id()].into(),
+            ..Default::default()
+        };
+        let until = Instant::now() + Duration::from_secs(5);
+        let image = loop {
+            if let Some(image) = enumerate_matching(&victim)
+                .unwrap()
+                .into_iter()
+                .find_map(|process| process.full_path)
+            {
+                break image;
+            }
+            assert!(
+                Instant::now() < until && fixture.child.try_wait().unwrap().is_none(),
+                "fixture process did not report its image"
+            );
+            thread::sleep(Duration::from_millis(30));
+        };
+        assert_eq!(
+            image.canonicalize().unwrap(),
+            fixture.path.canonicalize().unwrap()
+        );
+        // The temporary directory can be a DOS short path on hosted Windows runners.
+        let expected = |path: &std::path::Path| {
+            format!(r"\\?\{}", path.to_string_lossy().to_ascii_lowercase())
+        };
         let sid = super::super::interactive_user::sid().unwrap();
-        let wrong = canonical
+        let wrong = image
             .parent()
             .unwrap()
             .join("not-the-same-directory")
-            .join(canonical.file_name().unwrap());
+            .join(image.file_name().unwrap());
         stop_matching(&BTreeSet::from([expected(&wrong)]), &sid).unwrap();
-        stop_matching(
-            &BTreeSet::from([expected(&canonical)]),
-            "S-1-5-18-do-not-match",
-        )
-        .unwrap();
+        stop_matching(&BTreeSet::from([expected(&image)]), "S-1-5-18-do-not-match").unwrap();
         assert!(fixture.child.try_wait().unwrap().is_none());
-        stop_matching(&BTreeSet::from([expected(&canonical)]), &sid).unwrap();
+        stop_matching(&BTreeSet::from([expected(&image)]), &sid).unwrap();
         let until = Instant::now() + Duration::from_secs(3);
         loop {
             if fixture.child.try_wait().unwrap().is_some() {

@@ -1,4 +1,7 @@
 #[cfg(windows)]
+mod installer;
+
+#[cfg(windows)]
 use legion_common::{
     AdvancedAction, AlwaysOnUsbMode, Color, ConflictSuite, GraphicsMode, InstantBootMode,
     PowerLimit, Snapshot,
@@ -14,8 +17,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some((flag, rest)) if flag == "--mock" => (true, rest),
         _ => (false, args.as_slice()),
     };
+    if let [command, rest @ ..] = args
+        && command == "installer"
+    {
+        if mock {
+            return Err("the installer helper requires the desktop session".into());
+        }
+        let status = installer::run(rest).await?;
+        if status != 0 {
+            std::process::exit(status);
+        }
+        return Ok(());
+    }
+    if let [command, dir, flags @ ..] = args
+        && command == "plugin-validate"
+    {
+        let dir = std::path::absolute(dir)?;
+        let info = legion_plugin::discovery::Script::validate_directory(&dir)?;
+        match flags {
+            [] => println!("Plugin manifest, Lua source and sandbox checks passed."),
+            [flag] if flag == "--json" => print_state(&info)?,
+            _ => return Err("usage: plugin-validate <directory> [--json]".into()),
+        }
+        return Ok(());
+    }
     let client = legion_app::Client::new(mock)?;
     match args {
+        [command] if command == "shutdown" => client.shutdown().await?,
         [command] if command == "status" => print_state(&client.snapshot().await?)?,
         [command, rest @ ..] if command == "overlay" => print_state(&overlay(&client, rest).await?)?,
         [command] if command == "game-status" => print_state(game_status(&client.snapshot().await?)?)?,
@@ -34,6 +62,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             print_state(game_status(&snapshot)?)?;
         }
         [command] if command == "game-discover" => print_state(&client.discover_games().await?)?,
+        [command] if command == "game-discover-report" => print_state(&client.discovery_report().await?)?,
+        [command, id, version] if command == "plugin-install-local" => {
+            print_state(&client.plugin_install_local(id.clone(), version.clone()).await?)?;
+        }
+        [command, id] if command == "plugin-discovery-settings" => {
+            print_state(&client.plugin_discovery_settings(id.clone()).await?)?;
+        }
+        [command, id, path] if command == "plugin-discovery-replace" => {
+            use std::io::Read;
+            let mut content = Vec::new();
+            std::fs::File::open(path)?.take(32 * 1024 + 1).read_to_end(&mut content)?;
+            if content.len() > 32 * 1024 {
+                return Err("plugin discovery settings exceed 32 KiB".into());
+            }
+            let settings: legion_common::plugin_discovery::Settings = serde_json::from_slice(&content)?;
+            print_state(&client.replace_plugin_discovery_settings(id.clone(), settings.revision, settings).await?)?;
+        }
         [command] if command == "game-popup-test" => print_state(game_status(&client.test_game_popup().await?)?)?,
         [command, rest @ ..] if command == "memory-clean" => {
             let mode = match rest {
@@ -239,7 +284,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         },
-        _ => return Err("usage: LegionCLI [--mock] <status | overlay status|show|hide|mode always|game|layout horizontal|vertical | game-status | game-scheduler on|off|pause|resume | game-discover | game-popup-test | memory-clean [--standby] | diagnose | host-settings | lenovo-startup pause|resume | agent-autostart on|off | conflict-suite vantage|zone|space pause|resume | automation-replace JSON_FILE | watch | set-mode MODE | battery-conservation on|off | always-on-usb off|sleep|always | instant-boot off|ac|usb-pd|both | night-charge on|off | flip-to-start on|off | logo-light on|off | fn-lock on|off | win-lock on|off | touchpad-lock on|off | custom-mode | power-limit pl1|pl2|peak|cross|cpu-temp|tgp|gpu-boost|gpu-temp|gpu-tpp|gpu-to-cpu VALUE | fan-full-speed on|off | fan-table RESET_OR_10_LEVELS | refresh-rate HZ | screen-brightness PERCENT | hdr on|off | overdrive on|off | graphics-mode hybrid|hybrid-igpu|hybrid-auto|discrete | gpu-restart | keyboard-color RRGGBB | keyboard-brightness LEVEL | plugins-reload | plugin ID enable|disable>".into()),
+        _ => return Err("usage: LegionCLI [--mock] <status | shutdown | overlay status|show|hide|mode always|game|layout horizontal|vertical | game-status | game-scheduler on|off|pause|resume | game-discover | game-popup-test | memory-clean [--standby] | diagnose | host-settings | lenovo-startup pause|resume | agent-autostart on|off | conflict-suite vantage|zone|space pause|resume | automation-replace JSON_FILE | watch | set-mode MODE | battery-conservation on|off | always-on-usb off|sleep|always | instant-boot off|ac|usb-pd|both | night-charge on|off | flip-to-start on|off | logo-light on|off | fn-lock on|off | win-lock on|off | touchpad-lock on|off | custom-mode | power-limit pl1|pl2|peak|cross|cpu-temp|tgp|gpu-boost|gpu-temp|gpu-tpp|gpu-to-cpu VALUE | fan-full-speed on|off | fan-table RESET_OR_10_LEVELS | refresh-rate HZ | screen-brightness PERCENT | hdr on|off | overdrive on|off | graphics-mode hybrid|hybrid-igpu|hybrid-auto|discrete | gpu-restart | keyboard-color RRGGBB | keyboard-brightness LEVEL | plugins-reload | plugin ID enable|disable>".into()),
     }
     Ok(())
 }

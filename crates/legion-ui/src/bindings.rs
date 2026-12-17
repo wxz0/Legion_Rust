@@ -1,6 +1,7 @@
 use std::{fmt::Write, rc::Rc};
 
 use legion_common::game_scheduler::{GameSchedulerPhase, GameSchedulerStatus};
+use legion_common::plugin_ui::{UiContribution, UiControl, UiSlot};
 use legion_common::{
     AlwaysOnUsbMode, BatteryHealth, DriverStatus, GraphicsMode, InstantBootMode, KeyboardKind,
     PerformanceMode, PowerLimit, Snapshot, Telemetry,
@@ -8,7 +9,8 @@ use legion_common::{
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use crate::{
-    AppWindow, Choice, Curve, Device, GameLive, Info, Metric, Page, PluginRow, PowerControl,
+    AppWindow, Choice, Curve, Device, GameLive, Info, Metric, Page, PluginControlItem,
+    PluginNavItem, PluginRow, PluginSectionItem, PowerControl,
 };
 
 #[derive(Default)]
@@ -41,7 +43,10 @@ impl ViewState {
         self.overlay_editor
             .observe(&device, crate::overlay_editor::status(&snapshot));
         device.set_mock(snapshot.mock);
-        device.set_writable(snapshot.conflicts.as_ref().is_some_and(Vec::is_empty));
+        device.set_writable(
+            device.get_agent_version_warning().is_empty()
+                && snapshot.conflicts.as_ref().is_some_and(Vec::is_empty),
+        );
         if previous.is_none_or(|old| old.conflicts != snapshot.conflicts) {
             let (warning, conflict_warning) = match &snapshot.conflicts {
                 Some(names) if names.is_empty() => (String::new(), false),
@@ -467,35 +472,70 @@ impl ViewState {
         }) {
             if let Some(extensions) = &snapshot.extensions {
                 device.set_plugins_configured(extensions.plugins.is_some());
-                device.set_plugins(model(extensions.plugins.iter().flatten().map(|plugin| {
-                    PluginRow {
-                        id: plugin.id.as_str().into(),
-                        enabled: plugin.enabled,
-                        can_enable: plugin.can_enable,
-                        permissions: if !plugin.can_enable {
-                            "清单未授权执行".into()
-                        } else if plugin.permissions.is_empty() {
-                            "未申请设备权限".into()
-                        } else {
-                            plugin.permissions.join("、").into()
-                        },
-                    }
-                })));
+                sync_model(
+                    &device.get_plugins(),
+                    extensions
+                        .plugins
+                        .iter()
+                        .flatten()
+                        .map(|plugin| {
+                            let sidebar_view = extensions.plugin_ui.iter().find(|view| {
+                                view.plugin_id == plugin.id && view.slot == UiSlot::Sidebar
+                            });
+                            PluginRow {
+                                id: plugin.id.as_str().into(),
+                                enabled: plugin.enabled,
+                                can_enable: plugin.can_enable,
+                                trust: if plugin.trust_tier.as_deref() == Some("development") {
+                                    "本地开发插件".into()
+                                } else {
+                                    "".into()
+                                },
+                                permissions: if !plugin.can_enable {
+                                    "清单未授权执行".into()
+                                } else if plugin.permissions.is_empty() {
+                                    "未申请设备权限".into()
+                                } else {
+                                    plugin.permissions.join("、").into()
+                                },
+                                has_sidebar_view: sidebar_view.is_some(),
+                                sidebar_view_id: sidebar_view
+                                    .map(|view| view.id.as_str())
+                                    .unwrap_or_default()
+                                    .into(),
+                            }
+                        })
+                        .collect(),
+                    |next| device.set_plugins(next),
+                );
                 device.set_plugin_log(model(
                     extensions
                         .plugin_log
                         .iter()
                         .map(|entry| entry.as_str().into()),
                 ));
+                sync_plugin_ui(&device, &extensions.plugin_ui);
             } else {
                 device.set_plugins_configured(!snapshot.active_plugins.is_empty());
-                device.set_plugins(model(snapshot.active_plugins.iter().map(|id| PluginRow {
-                    id: id.as_str().into(),
-                    enabled: true,
-                    can_enable: false,
-                    permissions: "已加载".into(),
-                })));
+                sync_model(
+                    &device.get_plugins(),
+                    snapshot
+                        .active_plugins
+                        .iter()
+                        .map(|id| PluginRow {
+                            id: id.as_str().into(),
+                            enabled: true,
+                            can_enable: false,
+                            permissions: "已加载".into(),
+                            trust: "".into(),
+                            has_sidebar_view: false,
+                            sidebar_view_id: "".into(),
+                        })
+                        .collect(),
+                    |next| device.set_plugins(next),
+                );
                 device.set_plugin_log(model([]));
+                clear_plugin_ui(&device);
             }
             self.editor.sync(window, &snapshot);
         } else if previous.is_none_or(|old| {
@@ -510,9 +550,328 @@ impl ViewState {
             Page::Gpu if !device.get_display_visible() => device.set_page(Page::Dashboard),
             Page::Battery if !device.get_battery_visible() => device.set_page(Page::Dashboard),
             Page::Keyboard if !device.get_keyboard_visible() => device.set_page(Page::Dashboard),
+            Page::PluginView if device.get_active_plugin_view().plugin_id.is_empty() => {
+                device.set_page(Page::Dashboard);
+            }
             _ => {}
         }
         self.latest = Some(snapshot);
+    }
+
+    pub(crate) fn open_plugin_view(&self, window: &AppWindow, plugin_id: &str, view_id: &str) {
+        let Some(contribution) = self
+            .latest
+            .as_ref()
+            .and_then(|snapshot| snapshot.extensions.as_ref())
+            .and_then(|extensions| {
+                extensions.plugin_ui.iter().find(|item| {
+                    item.slot == UiSlot::Sidebar
+                        && item.plugin_id == plugin_id
+                        && item.id == view_id
+                })
+            })
+        else {
+            return;
+        };
+        let device = window.global::<Device>();
+        device.set_active_plugin_id(contribution.plugin_id.as_str().into());
+        device.set_active_plugin_view_id(contribution.id.as_str().into());
+        device.set_active_plugin_title(contribution.title.as_str().into());
+        device.set_active_plugin_view(to_section_item(contribution));
+        device.set_page(Page::PluginView);
+    }
+}
+
+pub(crate) fn clear_plugin_ui(device: &Device<'_>) {
+    sync_plugin_ui(device, &[]);
+}
+
+fn sync_plugin_ui(device: &Device<'_>, contributions: &[UiContribution]) {
+    let nav_items: Vec<PluginNavItem> = contributions
+        .iter()
+        .filter(|item| item.slot == UiSlot::Sidebar)
+        .map(|item| PluginNavItem {
+            plugin_id: item.plugin_id.as_str().into(),
+            view_id: item.id.as_str().into(),
+            title: item.title.as_str().into(),
+            symbol: plugin_icon_symbol(item.icon.as_deref()).into(),
+        })
+        .collect();
+    sync_model(&device.get_plugin_nav_items(), nav_items, |next| {
+        device.set_plugin_nav_items(next)
+    });
+    sync_sections_model(
+        &device.get_slot_dashboard_sections(),
+        contributions,
+        UiSlot::Dashboard,
+        |next| device.set_slot_dashboard_sections(next),
+    );
+    sync_sections_model(
+        &device.get_slot_performance_sections(),
+        contributions,
+        UiSlot::Performance,
+        |next| device.set_slot_performance_sections(next),
+    );
+    sync_sections_model(
+        &device.get_slot_gpu_sections(),
+        contributions,
+        UiSlot::Gpu,
+        |next| device.set_slot_gpu_sections(next),
+    );
+    sync_sections_model(
+        &device.get_slot_battery_sections(),
+        contributions,
+        UiSlot::Battery,
+        |next| device.set_slot_battery_sections(next),
+    );
+    sync_sections_model(
+        &device.get_slot_keyboard_sections(),
+        contributions,
+        UiSlot::Keyboard,
+        |next| device.set_slot_keyboard_sections(next),
+    );
+
+    let active_plugin = device.get_active_plugin_id();
+    let active_view = device.get_active_plugin_view_id();
+    let matched = contributions.iter().find(|item| {
+        item.slot == UiSlot::Sidebar
+            && item.plugin_id == active_plugin.as_str()
+            && item.id == active_view.as_str()
+    });
+    if let Some(contribution) = matched {
+        if device.get_active_plugin_title() != contribution.title.as_str() {
+            device.set_active_plugin_title(contribution.title.as_str().into());
+        }
+        let current = device.get_active_plugin_view();
+        if !sync_section_in_place(&current, contribution) {
+            device.set_active_plugin_view(to_section_item(contribution));
+        }
+    } else {
+        if !active_plugin.is_empty() {
+            device.set_active_plugin_id("".into());
+        }
+        if !active_view.is_empty() {
+            device.set_active_plugin_view_id("".into());
+        }
+        if !device.get_active_plugin_title().is_empty() {
+            device.set_active_plugin_title("".into());
+        }
+        if !device.get_active_plugin_view().plugin_id.is_empty() {
+            device.set_active_plugin_view(PluginSectionItem::default());
+        }
+        if device.get_page() == Page::PluginView {
+            device.set_page(Page::Dashboard);
+        }
+    }
+    crate::release_controls::refresh_action_links(device);
+}
+
+fn sync_sections_model(
+    current: &ModelRc<PluginSectionItem>,
+    contributions: &[UiContribution],
+    slot: UiSlot,
+    set: impl FnOnce(ModelRc<PluginSectionItem>),
+) {
+    let items: Vec<&UiContribution> = contributions
+        .iter()
+        .filter(|item| item.slot == slot)
+        .collect();
+    if let Some(vec_model) = current
+        .as_any()
+        .downcast_ref::<VecModel<PluginSectionItem>>()
+    {
+        let old_len = vec_model.row_count();
+        let new_len = items.len();
+        let common = old_len.min(new_len);
+        for (index, contribution) in items.iter().take(common).enumerate() {
+            if let Some(existing) = vec_model.row_data(index)
+                && sync_section_in_place(&existing, contribution)
+            {
+                continue;
+            }
+            vec_model.set_row_data(index, to_section_item(contribution));
+        }
+        if new_len > old_len {
+            for contribution in items.into_iter().skip(old_len) {
+                vec_model.push(to_section_item(contribution));
+            }
+        } else if old_len > new_len {
+            for index in (new_len..old_len).rev() {
+                vec_model.remove(index);
+            }
+        }
+        return;
+    }
+    set(model(items.into_iter().map(to_section_item)));
+}
+
+fn sync_section_in_place(existing: &PluginSectionItem, contribution: &UiContribution) -> bool {
+    let summary = contribution.summary.as_deref().unwrap_or_default();
+    if existing.plugin_id != contribution.plugin_id.as_str()
+        || existing.view_id != contribution.id.as_str()
+        || existing.title != contribution.title.as_str()
+        || existing.summary != summary
+    {
+        return false;
+    }
+    let Some(controls) = existing
+        .controls
+        .as_any()
+        .downcast_ref::<VecModel<PluginControlItem>>()
+    else {
+        return false;
+    };
+    let old_len = controls.row_count();
+    let new_len = contribution.controls.len();
+    let common = old_len.min(new_len);
+    for (index, next_control) in contribution.controls.iter().take(common).enumerate() {
+        let mut next = to_control_item(next_control);
+        if let Some(prev) = controls.row_data(index) {
+            if prev.kind == next.kind
+                && prev.options.iter().eq(next.options.iter())
+                && prev.option_values.iter().eq(next.option_values.iter())
+            {
+                next.options = prev.options.clone();
+                next.option_values = prev.option_values.clone();
+            }
+            if prev == next {
+                continue;
+            }
+        }
+        controls.set_row_data(index, next);
+    }
+    if new_len > old_len {
+        for next_control in contribution.controls.iter().skip(old_len) {
+            controls.push(to_control_item(next_control));
+        }
+    } else if old_len > new_len {
+        for index in (new_len..old_len).rev() {
+            controls.remove(index);
+        }
+    }
+    true
+}
+
+fn to_section_item(contribution: &UiContribution) -> PluginSectionItem {
+    PluginSectionItem {
+        plugin_id: contribution.plugin_id.as_str().into(),
+        view_id: contribution.id.as_str().into(),
+        title: contribution.title.as_str().into(),
+        summary: contribution.summary.as_deref().unwrap_or_default().into(),
+        controls: model(contribution.controls.iter().map(to_control_item)),
+    }
+}
+
+fn to_control_item(control: &UiControl) -> PluginControlItem {
+    match control {
+        UiControl::Toggle {
+            id,
+            label,
+            description,
+            value,
+            enabled,
+        } => PluginControlItem {
+            id: id.as_str().into(),
+            kind: "toggle".into(),
+            label: label.as_str().into(),
+            description: description.as_deref().unwrap_or_default().into(),
+            bool_value: *value,
+            enabled: *enabled,
+            ..Default::default()
+        },
+        UiControl::Select {
+            id,
+            label,
+            description,
+            options,
+            value,
+            enabled,
+        } => {
+            let option_index = options
+                .iter()
+                .position(|opt| opt.value == *value)
+                .unwrap_or(0) as i32;
+            PluginControlItem {
+                id: id.as_str().into(),
+                kind: "select".into(),
+                label: label.as_str().into(),
+                description: description.as_deref().unwrap_or_default().into(),
+                options: model(options.iter().map(|opt| opt.label.as_str().into())),
+                option_values: model(options.iter().map(|opt| opt.value.as_str().into())),
+                option_index,
+                enabled: *enabled,
+                ..Default::default()
+            }
+        }
+        UiControl::Slider {
+            id,
+            label,
+            description,
+            min,
+            max,
+            step,
+            value,
+            unit,
+            enabled,
+        } => PluginControlItem {
+            id: id.as_str().into(),
+            kind: "slider".into(),
+            label: label.as_str().into(),
+            description: description.as_deref().unwrap_or_default().into(),
+            int_value: *value,
+            min_value: *min,
+            max_value: *max,
+            step_value: *step,
+            unit: unit.as_deref().unwrap_or_default().into(),
+            enabled: *enabled,
+            ..Default::default()
+        },
+        UiControl::Button {
+            id,
+            label,
+            description,
+            danger,
+            enabled,
+        } => PluginControlItem {
+            id: id.as_str().into(),
+            kind: "button".into(),
+            label: label.as_str().into(),
+            description: description.as_deref().unwrap_or_default().into(),
+            danger: *danger,
+            enabled: *enabled,
+            ..Default::default()
+        },
+        UiControl::Text { id, label, text } => PluginControlItem {
+            id: id.as_str().into(),
+            kind: "text".into(),
+            label: label.as_deref().unwrap_or_default().into(),
+            text_value: text.as_str().into(),
+            enabled: true,
+            ..Default::default()
+        },
+        UiControl::Badge { id, label, tone } => PluginControlItem {
+            id: id.as_str().into(),
+            kind: "badge".into(),
+            label: label.as_str().into(),
+            tone: tone.as_str().into(),
+            enabled: true,
+            ..Default::default()
+        },
+    }
+}
+
+fn plugin_icon_symbol(icon: Option<&str>) -> &'static str {
+    match icon {
+        Some("spark") => "\u{E734}",
+        Some("sliders") => "\u{E9E9}",
+        Some("bolt") => "\u{E945}",
+        Some("gauge") => "\u{E9D9}",
+        Some("battery") => "\u{E8BE}",
+        Some("keyboard") => "\u{E765}",
+        Some("display") => "\u{E7F4}",
+        Some("shield") => "\u{EA18}",
+        Some("game") => "\u{E7FC}",
+        _ => "\u{EA86}",
     }
 }
 
@@ -712,6 +1071,34 @@ pub(crate) fn set_fan_draft(device: &Device, levels: Option<[u16; 10]>) {
 
 pub fn model<T: Clone + 'static>(items: impl IntoIterator<Item = T>) -> ModelRc<T> {
     ModelRc::from(Rc::new(VecModel::from_iter(items)))
+}
+
+pub(crate) fn sync_model<T: Clone + PartialEq + 'static>(
+    current: &ModelRc<T>,
+    next: Vec<T>,
+    set: impl FnOnce(ModelRc<T>),
+) {
+    if let Some(vec_model) = current.as_any().downcast_ref::<VecModel<T>>() {
+        let old_len = vec_model.row_count();
+        let new_len = next.len();
+        let common = old_len.min(new_len);
+        for (index, item) in next.iter().take(common).enumerate() {
+            if vec_model.row_data(index).as_ref() != Some(item) {
+                vec_model.set_row_data(index, item.clone());
+            }
+        }
+        if new_len > old_len {
+            for item in next.into_iter().skip(old_len) {
+                vec_model.push(item);
+            }
+        } else if old_len > new_len {
+            for index in (new_len..old_len).rev() {
+                vec_model.remove(index);
+            }
+        }
+        return;
+    }
+    set(model(next));
 }
 
 fn metric(

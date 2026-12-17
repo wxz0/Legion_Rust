@@ -38,10 +38,9 @@ async fn replacement_is_revision_checked_and_invalid_updates_do_not_touch_disk()
     let dir = IsolatedFiles::new();
     let settings = InteractiveGameFiles::isolated_mock(dir.0.clone());
     let service = Arc::new(LegionService::new(MockHardware::default()));
-    let (runtime, handle, _menu) =
-        Runtime::initialize(service, settings.clone(), true, MockPower::Ac)
-            .await
-            .unwrap();
+    let (runtime, handle) = Runtime::initialize(service, settings.clone(), true, MockPower::Ac)
+        .await
+        .unwrap();
     let (shutdown, stop) = oneshot::channel();
     let task = tokio::spawn(runtime.run(stop));
     let valid = GameSchedulerConfig {
@@ -53,24 +52,24 @@ async fn replacement_is_revision_checked_and_invalid_updates_do_not_touch_disk()
         config: Box::new(config),
     };
     assert!(
-        matches!(handle.request(change(0, valid.clone()), false).await.unwrap(), Outcome::Result(snapshot)
+        matches!(handle.request(change(0, valid.clone())).await.unwrap(), Outcome::Result(snapshot)
         if snapshot.extensions.as_ref().unwrap().game_scheduler.as_ref().unwrap().config_revision == 1)
     );
     let mut invalid = valid.clone();
     invalid.detection.poll_interval_ms = 1;
     assert!(matches!(
-        handle.request(change(1, invalid), false).await,
+        handle.request(change(1, invalid)).await,
         Err(ApiError::InvalidValue)
     ));
     assert!(matches!(
         handle
-            .request(change(0, GameSchedulerConfig::default()), false)
+            .request(change(0, GameSchedulerConfig::default()))
             .await,
         Err(ApiError::AutomationChanged)
     ));
     assert_eq!(settings.load_config().unwrap(), valid);
     assert!(
-        matches!(handle.request(Call::GameSchedulerGetConfig, false).await.unwrap(), Outcome::GameSchedulerConfig(current) if *current == valid)
+        matches!(handle.request(Call::GameSchedulerGetConfig).await.unwrap(), Outcome::GameSchedulerConfig(current) if *current == valid)
     );
     shutdown.send(()).unwrap();
     task.await.unwrap();

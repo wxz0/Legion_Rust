@@ -18,7 +18,7 @@ use legion_common::{
     },
 };
 use legion_hal::{Hardware, backends::power};
-use legion_protocol::{ApiError, Call, MAX_FRAME, Outcome};
+use legion_protocol::{ApiError, Call, MAX_FRAME, MAX_GAME_CONFIG_BYTES, Outcome};
 use legion_service::{
     AutomationEvent, LegionService,
     game_scheduler::{
@@ -28,7 +28,7 @@ use legion_service::{
     },
 };
 use tokio::{
-    sync::{broadcast, mpsc, oneshot, watch},
+    sync::{broadcast, mpsc, oneshot},
     time::{Instant, sleep_until},
 };
 
@@ -36,26 +36,10 @@ use tokio::{
 pub(super) struct SchedulerHandle(mpsc::Sender<Command>);
 
 impl SchedulerHandle {
-    pub(super) async fn request(
-        &self,
-        call: Call,
-        include_steam: bool,
-    ) -> Result<Outcome, ApiError> {
-        self.send(Operation::Call {
-            call,
-            include_steam,
-        })
-        .await
-    }
-
-    pub(super) async fn toggle_pause(&self) -> Result<(), ApiError> {
-        self.send(Operation::TogglePause).await.map(|_| ())
-    }
-
-    async fn send(&self, operation: Operation) -> Result<Outcome, ApiError> {
+    pub(super) async fn request(&self, call: Call) -> Result<Outcome, ApiError> {
         let (reply, response) = oneshot::channel();
         self.0
-            .send(Command { operation, reply })
+            .send(Command { call, reply })
             .await
             .map_err(|_| ApiError::Backend)?;
         response.await.map_err(|_| ApiError::Backend)?
@@ -63,13 +47,8 @@ impl SchedulerHandle {
 }
 
 struct Command {
-    operation: Operation,
+    call: Call,
     reply: oneshot::Sender<Result<Outcome, ApiError>>,
-}
-
-enum Operation {
-    Call { call: Call, include_steam: bool },
-    TogglePause,
 }
 
 pub(super) struct Runtime<H> {
@@ -81,7 +60,6 @@ pub(super) struct Runtime<H> {
     mock: bool,
     power: AgentPower,
     commands: mpsc::Receiver<Command>,
-    menu: watch::Sender<Option<bool>>,
     events: broadcast::Receiver<AutomationEvent>,
     overrides: broadcast::Receiver<ManualOverrideEvent>,
     next_poll: Option<Instant>,
@@ -96,7 +74,7 @@ impl<H: Hardware> Runtime<H> {
         settings: InteractiveGameFiles,
         mock: bool,
         mock_power: MockPower,
-    ) -> io::Result<(Self, SchedulerHandle, watch::Receiver<Option<bool>>)> {
+    ) -> io::Result<(Self, SchedulerHandle)> {
         let files = settings.clone();
         let scheduler = tokio::task::spawn_blocking(move || {
             let config = match files.load_config() {
@@ -126,7 +104,6 @@ impl<H: Hardware> Runtime<H> {
                 .ok()
         };
         let (sender, commands) = mpsc::channel(8);
-        let (menu, status) = watch::channel(None);
         let mut runtime = Self {
             events: service.events(),
             overrides: service.game_manual_overrides(),
@@ -142,14 +119,13 @@ impl<H: Hardware> Runtime<H> {
                 AgentPower::Real
             },
             commands,
-            menu,
             next_poll: Some(Instant::now()),
             power_epoch: 0,
             detection_failed: false,
             last_phase: None,
         };
         runtime.publish();
-        Ok((runtime, SchedulerHandle(sender), status))
+        Ok((runtime, SchedulerHandle(sender)))
     }
 
     pub(super) async fn run(mut self, mut shutdown: oneshot::Receiver<()>) {
@@ -174,7 +150,7 @@ impl<H: Hardware> Runtime<H> {
                 command = self.commands.recv() => {
                     let Some(command) = command else { break; };
                     if !command.reply.is_closed() {
-                        let result = self.handle(command.operation).await;
+                        let result = self.handle(command.call).await;
                         let _ = command.reply.send(result);
                     }
                 }
@@ -333,32 +309,20 @@ impl<H: Hardware> Runtime<H> {
         {
             tracing::info!(?previous, phase = ?status.phase, active_games = status.active_games.len(), "game scheduler phase changed");
         }
-        let menu_state = status.enabled.then_some(status.paused);
-        self.menu.send_if_modified(|current| {
-            let changed = *current != menu_state;
-            *current = menu_state;
-            changed
-        });
         // The full process set remains available to arbitration and memory protection.
         status.active_games.truncate(24);
         self.service.update_game_scheduler_status(status);
     }
 
-    async fn handle(&mut self, operation: Operation) -> Result<Outcome, ApiError> {
+    async fn handle(&mut self, call: Call) -> Result<Outcome, ApiError> {
         self.drain_events();
-        match operation {
-            Operation::Call {
-                call: Call::GameSchedulerGetConfig,
-                ..
-            } => {
+        match call {
+            Call::GameSchedulerGetConfig => {
                 return Ok(Outcome::GameSchedulerConfig(Box::new(
                     self.scheduler.config().clone(),
                 )));
             }
-            Operation::Call {
-                call: Call::GameSchedulerReplaceConfig { revision, config },
-                ..
-            } => {
+            Call::GameSchedulerReplaceConfig { revision, config } => {
                 if self.scheduler.status().config_revision != revision {
                     return Err(ApiError::AutomationChanged);
                 }
@@ -378,15 +342,8 @@ impl<H: Hardware> Runtime<H> {
                 self.detector.lock().map_err(backend)?.config_changed();
                 self.tick().await;
             }
-            Operation::Call {
-                call: Call::GameSchedulerSetPaused { paused },
-                ..
-            } => self.pause(paused).await?,
-            Operation::TogglePause => self.pause(!self.scheduler.status().paused).await?,
-            Operation::Call {
-                call: Call::GameSchedulerDiscoverGames,
-                include_steam,
-            } => {
+            Call::GameSchedulerSetPaused { paused } => self.pause(paused).await?,
+            Call::GameSchedulerDiscoverGames => {
                 let games = if self.mock {
                     vec![mock_game()]
                 } else {
@@ -395,7 +352,7 @@ impl<H: Hardware> Runtime<H> {
                         detector
                             .lock()
                             .map_err(|_| io::Error::other("game detector lock poisoned"))?
-                            .discover_games(include_steam)
+                            .discover_games()
                     })
                     .await
                     .map_err(backend)?
@@ -403,14 +360,8 @@ impl<H: Hardware> Runtime<H> {
                 };
                 return Ok(Outcome::DiscoveredGames(bounded_discovery(games)));
             }
-            Operation::Call {
-                call: Call::GameSchedulerTestPopup,
-                ..
-            } => self.popup.preview(self.scheduler.config())?,
-            Operation::Call {
-                call: Call::GameSchedulerCleanMemory { mode },
-                ..
-            } => {
+            Call::GameSchedulerTestPopup => self.popup.preview(self.scheduler.config())?,
+            Call::GameSchedulerCleanMemory { mode } => {
                 if mode == MemoryCleanupMode::Disabled || self.scheduler.is_suspended() {
                     return Err(ApiError::InvalidValue);
                 }
@@ -466,7 +417,7 @@ fn backend(error: impl std::fmt::Display) -> ApiError {
 }
 
 fn config_fits_ipc(config: &GameSchedulerConfig) -> bool {
-    serde_json::to_vec(config).is_ok_and(|bytes| bytes.len() <= MAX_FRAME - 512)
+    serde_json::to_vec(config).is_ok_and(|bytes| bytes.len() <= MAX_GAME_CONFIG_BYTES)
 }
 
 fn bounded_discovery(games: Vec<DiscoveredGame>) -> Vec<DiscoveredGame> {

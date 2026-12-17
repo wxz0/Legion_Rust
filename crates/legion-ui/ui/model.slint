@@ -1,10 +1,81 @@
-export enum Page { dashboard, performance, gpu, battery, keyboard, automation, plugins, settings }
+export enum Page { dashboard, performance, gpu, battery, keyboard, automation, plugins, plugin-view, settings }
 export struct Info { label: string, value: string }
 export struct Metric { name: string, value: string, detail: string, fill: float, rows: [Info] }
 export struct Choice { label: string, value: int }
 export struct PowerControl { name: string, id: int, watts: int, low: int, high: int, step: int, unit: string, thermal: bool, choices: [int], choice-index: int }
 export struct Curve { label: string, plot: string, points: string }
-export struct PluginRow { id: string, enabled: bool, can-enable: bool, permissions: string }
+export struct PluginRow { id: string, enabled: bool, can-enable: bool, permissions: string, trust: string, has-sidebar-view: bool, sidebar-view-id: string }
+export struct PluginNavItem { plugin-id: string, view-id: string, title: string, symbol: string }
+export struct PluginControlItem {
+    id: string,
+    kind: string,
+    label: string,
+    description: string,
+    bool-value: bool,
+    int-value: int,
+    min-value: int,
+    max-value: int,
+    step-value: int,
+    unit: string,
+    text-value: string,
+    options: [string],
+    option-values: [string],
+    option-index: int,
+    tone: string,
+    danger: bool,
+    enabled: bool,
+}
+export struct PluginSectionItem {
+    plugin-id: string,
+    view-id: string,
+    title: string,
+    summary: string,
+    controls: [PluginControlItem],
+}
+export struct RegistryRow {
+    id: string,
+    name: string,
+    version: string,
+    summary: string,
+    trust: string,
+    kind: string,
+    slot-hint: string,
+    installed-version: string,
+    installed-enabled: bool,
+}
+export struct InstalledPluginRow {
+    id: string,
+    name: string,
+    version: string,
+    kind: string,
+    trust: string,
+    permissions: string,
+    slot-hint: string,
+    enabled: bool,
+    has-action: bool,
+    action-label: string,
+    sidebar-view-id: string,
+    error: string,
+}
+export struct LibrarySource { id: string, name: string, enabled: bool }
+export struct LibraryDirectory { path: string, enabled: bool }
+export struct LibraryPath { plugin: string, source: string, label: string, path: string }
+export struct LocalPluginRow {
+    id: string,
+    name: string,
+    kind: string,
+    version: string,
+    permissions: string,
+    slot-hint: string,
+    fingerprint: string,
+    file-count: int,
+    enabled: bool,
+    has-action: bool,
+    action-label: string,
+    sidebar-view-id: string,
+    error: string,
+}
+export enum ReleaseAction { check, download, install, cancel, catalog, library-refresh, add-directory, scan }
 export struct ConflictRow { id: int, name: string, status: string, can-stop: bool }
 export struct RuleRow { label: string, enabled: bool }
 export struct RuleFields { trigger: int, executable: string, celsius: int, cooldown: int }
@@ -33,7 +104,7 @@ export enum GameOption {
     profile-enabled, profile-target, path-match, profile-memory, profile-fn, profile-touchpad, profile-win,
 }
 export enum GameText { excluded, name, executable }
-export enum GameAction { apply, discard, preview, resume, discover, create, remove }
+export enum GameAction { apply, discard, preview, resume, discover, create, remove, toggle-profile }
 
 export struct OverlayLive {
     supported: bool, enabled: bool, visible: bool, drag-unlocked: bool, exclusive-fullscreen: bool,
@@ -53,6 +124,49 @@ export enum OverlayMetric {
 }
 
 export global Device {
+    in property <string> release-status;
+    in property <bool> release-available;
+    in property <bool> release-prepared;
+    in property <bool> release-busy;
+    in property <bool> registry-busy;
+    in property <string> registry-status;
+    in property <string> library-target: "game-library-scanner";
+    in property <string> official-scanner-version;
+    in property <bool> official-scanner-enabled;
+    in property <bool> library-slot-active;
+    in property <bool> local-allowed;
+    in property <bool> local-busy;
+    in property <string> local-status;
+    in property <[LocalPluginRow]> local-items;
+    in property <[InstalledPluginRow]> installed-plugins;
+    in property <[RegistryRow]> registry-items;
+    in property <string> library-version;
+    in property <bool> library-enabled;
+    in property <bool> library-auto-scan;
+    in property <[LibrarySource]> library-sources;
+    in property <[LibraryDirectory]> library-directories;
+    in property <[LibraryPath]> library-pending;
+    in property <string> library-scan-status;
+    in property <bool> library-scan-busy;
+    in property <[string]> library-errors;
+    callback release-action(ReleaseAction);
+    callback registry-download(string);
+    callback registry-uninstall(string);
+    callback installed-plugin-toggle(string, bool);
+    callback official-scanner-enable(bool);
+    callback open-plugin-slot(string);
+    callback library-configure(string);
+    callback local-allow(bool);
+    callback local-import();
+    callback local-toggle(string, string, bool);
+    callback local-remove(string);
+    callback library-enable(bool);
+    callback library-auto(bool);
+    callback library-source(string, bool);
+    callback library-path(string, string, string, bool);
+    callback library-directory(string, bool);
+    callback library-remove-directory(string);
+
     in-out property <bool> overlay-detail: false;
     in property <OverlayLive> overlay-live;
     in property <OverlayDraft> overlay-draft;
@@ -73,25 +187,28 @@ export global Device {
     in property <bool> game-dirty;
     in property <bool> game-stale;
     in property <bool> game-busy;
+    in property <bool> game-scanning;
     in property <string> game-message;
     in property <bool> game-error;
     in property <GamePolicyFields> game-policy;
     in property <GameProfileFields> game-profile;
+    in property <bool> game-profile-expanded;
     in property <int> game-index: -1;
     in property <[string]> game-profiles;
-    in property <[string]> game-discoveries;
-    in property <bool> game-discovered;
+    in property <string> game-scan-message;
+    in property <bool> game-scan-warning;
+    in property <bool> game-can-create;
     in property <bool> game-can-copy;
     in property <[GamePowerRow]> game-power;
     in property <[GameFanPoint]> game-fan-points;
     in property <int> game-fan;
     in property <int> game-default-fan;
-    out property <bool> game-editable: connected && game-live.supported && game-loaded && !game-busy;
+    out property <bool> game-browsable: connected && game-live.supported && game-loaded;
+    out property <bool> game-editable: game-browsable && !game-busy;
     callback game-option(GameOption, int);
     callback game-text(GameText, string);
     callback game-action(GameAction);
     callback game-select(int);
-    callback game-import(int);
     callback game-copy-custom(bool);
     callback game-set-power(int, bool, int);
     callback game-set-fan(bool, int);
@@ -122,6 +239,8 @@ export global Device {
     in property <string> model: "Legion Rust";
     in property <string> identity;
     in property <string> warning;
+    in property <string> agent-version-warning;
+    in property <string> agent-startup-notice;
     in-out property <string> error;
     in-out property <string> notice;
     in property <int> mode: -1;
@@ -200,6 +319,21 @@ export global Device {
     in property <[PluginRow]> plugins;
     in property <[string]> plugin-log;
     in property <bool> plugins-configured;
+    in property <[PluginNavItem]> plugin-nav-items;
+    in-out property <string> active-plugin-id;
+    in-out property <string> active-plugin-view-id;
+    in property <string> active-plugin-title;
+    in property <PluginSectionItem> active-plugin-view;
+    in property <[PluginSectionItem]> slot-dashboard-sections;
+    in property <[PluginSectionItem]> slot-performance-sections;
+    in property <[PluginSectionItem]> slot-gpu-sections;
+    in property <[PluginSectionItem]> slot-battery-sections;
+    in property <[PluginSectionItem]> slot-keyboard-sections;
+    callback select-plugin-view(string, string);
+    callback plugin-ui-toggle(string, string, string, bool);
+    callback plugin-ui-select(string, string, string, string);
+    callback plugin-ui-slider(string, string, string, int);
+    callback plugin-ui-button(string, string, string);
     in-out property <int> theme-mode;
     in property <bool> autostart;
     in property <bool> automation-supported;

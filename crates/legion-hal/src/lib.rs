@@ -185,6 +185,7 @@ impl Hardware for MockHardware {
     fn snapshot(&self) -> Snapshot {
         Snapshot {
             mock: true,
+            agent_version: None,
             performance_mode: self
                 .advanced
                 .custom_power

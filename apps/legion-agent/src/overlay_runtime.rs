@@ -20,20 +20,12 @@ use tokio::{
 pub(super) struct Handle(mpsc::Sender<Message>);
 
 struct Message {
-    call: Option<Call>,
+    call: Call,
     reply: oneshot::Sender<Result<Outcome, ApiError>>,
 }
 
 impl Handle {
     pub async fn request(&self, call: Call) -> Result<Outcome, ApiError> {
-        self.send(Some(call)).await
-    }
-
-    pub async fn toggle(&self) -> Result<(), ApiError> {
-        self.send(None).await.map(|_| ())
-    }
-
-    async fn send(&self, call: Option<Call>) -> Result<Outcome, ApiError> {
         let (reply, result) = oneshot::channel();
         self.0
             .send(Message { call, reply })
@@ -70,7 +62,6 @@ pub(super) struct Runtime<H> {
     input: mpsc::UnboundedReceiver<OverlayEvent>,
     requests: mpsc::Receiver<Message>,
     game: watch::Receiver<bool>,
-    tray_enabled: watch::Sender<bool>,
 }
 
 impl<H: Hardware> Runtime<H> {
@@ -78,7 +69,7 @@ impl<H: Hardware> Runtime<H> {
         service: Arc<LegionService<H>>,
         files: OverlayFiles,
         mock: bool,
-    ) -> (Self, Handle, watch::Receiver<bool>) {
+    ) -> (Self, Handle) {
         let loader = files.clone();
         let config = tokio::task::spawn_blocking(move || loader.load()).await
             .map_err(std::io::Error::other).and_then(|result| result)
@@ -90,7 +81,6 @@ impl<H: Hardware> Runtime<H> {
         let host = OverlayHost::start(events)
             .inspect_err(|error| tracing::warn!(%error, "overlay window unavailable"))
             .ok();
-        let (tray_enabled, tray) = watch::channel(config.enabled);
         let (handle, requests) = mpsc::channel(8);
         let game = service.game_activity();
         let runtime = Self {
@@ -112,11 +102,10 @@ impl<H: Hardware> Runtime<H> {
             input,
             requests,
             game,
-            tray_enabled,
         };
         runtime.register_hotkey();
         runtime.publish();
-        (runtime, Handle(handle), tray)
+        (runtime, Handle(handle))
     }
 
     pub async fn run(mut self, mut stop: oneshot::Receiver<()>) {
@@ -169,16 +158,16 @@ impl<H: Hardware> Runtime<H> {
         self.publish();
     }
 
-    async fn apply(&mut self, call: Option<Call>) -> Result<Outcome, ApiError> {
+    async fn apply(&mut self, call: Call) -> Result<Outcome, ApiError> {
         match call {
-            Some(Call::OverlayGetConfig) => {
+            Call::OverlayGetConfig => {
                 return Ok(Outcome::OverlayConfig(Box::new(self.config.clone())));
             }
-            Some(Call::OverlayReplaceConfig { revision, config }) => {
+            Call::OverlayReplaceConfig { revision, config } => {
                 self.replace(revision, *config).await?
             }
-            Some(Call::OverlaySetEnabled { enabled }) => self.set_enabled(enabled).await?,
-            Some(Call::OverlaySetDragMode { unlocked }) => {
+            Call::OverlaySetEnabled { enabled } => self.set_enabled(enabled).await?,
+            Call::OverlaySetDragMode { unlocked } => {
                 if unlocked
                     && (self.config.anchor != OverlayAnchor::Custom
                         || self.sampling.is_none()
@@ -190,7 +179,6 @@ impl<H: Hardware> Runtime<H> {
                 self.paint();
                 self.publish();
             }
-            None => self.set_enabled(!self.config.enabled).await?,
             _ => return Err(ApiError::Unsupported),
         }
         Ok(Outcome::Result(Box::new(self.service.snapshot())))
@@ -231,7 +219,6 @@ impl<H: Hardware> Runtime<H> {
         self.revision = self.revision.wrapping_add(1);
         self.drag_unlocked = false;
         self.render_failed = false;
-        self.tray_enabled.send_replace(self.config.enabled);
         if rebind {
             self.register_hotkey();
         }

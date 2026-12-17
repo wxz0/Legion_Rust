@@ -7,3 +7,8 @@ and license are linked in the README.
 
 `Cargo.lock` records the exact versions used to build the binaries. The
 corresponding source distributions are available from the crate registry.
+The Windows installer includes a resolved dependency index and the license
+files from those distributions in the installed `licenses` directory.
+
+The installer uses the Inno Setup engine. Its license is included in
+`licenses/Inno-Setup-LICENSE.txt`.

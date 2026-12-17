@@ -3,6 +3,7 @@ import { Device, PowerControl } from "../model.slint";
 import { Theme } from "../theme/tokens.slint";
 import { Action, Detail, Heading, Panel } from "../components/controls.slint";
 import { FanCurve, FanEditor } from "../components/fan_curve.slint";
+import { PluginSlotHost } from "../components/plugin_ui.slint";
 
 component LimitControl inherits VerticalLayout {
     in property <PowerControl> limit;
@@ -87,5 +88,8 @@ export component PerformancePage inherits VerticalLayout {
             Heading { text: "固件风扇曲线"; }
             for curve in Device.fans: FanCurve { curve: curve; }
         }
+    }
+    if Device.slot-performance-sections.length > 0: PluginSlotHost {
+        sections: Device.slot-performance-sections;
     }
 }

@@ -55,7 +55,7 @@ async fn mock_game_visibility_releases_sampling_and_failed_revisions_preserve_di
     let fixture = Fixture::new();
     let files = OverlayFiles::new(true, Some(fixture.0.clone()));
     let service = Arc::new(LegionService::new(MockHardware::default()));
-    let (mut runtime, _, _) = Runtime::initialize(service.clone(), files.clone(), true).await;
+    let (mut runtime, _) = Runtime::initialize(service.clone(), files.clone(), true).await;
     let config = OverlayConfig {
         enabled: true,
         display_mode: OverlayDisplayMode::OnlyInGame,
@@ -107,7 +107,7 @@ async fn mock_game_visibility_releases_sampling_and_failed_revisions_preserve_di
     fs::write(&path, "invalid = [").unwrap();
     assert!(files.load().is_err());
     drop(runtime);
-    let (runtime, _, _) = Runtime::initialize(service, files, true).await;
+    let (runtime, _) = Runtime::initialize(service, files, true).await;
     assert!(!runtime.config.enabled);
     assert_eq!(fs::read_to_string(path).unwrap(), "invalid = [");
 }

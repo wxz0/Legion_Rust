@@ -36,10 +36,24 @@ pub enum IpcError {
 pub trait Handler: Send + Sync + 'static {
     fn subscribe(&self, poll_gpu: bool) -> (watch::Receiver<Snapshot>, impl Send);
     fn dispatch(&self, call: Call) -> impl Future<Output = Result<Snapshot, ApiError>> + Send;
+    fn on_shutdown_acknowledged(&self) {}
     fn dispatch_game(
         &self,
         _call: Call,
         _include_steam: bool,
+    ) -> impl Future<Output = Result<Outcome, ApiError>> + Send {
+        std::future::ready(Err(ApiError::Unsupported))
+    }
+    fn dispatch_discovery(
+        &self,
+        include_steam: bool,
+        _extended: bool,
+    ) -> impl Future<Output = Result<Outcome, ApiError>> + Send {
+        self.dispatch_game(Call::GameSchedulerDiscoverGames, include_steam)
+    }
+    fn dispatch_plugin_registry(
+        &self,
+        _call: Call,
     ) -> impl Future<Output = Result<Outcome, ApiError>> + Send {
         std::future::ready(Err(ApiError::Unsupported))
     }
@@ -92,29 +106,39 @@ async fn serve_connection(pipe: NamedPipeServer, handler: &impl Handler) -> Resu
     let id = request.id;
     let game_call = request.call.is_game_scheduler();
     let overlay_call = request.call.is_overlay();
+    let plugin_call = request.call.is_plugin_registry();
+    let shutdown = matches!(request.call, Call::Shutdown);
     let mut subscription = None;
     let godmode_v2 = request.godmode_v2;
     let power_settings = request.power_settings;
     let display_controls = request.display_controls;
     let peripheral_locks = request.peripheral_locks;
-    let result = if request.version == VERSION && game_call {
-        handler
-            .dispatch_game(request.call, request.include_steam)
-            .await
-    } else if request.version == VERSION && overlay_call {
-        handler.dispatch_overlay(request.call).await
-    } else if request.version == VERSION
-        && matches!(request.call, Call::Subscribe | Call::SubscribePassive)
-    {
-        let (mut stream, interest) = handler.subscribe(matches!(request.call, Call::Subscribe));
-        let initial = stream.borrow_and_update().clone();
-        subscription = Some((stream, interest));
-        Ok(Outcome::Result(Box::new(initial)))
-    } else {
-        dispatch_snapshot(handler, request)
-            .await
-            .map(|snapshot| Outcome::Result(Box::new(snapshot)))
-    };
+    let result =
+        if request.version == VERSION && matches!(request.call, Call::GameSchedulerDiscoverGames) {
+            handler
+                .dispatch_discovery(request.include_steam, request.plugin_game_discovery)
+                .await
+        } else if request.version == VERSION && plugin_call && request.plugin_game_discovery {
+            handler.dispatch_plugin_registry(request.call).await
+        } else if request.version == VERSION && game_call {
+            handler
+                .dispatch_game(request.call, request.include_steam)
+                .await
+        } else if request.version == VERSION && overlay_call {
+            handler.dispatch_overlay(request.call).await
+        } else if request.version == VERSION
+            && matches!(request.call, Call::Subscribe | Call::SubscribePassive)
+        {
+            let (mut stream, interest) = handler.subscribe(matches!(request.call, Call::Subscribe));
+            let initial = stream.borrow_and_update().clone();
+            subscription = Some((stream, interest));
+            Ok(Outcome::Result(Box::new(initial)))
+        } else {
+            dispatch_snapshot(handler, request)
+                .await
+                .map(|snapshot| Outcome::Result(Box::new(snapshot)))
+        };
+    let accepted_shutdown = shutdown && result.is_ok();
     let outcome = match result {
         Ok(Outcome::Result(snapshot)) => Outcome::Result(Box::new(legion_protocol::adapt_state(
             *snapshot,
@@ -131,7 +155,7 @@ async fn serve_connection(pipe: NamedPipeServer, handler: &impl Handler) -> Resu
         id,
         outcome,
     });
-    if (game_call || overlay_call)
+    if (game_call || overlay_call || plugin_call)
         && serde_json::to_vec(&response)
             .map_err(io::Error::other)?
             .len()
@@ -144,6 +168,9 @@ async fn serve_connection(pipe: NamedPipeServer, handler: &impl Handler) -> Resu
         });
     }
     send(&mut pipe, &response).await?;
+    if accepted_shutdown {
+        handler.on_shutdown_acknowledged();
+    }
     if let Some((mut stream, _interest)) = subscription {
         let mut unexpected = [0];
         loop {
@@ -165,6 +192,9 @@ async fn serve_connection(pipe: NamedPipeServer, handler: &impl Handler) -> Resu
 async fn dispatch_snapshot(handler: &impl Handler, request: Request) -> Result<Snapshot, ApiError> {
     if request.version != VERSION {
         return Err(ApiError::IncompatibleVersion);
+    }
+    if matches!(request.call, Call::Shutdown) && !request.lifecycle {
+        return Err(ApiError::Unsupported);
     }
     if (!request.godmode_v2
         || !request.power_settings
@@ -206,7 +236,12 @@ pub async fn request_outcome(
     id: u64,
     call: Call,
 ) -> Result<Outcome, IpcError> {
-    let (_, outcome) = connect(endpoint, id, call).await?;
+    let (_, outcome) = connect(endpoint, id, call, false).await?;
+    Ok(outcome)
+}
+
+pub async fn discovery_report(endpoint: &Endpoint, id: u64) -> Result<Outcome, IpcError> {
+    let (_, outcome) = connect(endpoint, id, Call::GameSchedulerDiscoverGames, true).await?;
     Ok(outcome)
 }
 
@@ -240,7 +275,7 @@ pub async fn subscribe_with_gpu(
     } else {
         Call::SubscribePassive
     };
-    let (pipe, outcome) = connect(endpoint, id, call).await?;
+    let (pipe, outcome) = connect(endpoint, id, call, false).await?;
     match outcome {
         Outcome::Result(snapshot) => Ok((*snapshot, Subscription { pipe })),
         _ => Err(IpcError::UnexpectedResponse),
@@ -251,6 +286,7 @@ async fn connect(
     endpoint: &Endpoint,
     id: u64,
     call: Call,
+    discovery: bool,
 ) -> Result<(BufStream<NamedPipeClient>, Outcome), IpcError> {
     let pipe = timeout(IO_TIMEOUT, async {
         loop {
@@ -265,12 +301,14 @@ async fn connect(
     .map_err(|_| IpcError::Timeout)??;
     let mut pipe = BufStream::new(pipe);
     // Only Windows management requests may wait for multiple system transitions.
-    let response_timeout = if matches!(
+    let response_timeout = if matches!(call, Call::PluginApproveUnsigned { .. }) {
+        Duration::from_secs(150)
+    } else if matches!(
         call,
         Call::ManageConflictSuite { .. } | Call::ManageLenovoStartup { .. }
     ) {
         Duration::from_secs(35)
-    } else if call.is_game_scheduler() {
+    } else if call.is_game_scheduler() || call.is_plugin_registry() {
         Duration::from_secs(15)
     } else {
         IO_TIMEOUT
@@ -285,6 +323,8 @@ async fn connect(
             display_controls: true,
             peripheral_locks: true,
             include_steam: matches!(call, Call::GameSchedulerDiscoverGames),
+            lifecycle: true,
+            plugin_game_discovery: discovery || call.is_plugin_registry(),
             call,
         },
     )
@@ -326,7 +366,7 @@ mod tests {
     use super::*;
     use legion_common::PerformanceMode;
 
-    struct TestHandler(watch::Sender<Snapshot>);
+    struct TestHandler(watch::Sender<Snapshot>, Arc<tokio::sync::Notify>);
 
     impl Handler for TestHandler {
         fn subscribe(&self, _poll_gpu: bool) -> (watch::Receiver<Snapshot>, impl Send) {
@@ -339,6 +379,10 @@ mod tests {
                     .send_modify(|state| state.performance_mode = Some(mode));
             }
             Ok(self.0.borrow().clone())
+        }
+
+        fn on_shutdown_acknowledged(&self) {
+            self.1.notify_one();
         }
 
         async fn dispatch_game(
@@ -359,8 +403,13 @@ mod tests {
     #[tokio::test]
     async fn named_pipe_delivers_snapshot_events_and_reconnects() {
         let endpoint = pipe::test_endpoint().unwrap();
+        let instance = endpoint.claim_agent().unwrap().unwrap();
+        assert!(endpoint.claim_agent().unwrap().is_none());
+        drop(instance);
+        let _instance = endpoint.claim_agent().unwrap().unwrap();
         let initial = Snapshot {
             mock: true,
+            agent_version: None,
             performance_mode: Some(PerformanceMode::Balanced),
             performance_modes: vec![PerformanceMode::Quiet, PerformanceMode::Balanced],
             battery_conservation: None,
@@ -372,10 +421,11 @@ mod tests {
             extensions: None,
         };
         let (state, _) = watch::channel(initial.clone());
+        let stop = Arc::new(tokio::sync::Notify::new());
         let server = tokio::spawn(
             Server::bind(endpoint.clone())
                 .unwrap()
-                .run(TestHandler(state)),
+                .run(TestHandler(state, stop.clone())),
         );
         let (snapshot, mut stream) = subscribe(&endpoint, 1).await.unwrap();
         assert!(
@@ -403,6 +453,11 @@ mod tests {
 
         let (reconnected, _) = subscribe(&endpoint, 3).await.unwrap();
         assert_eq!(reconnected, updated);
+        assert_eq!(
+            request(&endpoint, 7, Call::Shutdown).await.unwrap(),
+            updated
+        );
+        timeout(IO_TIMEOUT, stop.notified()).await.unwrap();
         server.abort();
     }
 }

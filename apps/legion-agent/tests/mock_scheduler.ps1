@@ -1,7 +1,7 @@
 # Build LegionAgent and LegionCLI before running. Uses a private mock pipe and a sleeping fixture.
 param(
-    [string]$BinDir = 'target/dev-game/debug',
-    [string]$WorkRoot = 'target/dev-game/wpg4-smoke',
+    [string]$BinDir = 'target/debug',
+    [string]$WorkRoot = (Join-Path ([IO.Path]::GetTempPath()) 'LegionRust-scheduler-smoke'),
     [switch]$DesktopEditor
 )
 $ErrorActionPreference = 'Stop'
@@ -18,6 +18,7 @@ $oldInstance = $env:LEGION_MOCK_INSTANCE
 $oldLogLevel = $env:RUST_LOG
 $agent = $null
 $fixture = $null
+$desktopTest = $null
 
 function Assert-That([bool]$Condition, [string]$Message) {
     if (!$Condition) { throw $Message }
@@ -42,6 +43,15 @@ function Start-MockAgent([string]$Log, [string]$Power = 'ac') {
 }
 
 try {
+    if ($DesktopEditor) {
+        # Build the test before starting the private Agent so no Agent executable is in use.
+        $artifacts = & cargo test -p legion-ui --offline --locked --no-run --message-format=json
+        if ($LASTEXITCODE -ne 0) { throw 'Failed to build the desktop game scheduler IPC smoke test.' }
+        $desktopTest = $artifacts | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object {
+            $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'legion_ui' -and $_.executable
+        } | Select-Object -ExpandProperty executable -First 1
+        if (!$desktopTest) { throw 'Desktop game scheduler test executable was not found.' }
+    }
     $env:LEGION_MOCK_INSTANCE = $instance
     $env:RUST_LOG = 'info'
     @'
@@ -132,8 +142,20 @@ fn main() {
     Assert-That (!$state.enabled -and $state.phase.kind -eq 'disabled') 'Disable did not round-trip.'
 
     if ($DesktopEditor) {
-        & cargo test -p legion-ui --offline --locked game_editor_mock_ipc -- --ignored
+        & $desktopTest game_editor_mock_ipc --ignored
         if ($LASTEXITCODE -ne 0) { throw 'Desktop game scheduler IPC smoke test failed.' }
+
+        Stop-Process -InputObject $agent
+        if (!$agent.WaitForExit(3000)) { throw 'Mock Agent did not exit before reloading the scanned game.' }
+        $agent = Start-MockAgent (Join-Path $dir 'agent-scanned.stderr.txt')
+        $null = Wait-Phase 'disabled'
+        $null = Invoke-Cli @('game-scheduler', 'on')
+        $stopFile = Join-Path $dir 'game-scanned.stop'
+        $fixture = Start-Process -FilePath $fixtureExe -ArgumentList ('"{0}"' -f $stopFile) -WindowStyle Hidden -PassThru
+        $active = Wait-Phase 'active'
+        Assert-That ($active.active_profile_name -eq 'WP-G5 scanned game') 'The scanned game did not schedule after restarting the Agent.'
+        $null = New-Item -ItemType File -Path $stopFile
+        if (!$fixture.WaitForExit(3000)) { throw 'Scanned game fixture did not exit.' }
     }
 
     Stop-Process -InputObject $agent

@@ -7,7 +7,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use legion_common::game_scheduler::{DiscoveredGame, GameSource};
+use legion_common::{
+    game_scheduler::{DiscoveredGame, GameSource},
+    plugin_discovery::{RegisteredInstall, is_auxiliary_executable},
+};
 use windows_sys::{
     Win32::{
         Foundation::{
@@ -18,8 +21,9 @@ use windows_sys::{
         },
         System::{
             Registry::{
-                HKEY, KEY_READ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegCloseKey, RegEnumKeyExW,
-                RegGetValueW, RegOpenCurrentUser, RegOpenKeyExW,
+                HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY,
+                RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegCloseKey, RegEnumKeyExW, RegGetValueW,
+                RegOpenCurrentUser, RegOpenKeyExW,
             },
             SystemInformation::GetWindowsDirectoryW,
             WindowsProgramming::DRIVE_FIXED,
@@ -31,7 +35,63 @@ use windows_sys::{
 use super::interactive_user;
 
 mod steam;
-pub use steam::discover_steam_games;
+pub use steam::steam_roots;
+
+pub fn ubisoft_installs() -> io::Result<Vec<RegisteredInstall>> {
+    let mut installs = BTreeMap::new();
+    for view in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
+        let Some(root) = Key::open_with(
+            HKEY_LOCAL_MACHINE,
+            w!("SOFTWARE\\Ubisoft\\Launcher\\Installs"),
+            KEY_READ | view,
+        )?
+        else {
+            continue;
+        };
+        for index in 0..256 {
+            let mut name = [0u16; 256];
+            let mut len = name.len() as u32;
+            let status_code = unsafe {
+                RegEnumKeyExW(
+                    root.0,
+                    index,
+                    name.as_mut_ptr(),
+                    &mut len,
+                    null(),
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                )
+            };
+            if status_code == ERROR_NO_MORE_ITEMS {
+                break;
+            }
+            status(status_code)?;
+            let id = String::from_utf16_lossy(&name[..len as usize]);
+            if id.is_empty() || !id.bytes().all(|ch| ch.is_ascii_digit()) {
+                continue;
+            }
+            let Some(key) = Key::open_with(root.0, name.as_ptr(), KEY_READ | view)? else {
+                continue;
+            };
+            let Some(directory) = key
+                .string(w!("InstallDir"))
+                .and_then(|path| normalize_local(&path))
+            else {
+                continue;
+            };
+            let executable = key.string(w!("Executable"));
+            installs
+                .entry((directory.clone(), id.clone()))
+                .or_insert(RegisteredInstall {
+                    id,
+                    directory,
+                    executable,
+                });
+        }
+    }
+    Ok(installs.into_values().collect())
+}
 
 const MAX_ENTRIES: u32 = 4096;
 const MAX_VERSION_INFO_BYTES: u32 = 4 * 1024 * 1024;
@@ -129,7 +189,7 @@ fn read_store_with_cache(
         let Some(raw_path) = entry.string(w!("MatchedExeFullPath")) else {
             continue;
         };
-        let Some(path) = eligible_path(&raw_path, &windows_dir) else {
+        let Some(path) = eligible_discovery_path(&raw_path, &windows_dir) else {
             continue;
         };
         // The Windows flags are undocumented and are not proof that an entry is an eligible game.
@@ -376,6 +436,14 @@ pub fn eligible_path(path: &str, windows: &str) -> Option<String> {
     (path.ends_with(".exe") && !under(&path, windows)).then_some(path)
 }
 
+pub fn discovery_executable(path: &str) -> Option<String> {
+    eligible_discovery_path(path, &windows_directory().ok()?)
+}
+
+fn eligible_discovery_path(path: &str, windows: &str) -> Option<String> {
+    eligible_path(path, windows).filter(|path| !is_auxiliary_executable(path))
+}
+
 struct Key(HKEY);
 
 impl Drop for Key {
@@ -386,8 +454,12 @@ impl Drop for Key {
 
 impl Key {
     fn open(&self, subkey: *const u16) -> io::Result<Option<Self>> {
+        Self::open_with(self.0, subkey, KEY_READ)
+    }
+
+    fn open_with(root: HKEY, subkey: *const u16, access: u32) -> io::Result<Option<Self>> {
         let mut key = null_mut();
-        match unsafe { RegOpenKeyExW(self.0, subkey, 0, KEY_READ, &mut key) } {
+        match unsafe { RegOpenKeyExW(root, subkey, 0, access, &mut key) } {
             ERROR_SUCCESS => Ok(Some(Self(key))),
             ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(None),
             err => Err(io::Error::from_raw_os_error(err as i32)),
@@ -466,6 +538,18 @@ mod tests {
         ] {
             assert!(eligible_path(bad, windows).is_none(), "{bad}");
         }
+    }
+
+    #[test]
+    fn discovery_skips_auxiliary_executables_in_game_directories() {
+        let windows = r"c:\windows";
+        assert!(
+            eligible_discovery_path(r"D:\Games\REPO\UnityCrashHandler64.exe", windows).is_none()
+        );
+        assert_eq!(
+            eligible_discovery_path(r"D:\Games\REPO\REPO.exe", windows).as_deref(),
+            Some(r"d:\games\repo\repo.exe")
+        );
     }
 
     #[test]

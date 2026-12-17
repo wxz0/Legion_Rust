@@ -2,6 +2,7 @@ import { LineEdit, Slider } from "std-widgets.slint";
 import { Device } from "../model.slint";
 import { Theme } from "../theme/tokens.slint";
 import { Action, Detail, Divider, Heading, Panel, ToggleRow } from "../components/controls.slint";
+import { PluginSlotHost } from "../components/plugin_ui.slint";
 
 component Zone inherits VerticalLayout {
     in property <string> label;
@@ -112,5 +113,8 @@ export component KeyboardPage inherits VerticalLayout {
                 toggled(value) => { Device.set-logo(value); }
             }
         }
+    }
+    if Device.slot-keyboard-sections.length > 0: PluginSlotHost {
+        sections: Device.slot-keyboard-sections;
     }
 }

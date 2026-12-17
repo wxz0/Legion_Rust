@@ -7,15 +7,28 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use legion_common::game_scheduler::{DiscoveredGame, GameSchedulerConfig, MemoryCleanupMode};
 use legion_common::overlay::OverlayConfig;
+use legion_common::plugin_discovery::{
+    Candidate, LocalPlugins, ScanResult, Settings, is_auxiliary_executable,
+};
 use legion_common::{AdvancedAction, AutomationRule, PerformanceMode, PowerSetting, Snapshot};
 pub use legion_ipc::IpcError;
 use legion_ipc::{Endpoint, Subscription};
-pub use legion_protocol::ApiError;
+pub use legion_protocol::{ApiError, MAX_GAME_CONFIG_BYTES};
 use legion_protocol::{Call, Outcome};
 
 pub struct Client {
     endpoint: Endpoint,
     sequence: AtomicU64,
+    guard_controls: bool,
+}
+
+pub enum LocalPluginAction {
+    Status,
+    Allow(bool),
+    Import(String),
+    Approve { id: String, fingerprint: String },
+    Revoke(String),
+    Remove(String),
 }
 
 impl Client {
@@ -23,7 +36,24 @@ impl Client {
         Ok(Self {
             endpoint: Endpoint::current(mock)?,
             sequence: AtomicU64::new(1),
+            guard_controls: false,
         })
+    }
+
+    pub fn for_desktop(mock: bool) -> Result<Self, IpcError> {
+        Ok(Self {
+            guard_controls: true,
+            ..Self::new(mock)?
+        })
+    }
+
+    pub async fn shutdown(&self) -> Result<(), IpcError> {
+        self.request(Call::Shutdown).await.map(|_| ())
+    }
+
+    pub async fn shutdown_process(mut self, pid: u32) -> Result<(), IpcError> {
+        self.endpoint.expect_server_pid(pid);
+        self.shutdown().await
     }
 
     pub async fn snapshot(&self) -> Result<Snapshot, IpcError> {
@@ -88,6 +118,22 @@ impl Client {
         self.request(Call::SetPluginEnabled { id, enabled }).await
     }
 
+    pub async fn plugin_ui_action(
+        &self,
+        plugin_id: String,
+        view_id: String,
+        control_id: String,
+        value: legion_common::plugin_ui::UiActionValue,
+    ) -> Result<Snapshot, IpcError> {
+        self.request(Call::PluginUiAction {
+            plugin_id,
+            view_id,
+            control_id,
+            value,
+        })
+        .await
+    }
+
     // Calling again after a disconnect always retrieves a fresh snapshot first.
     pub async fn subscribe(&self) -> Result<(Snapshot, Subscription), IpcError> {
         legion_ipc::subscribe(&self.endpoint, self.next_id()).await
@@ -142,6 +188,101 @@ impl Client {
         }
     }
 
+    pub async fn discovery_report(&self) -> Result<ScanResult, IpcError> {
+        let mut report = match legion_ipc::discovery_report(&self.endpoint, self.next_id()).await? {
+            Outcome::DiscoveryReport(report) => *report,
+            Outcome::DiscoveredGames(games) => ScanResult {
+                candidates: games
+                    .into_iter()
+                    .map(|game| Candidate {
+                        game,
+                        plugin_id: None,
+                        platform_id: None,
+                        additional_sources: Vec::new(),
+                    })
+                    .collect(),
+                ..ScanResult::default()
+            },
+            _ => return Err(IpcError::UnexpectedResponse),
+        };
+        // Older Agents may return auxiliary programs in either response format.
+        report
+            .candidates
+            .retain(|candidate| !is_auxiliary_executable(&candidate.game.executable));
+        Ok(report)
+    }
+
+    pub async fn plugin_install_local(
+        &self,
+        id: String,
+        version: String,
+    ) -> Result<Settings, IpcError> {
+        self.plugin_request(Call::PluginInstallLocal { id, version })
+            .await
+    }
+
+    pub async fn plugin_uninstall(&self, id: String) -> Result<Settings, IpcError> {
+        self.plugin_request(Call::PluginUninstall { id }).await
+    }
+
+    pub async fn set_installed_plugin_enabled(
+        &self,
+        id: String,
+        enabled: bool,
+    ) -> Result<LocalPlugins, IpcError> {
+        let call = Call::PluginSetInstalledEnabled { id, enabled };
+        self.check_control(&call).await?;
+        match legion_ipc::request_outcome(&self.endpoint, self.next_id(), call).await? {
+            Outcome::LocalPlugins(status) => Ok(*status),
+            _ => Err(IpcError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn plugin_discovery_settings(&self, id: String) -> Result<Settings, IpcError> {
+        self.plugin_request(Call::PluginGetDiscoverySettings { id })
+            .await
+    }
+
+    pub async fn replace_plugin_discovery_settings(
+        &self,
+        id: String,
+        revision: u32,
+        settings: Settings,
+    ) -> Result<Settings, IpcError> {
+        self.plugin_request(Call::PluginReplaceDiscoverySettings {
+            id,
+            revision,
+            settings: Box::new(settings),
+        })
+        .await
+    }
+
+    async fn plugin_request(&self, call: Call) -> Result<Settings, IpcError> {
+        self.check_control(&call).await?;
+        match legion_ipc::request_outcome(&self.endpoint, self.next_id(), call).await? {
+            Outcome::PluginDiscoverySettings(settings) => Ok(*settings),
+            _ => Err(IpcError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn local_plugins(&self, action: LocalPluginAction) -> Result<LocalPlugins, IpcError> {
+        let call = match action {
+            LocalPluginAction::Status => Call::PluginLocalStatus,
+            LocalPluginAction::Allow(allow) => Call::PluginAllowUnsigned { allow },
+            LocalPluginAction::Import(directory) => Call::PluginImportUnsigned { directory },
+            LocalPluginAction::Approve { id, fingerprint } => {
+                Call::PluginApproveUnsigned { id, fingerprint }
+            }
+            LocalPluginAction::Revoke(id) => Call::PluginRevokeUnsigned { id },
+            LocalPluginAction::Remove(id) => Call::PluginRemoveUnsigned { id },
+        };
+        self.check_control(&call).await?;
+        match legion_ipc::request_outcome(&self.endpoint, self.next_id(), call).await? {
+            Outcome::LocalPlugins(status) => Ok(*status),
+            _ => Err(IpcError::UnexpectedResponse),
+        }
+    }
+
     pub async fn test_game_popup(&self) -> Result<Snapshot, IpcError> {
         self.request(Call::GameSchedulerTestPopup).await
     }
@@ -180,10 +321,40 @@ impl Client {
     }
 
     async fn request(&self, call: Call) -> Result<Snapshot, IpcError> {
+        self.check_control(&call).await?;
         legion_ipc::request(&self.endpoint, self.next_id(), call).await
+    }
+
+    async fn check_control(&self, call: &Call) -> Result<(), IpcError> {
+        if self.guard_controls && call.is_control_write() {
+            let state = legion_ipc::request(&self.endpoint, self.next_id(), Call::GetState).await?;
+            if control_version_mismatch(&state) {
+                return Err(IpcError::Api(ApiError::IncompatibleVersion));
+            }
+        }
+        Ok(())
     }
 
     fn next_id(&self) -> u64 {
         self.sequence.fetch_add(1, Ordering::Relaxed)
+    }
+}
+
+pub fn control_version_mismatch(state: &Snapshot) -> bool {
+    state.agent_version.as_deref() != Some(env!("CARGO_PKG_VERSION"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_writes_require_the_same_agent_version() {
+        let mut state: Snapshot = serde_json::from_str(r#"{"mock": true}"#).unwrap();
+        assert!(control_version_mismatch(&state));
+        state.agent_version = Some("0.0.1".into());
+        assert!(control_version_mismatch(&state));
+        state.agent_version = Some(env!("CARGO_PKG_VERSION").into());
+        assert!(!control_version_mismatch(&state));
     }
 }

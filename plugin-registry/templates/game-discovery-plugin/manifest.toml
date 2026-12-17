@@ -1,0 +1,7 @@
+id = "example-discovery"
+version = "0.1.0"
+host_version = 2
+kind = "game_discovery"
+trust_tier = "community"
+permissions = ["game_discovery_read"]
+sources = ["custom_dir"]

@@ -1,0 +1,17 @@
+[package]
+name = "legion-update"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+legion-trust.workspace = true
+reqwest = { version = "0.13", default-features = false, features = ["native-tls"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+tempfile = "3"
+windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

@@ -3,6 +3,8 @@ mod automation;
 pub mod game_scheduler;
 #[cfg(windows)]
 pub mod overlay_config;
+#[cfg(windows)]
+pub mod plugin_discovery;
 mod presets;
 #[cfg(any(windows, test))]
 mod user_config;
@@ -29,6 +31,7 @@ use game_scheduler::SoftwareMode;
 pub struct LegionService<H> {
     hardware: Mutex<(H, Arbiter)>,
     state: watch::Sender<Snapshot>,
+    control_state: watch::Sender<(Option<PerformanceMode>, Option<bool>)>,
     events: broadcast::Sender<AutomationEvent>,
     lease_changed: Notify,
     manual_overrides: broadcast::Sender<ManualOverrideEvent>,
@@ -54,10 +57,14 @@ impl Drop for SamplingInterest {
 
 impl<H: Hardware> LegionService<H> {
     pub fn new(hardware: H) -> Self {
-        let (state, _) = watch::channel(hardware.snapshot());
+        let snapshot = hardware.snapshot();
+        let control_state =
+            watch::channel((snapshot.performance_mode, snapshot.battery_conservation)).0;
+        let (state, _) = watch::channel(snapshot);
         Self {
             hardware: Mutex::new((hardware, Arbiter::default())),
             state,
+            control_state,
             events: broadcast::channel(32).0,
             lease_changed: Notify::new(),
             manual_overrides: broadcast::channel(32).0,
@@ -85,6 +92,15 @@ impl<H: Hardware> LegionService<H> {
 
     pub fn snapshot(&self) -> Snapshot {
         self.state.borrow().clone()
+    }
+
+    pub fn control_state(&self) -> watch::Receiver<(Option<PerformanceMode>, Option<bool>)> {
+        self.control_state.subscribe()
+    }
+
+    pub fn set_agent_version(&self, version: &str) {
+        self.state
+            .send_modify(|state| state.agent_version = Some(version.into()));
     }
 
     pub fn events(&self) -> broadcast::Receiver<AutomationEvent> {
@@ -358,18 +374,21 @@ impl<H: Hardware> LegionService<H> {
         active: Vec<String>,
         plugins: Option<Vec<PluginInfo>>,
         log: Vec<String>,
+        plugin_ui: Vec<legion_common::plugin_ui::UiContribution>,
     ) {
         self.state.send_if_modified(|state| {
             let extensions = state.extensions.get_or_insert_with(Default::default);
             if state.active_plugins == active
                 && extensions.plugins == plugins
                 && extensions.plugin_log == log
+                && extensions.plugin_ui == plugin_ui
             {
                 return false;
             }
             state.active_plugins = active;
             extensions.plugins = plugins;
             extensions.plugin_log = log;
+            extensions.plugin_ui = plugin_ui;
             true
         });
     }
@@ -382,11 +401,18 @@ impl<H: Hardware> LegionService<H> {
                 .discrete_gpu
                 .clone_from(&current.advanced.discrete_gpu);
             snapshot.active_plugins.clone_from(&current.active_plugins);
+            snapshot.agent_version.clone_from(&current.agent_version);
             snapshot.extensions.clone_from(&current.extensions);
             if *current == snapshot {
                 return false;
             }
+            let control = (snapshot.performance_mode, snapshot.battery_conservation);
+            let control_changed =
+                (current.performance_mode, current.battery_conservation) != control;
             current.clone_from(&snapshot);
+            if control_changed {
+                self.control_state.send_replace(control);
+            }
             true
         });
         snapshot
@@ -769,4 +795,35 @@ fn battery_only_subscription_does_not_request_gpu_samples() {
     assert_eq!(*service.gpu_clients.borrow(), 1);
     drop((dashboard, active));
     assert_eq!(*service.gpu_clients.borrow(), 0);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn control_state_subscription_does_not_request_samples() {
+    let service = LegionService::new(legion_hal::MockHardware::default());
+    let mut control = service.control_state();
+    assert_eq!(service.state.receiver_count(), 0);
+    assert_eq!(
+        *control.borrow(),
+        (Some(PerformanceMode::Balanced), Some(false))
+    );
+
+    service.set_agent_version("test");
+    assert!(!control.has_changed().unwrap());
+    service
+        .set_performance(PerformanceMode::Quiet)
+        .await
+        .unwrap();
+    assert!(control.has_changed().unwrap());
+    assert_eq!(
+        *control.borrow_and_update(),
+        (Some(PerformanceMode::Quiet), Some(false))
+    );
+    service.set_battery_conservation(true).await.unwrap();
+    assert!(control.has_changed().unwrap());
+    assert_eq!(
+        *control.borrow_and_update(),
+        (Some(PerformanceMode::Quiet), Some(true))
+    );
+    assert_eq!(service.state.receiver_count(), 0);
 }

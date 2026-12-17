@@ -25,9 +25,127 @@ pub fn set(exe: &Path, enabled: bool) -> Result<bool, HalError> {
     operation(exe, Some(enabled))
 }
 
+pub fn pause_installed_task() -> Result<Option<bool>, HalError> {
+    maintain_task(|_, task| {
+        let enabled = logon_enabled(task)?;
+        unsafe { task.SetEnabled(VARIANT_FALSE).map_err(map)? };
+        Ok(enabled)
+    })
+}
+
+pub fn resume_installed_task() -> Result<(), HalError> {
+    maintain_task(|_, task| unsafe { task.SetEnabled(VARIANT_TRUE).map_err(map) }).map(|_| ())
+}
+
+pub fn remove_installed_task() -> Result<(), HalError> {
+    maintain_task(|folder, _| unsafe { folder.DeleteTask(&BSTR::from(TASK), 0).map_err(map) })
+        .map(|_| ())
+}
+
+fn maintain_task<T>(
+    action: impl FnOnce(&ITaskFolder, &IRegisteredTask) -> Result<T, HalError>,
+) -> Result<Option<T>, HalError> {
+    let installed =
+        super::app_data::install_agent().map_err(|error| HalError::Backend(error.to_string()))?;
+    let sid = user_sid()?;
+    let (_apartment, service) = connect()?;
+    let Some(folder) = optional(unsafe { service.GetFolder(&BSTR::from(FOLDER)) })? else {
+        return Ok(None);
+    };
+    let Some(task) = optional(unsafe { folder.GetTask(&BSTR::from(TASK)) })? else {
+        return Ok(None);
+    };
+    ensure_owned(&task, &marker(&sid))?;
+    if !matches_path(&task, &installed)? {
+        return Err(HalError::Conflict);
+    }
+    action(&folder, &task).map(Some)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DemandStart {
+    Missing,
+    Ready,
+    Requested,
+}
+
+/// Query or run the installed task using the caller's session and token.
+pub fn demand_start(run: bool) -> Result<DemandStart, HalError> {
+    let exe =
+        super::app_data::install_agent().map_err(|error| HalError::Backend(error.to_string()))?;
+    let sid = user_sid()?;
+    let (_apartment, service) = connect()?;
+    let Some(folder) = optional(unsafe { service.GetFolder(&BSTR::from(FOLDER)) })? else {
+        return Ok(DemandStart::Missing);
+    };
+    let Some(task) = optional(unsafe { folder.GetTask(&BSTR::from(TASK)) })? else {
+        return Ok(DemandStart::Missing);
+    };
+    ensure_owned(&task, &marker(&sid))?;
+    if !matches_path(&task, &exe)? {
+        return Err(HalError::Conflict);
+    }
+    check_enable(&exe).map_err(|(_, error)| error)?;
+    unsafe {
+        let settings = task.Definition().map_err(map)?.Settings().map_err(map)?;
+        let mut on_demand = VARIANT_FALSE;
+        settings.AllowDemandStart(&mut on_demand).map_err(map)?;
+        if task.Enabled().map_err(map)? == VARIANT_FALSE || on_demand == VARIANT_FALSE {
+            return Err(HalError::Unsupported);
+        }
+        if run {
+            task.Run(&VARIANT::default()).map_err(map)?;
+        }
+    }
+    Ok(if run {
+        DemandStart::Requested
+    } else {
+        DemandStart::Ready
+    })
+}
+
+fn user_sid() -> Result<String, HalError> {
+    super::interactive_user::sid().map_err(|error| HalError::Backend(error.to_string()))
+}
+
+fn marker(sid: &str) -> BSTR {
+    BSTR::from(format!("LegionRust Agent self-registration v1 ({sid})"))
+}
+
+fn connect() -> Result<(Apartment, ITaskService), HalError> {
+    let empty = VARIANT::default();
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED)
+            .ok()
+            .map_err(map)?;
+        let apartment = Apartment;
+        let service: ITaskService =
+            CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER).map_err(map)?;
+        service
+            .Connect(&empty, &empty, &empty, &empty)
+            .map_err(map)?;
+        Ok((apartment, service))
+    }
+}
+
 /// Read-only preflight for Settings. Enabling repeats the same checks at write time.
 pub fn enable_blocker(exe: &Path) -> Option<AgentAutostartBlocker> {
     check_enable(exe).err().map(|(blocker, _)| blocker)
+}
+
+pub fn require_protected_install_dir() -> Result<(), HalError> {
+    let exe =
+        super::app_data::install_agent().map_err(|error| HalError::Backend(error.to_string()))?;
+    let product = exe.parent().ok_or(HalError::Unsupported)?;
+    let directory = match product.symlink_metadata() {
+        Ok(metadata) if metadata.is_dir() => product,
+        Ok(_) => return Err(HalError::Conflict),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            product.parent().ok_or(HalError::Unsupported)?
+        }
+        Err(error) => return Err(HalError::Backend(error.to_string())),
+    };
+    ensure_protected(directory, directory)
 }
 
 fn check_enable(exe: &Path) -> Result<(), (AgentAutostartBlocker, HalError)> {
@@ -46,7 +164,11 @@ fn check_enable(exe: &Path) -> Result<(), (AgentAutostartBlocker, HalError)> {
             )),
         ));
     }
-    ensure_protected(exe).map_err(|error| (AgentAutostartBlocker::UnsafeInstall, error))
+    let product = exe.parent().ok_or((
+        AgentAutostartBlocker::InstallPathUnavailable,
+        HalError::Unsupported,
+    ))?;
+    ensure_protected(exe, product).map_err(|error| (AgentAutostartBlocker::UnsafeInstall, error))
 }
 
 fn operation(exe: &Path, enabled: Option<bool>) -> Result<bool, HalError> {
@@ -58,34 +180,24 @@ fn operation(exe: &Path, enabled: Option<bool>) -> Result<bool, HalError> {
     {
         return Err(HalError::Unsupported);
     }
-    if enabled == Some(true) {
+    if enabled.is_some() {
         check_enable(exe).map_err(|(_, error)| error)?;
     }
-    let sid =
-        super::interactive_user::sid().map_err(|error| HalError::Backend(error.to_string()))?;
-    let marker = BSTR::from(format!("LegionRust Agent self-registration v1 ({sid})"));
+    let sid = user_sid()?;
+    let marker = marker(&sid);
     let user = BSTR::from(sid.as_str());
     let empty = VARIANT::default();
-    unsafe {
-        CoInitializeEx(None, COINIT_MULTITHREADED)
-            .ok()
-            .map_err(map)?;
-    }
-    let _apartment = Apartment;
-    // All scheduler COM objects live and are released on this synchronous worker thread.
-    let service: ITaskService =
-        unsafe { CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER).map_err(map)? };
-    unsafe {
-        service
-            .Connect(&empty, &empty, &empty, &empty)
-            .map_err(map)?;
-    }
+    // The ordinary interactive user can inspect and run the task, with no modification rights.
+    let acl = BSTR::from(format!(
+        "O:BAG:SYD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;{sid})"
+    ));
+    let (_apartment, service) = connect()?;
     let folder = match optional(unsafe { service.GetFolder(&BSTR::from(FOLDER)) })? {
         Some(folder) => folder,
-        None if enabled == Some(true) => {
+        None if enabled.is_some() => {
             let root = unsafe { service.GetFolder(&BSTR::from(r"\")).map_err(map)? };
             unsafe {
-                root.CreateFolder(&BSTR::from("LegionRust"), &empty)
+                root.CreateFolder(&BSTR::from("LegionRust"), &VARIANT::from(acl.clone()))
                     .map_err(map)?
             }
         }
@@ -97,19 +209,12 @@ fn operation(exe: &Path, enabled: Option<bool>) -> Result<bool, HalError> {
         ensure_owned(task, &marker)?;
     }
     match enabled {
-        Some(false) => {
-            if prior.is_some() {
-                unsafe {
-                    folder.DeleteTask(&task_name, 0).map_err(map)?;
-                }
-            }
-            Ok(optional(unsafe { folder.GetTask(&task_name) })?.is_some())
-        }
-        Some(true) => {
+        Some(enabled) => {
             let definition = unsafe { service.NewTask(0).map_err(map)? };
             let path = wide_bstr(exe.as_os_str());
             let parent = wide_bstr(exe.parent().ok_or(HalError::Unsupported)?.as_os_str());
             unsafe {
+                folder.SetSecurityDescriptor(&acl, 0).map_err(map)?;
                 let registration = definition.RegistrationInfo().map_err(map)?;
                 registration.SetAuthor(&marker).map_err(map)?;
                 registration
@@ -131,10 +236,14 @@ fn operation(exe: &Path, enabled: Option<bool>) -> Result<bool, HalError> {
                     .cast()
                     .map_err(map)?;
                 trigger.SetUserId(&user).map_err(map)?;
+                trigger
+                    .SetEnabled(if enabled { VARIANT_TRUE } else { VARIANT_FALSE })
+                    .map_err(map)?;
                 // Give the interactive desktop time to become available for ordinary-user I/O.
                 trigger.SetDelay(&BSTR::from("PT15S")).map_err(map)?;
                 let settings = definition.Settings().map_err(map)?;
                 settings.SetEnabled(VARIANT_TRUE).map_err(map)?;
+                settings.SetAllowDemandStart(VARIANT_TRUE).map_err(map)?;
                 settings
                     .SetDisallowStartIfOnBatteries(VARIANT_FALSE)
                     .map_err(map)?;
@@ -169,16 +278,18 @@ fn operation(exe: &Path, enabled: Option<bool>) -> Result<bool, HalError> {
                     .RegisterTaskDefinition(
                         &task_name,
                         &definition,
-                        flag.0 | TASK_IGNORE_REGISTRATION_TRIGGERS.0,
+                        flag.0
+                            | TASK_IGNORE_REGISTRATION_TRIGGERS.0
+                            | TASK_DONT_ADD_PRINCIPAL_ACE.0,
                         &VARIANT::from(user),
                         &empty,
                         TASK_LOGON_INTERACTIVE_TOKEN,
-                        &empty,
+                        &VARIANT::from(acl),
                     )
                     .map_err(map)?;
                 ensure_owned(&task, &marker)?;
                 if matches_path(&task, exe)? && task.Enabled().map_err(map)? != VARIANT_FALSE {
-                    Ok(true)
+                    logon_enabled(&task)
                 } else {
                     Err(HalError::Backend(
                         "startup task readback did not match".into(),
@@ -195,10 +306,35 @@ fn operation(exe: &Path, enabled: Option<bool>) -> Result<bool, HalError> {
                         "startup task points to another LegionAgent build".into(),
                     ));
                 }
-                Ok(active)
+                if active {
+                    logon_enabled(&task)
+                } else {
+                    Ok(false)
+                }
             }
         },
     }
+}
+
+fn logon_enabled(task: &IRegisteredTask) -> Result<bool, HalError> {
+    unsafe {
+        let triggers = task.Definition().map_err(map)?.Triggers().map_err(map)?;
+        let mut count = 0;
+        triggers.Count(&mut count).map_err(map)?;
+        for index in 1..=count {
+            let trigger = triggers.get_Item(index).map_err(map)?;
+            let mut kind = TASK_TRIGGER_TYPE2::default();
+            trigger.Type(&mut kind).map_err(map)?;
+            if kind == TASK_TRIGGER_LOGON {
+                let mut enabled = VARIANT_FALSE;
+                trigger.Enabled(&mut enabled).map_err(map)?;
+                if enabled != VARIANT_FALSE {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn ensure_owned(task: &IRegisteredTask, marker: &BSTR) -> Result<(), HalError> {
@@ -266,7 +402,7 @@ pub(super) fn map(error: windows::core::Error) -> HalError {
 }
 
 // An elevated logon task must never execute a binary an ordinary desktop process can replace.
-fn ensure_protected(exe: &Path) -> Result<(), HalError> {
+fn ensure_protected(target: &Path, protected_directory: &Path) -> Result<(), HalError> {
     use std::{
         fs::OpenOptions,
         os::windows::fs::{MetadataExt, OpenOptionsExt},
@@ -275,26 +411,25 @@ fn ensure_protected(exe: &Path) -> Result<(), HalError> {
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
         FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
-    const MODIFY_CONTENT: [u32; 2] = [0x0002, 0x0004]; // FILE_WRITE_DATA and FILE_APPEND_DATA
+    const MODIFY_CONTENT: [u32; 2] = [0x0002, 0x0004]; // For directories: FILE_ADD_FILE and FILE_ADD_SUBDIRECTORY.
     const REPLACE: [u32; 3] = [0x0001_0000, 0x0004_0000, 0x0008_0000]; // DELETE, WRITE_DAC, WRITE_OWNER
     const DELETE_CHILD: u32 = 0x0040;
-    let checked = super::interactive_user::as_user(|| -> std::io::Result<bool> {
-        for (depth, path) in exe.ancestors().enumerate() {
+    let checked = super::interactive_user::as_user(|| -> std::io::Result<()> {
+        for path in target.ancestors() {
             let info = path.symlink_metadata()?;
             if info.file_attributes() & 0x400 != 0 {
-                return Ok(false);
+                return Err(std::io::Error::other(format!(
+                    "installation path contains a reparse point: {}",
+                    path.display()
+                )));
             }
-            let root = path.parent().is_none();
-            let modes = if depth == 0 {
-                MODIFY_CONTENT.to_vec()
-            } else if depth == 1 {
-                vec![DELETE_CHILD, 0x0002, 0x0004]
-            } else {
-                vec![DELETE_CHILD]
-            };
-            for right in modes
+            // Creation rights matter inside the directory containing the product or executable.
+            // At higher ancestors, only deleting a child or replacing the ancestor affects it.
+            for right in MODIFY_CONTENT
                 .into_iter()
-                .chain(REPLACE.into_iter().filter(|_| !root))
+                .filter(|_| path == target || path == protected_directory)
+                .chain([DELETE_CHILD].into_iter().filter(|_| info.is_dir()))
+                .chain(REPLACE.into_iter().filter(|_| path.parent().is_some()))
             {
                 match OpenOptions::new()
                     .access_mode(right)
@@ -302,20 +437,25 @@ fn ensure_protected(exe: &Path) -> Result<(), HalError> {
                     .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
                     .open(path)
                 {
-                    Ok(_) => return Ok(false),
+                    Ok(_) => {
+                        return Err(std::io::Error::other(format!(
+                            "the ordinary desktop user has access {right:#x} to {}",
+                            path.display()
+                        )));
+                    }
                     Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {}
                     Err(error) => return Err(error), // An ambiguous check is not a safety proof.
                 }
             }
         }
-        Ok(true)
+        Ok(())
     })
     .and_then(|result| result);
-    if checked.ok() == Some(true) {
-        Ok(())
-    } else {
-        Err(HalError::Backend("administrator startup requires LegionAgent.exe installed in a directory the ordinary desktop user cannot modify (such as Program Files)".into()))
-    }
+    checked.map_err(|error| {
+        HalError::Backend(format!(
+            "administrator startup requires a protected Legion Rust installation: {error}"
+        ))
+    })
 }
 
 #[cfg(test)]
