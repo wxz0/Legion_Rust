@@ -9,7 +9,7 @@ use std::{
 
 use legion_common::{
     game_scheduler::{DiscoveredGame, GameSource},
-    plugin_discovery::RegisteredInstall,
+    plugin_discovery::{RegisteredInstall, is_auxiliary_executable},
 };
 use windows_sys::{
     Win32::{
@@ -189,7 +189,7 @@ fn read_store_with_cache(
         let Some(raw_path) = entry.string(w!("MatchedExeFullPath")) else {
             continue;
         };
-        let Some(path) = eligible_path(&raw_path, &windows_dir) else {
+        let Some(path) = eligible_discovery_path(&raw_path, &windows_dir) else {
             continue;
         };
         // The Windows flags are undocumented and are not proof that an entry is an eligible game.
@@ -437,7 +437,11 @@ pub fn eligible_path(path: &str, windows: &str) -> Option<String> {
 }
 
 pub fn discovery_executable(path: &str) -> Option<String> {
-    eligible_path(path, &windows_directory().ok()?)
+    eligible_discovery_path(path, &windows_directory().ok()?)
+}
+
+fn eligible_discovery_path(path: &str, windows: &str) -> Option<String> {
+    eligible_path(path, windows).filter(|path| !is_auxiliary_executable(path))
 }
 
 struct Key(HKEY);
@@ -534,6 +538,18 @@ mod tests {
         ] {
             assert!(eligible_path(bad, windows).is_none(), "{bad}");
         }
+    }
+
+    #[test]
+    fn discovery_skips_auxiliary_executables_in_game_directories() {
+        let windows = r"c:\windows";
+        assert!(
+            eligible_discovery_path(r"D:\Games\REPO\UnityCrashHandler64.exe", windows).is_none()
+        );
+        assert_eq!(
+            eligible_discovery_path(r"D:\Games\REPO\REPO.exe", windows).as_deref(),
+            Some(r"d:\games\repo\repo.exe")
+        );
     }
 
     #[test]

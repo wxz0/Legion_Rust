@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use legion_common::game_scheduler::{DiscoveredGame, GameSchedulerConfig, MemoryCleanupMode};
 use legion_common::overlay::OverlayConfig;
-use legion_common::plugin_discovery::{Candidate, LocalPlugins, ScanResult, Settings};
+use legion_common::plugin_discovery::{
+    Candidate, LocalPlugins, ScanResult, Settings, is_auxiliary_executable,
+};
 use legion_common::{AdvancedAction, AutomationRule, PerformanceMode, PowerSetting, Snapshot};
 pub use legion_ipc::IpcError;
 use legion_ipc::{Endpoint, Subscription};
@@ -187,9 +189,9 @@ impl Client {
     }
 
     pub async fn discovery_report(&self) -> Result<ScanResult, IpcError> {
-        match legion_ipc::discovery_report(&self.endpoint, self.next_id()).await? {
-            Outcome::DiscoveryReport(report) => Ok(*report),
-            Outcome::DiscoveredGames(games) => Ok(ScanResult {
+        let mut report = match legion_ipc::discovery_report(&self.endpoint, self.next_id()).await? {
+            Outcome::DiscoveryReport(report) => *report,
+            Outcome::DiscoveredGames(games) => ScanResult {
                 candidates: games
                     .into_iter()
                     .map(|game| Candidate {
@@ -200,9 +202,14 @@ impl Client {
                     })
                     .collect(),
                 ..ScanResult::default()
-            }),
-            _ => Err(IpcError::UnexpectedResponse),
-        }
+            },
+            _ => return Err(IpcError::UnexpectedResponse),
+        };
+        // Older Agents may return auxiliary programs in either response format.
+        report
+            .candidates
+            .retain(|candidate| !is_auxiliary_executable(&candidate.game.executable));
+        Ok(report)
     }
 
     pub async fn plugin_install_local(
