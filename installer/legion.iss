@@ -1,4 +1,4 @@
-#ifndef ProductVersion
+﻿#ifndef ProductVersion
   #error ProductVersion must be passed with /DProductVersion
 #endif
 [Setup]
@@ -23,9 +23,13 @@ Compression=lzma2
 SolidCompression=yes
 SetupMutex=LegionRust.Setup
 SetupLogging=yes
+ShowLanguageDialog=no
 #if FileExists(RepoRoot + "\LICENSE")
 LicenseFile={#RepoRoot}\LICENSE
 #endif
+
+[Languages]
+Name: "chinesesimplified"; MessagesFile: "languages\ChineseSimplified.isl"
 
 [Files]
 Source: "{#BinDir}\LegionCLI.exe"; Flags: dontcopy noencryption
@@ -72,8 +76,8 @@ begin
   StagedCLI := ExpandConstant('{tmp}\LegionCLI.exe');
   Result := RunHelper(StagedCLI, 'check', Code) and (Code = 0);
   if not Result then
-    MsgBox('Legion Rust could not verify the Windows account or the protected installation directory.' + #13#10 +
-           'See the Setup log for details: ' + ExpandConstant('{log}'), mbError, MB_OK);
+    MsgBox('Legion Rust 无法验证当前 Windows 账户或受保护的安装目录。' + #13#10 +
+           '详情请查看安装日志：' + ExpandConstant('{log}'), mbError, MB_OK);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -82,12 +86,12 @@ var
 begin
   Result := '';
   if CompareText(WizardDirValue, ExpandConstant('{commonpf64}\LegionRust')) <> 0 then begin
-    Result := 'Install Legion Rust to its fixed directory under Program Files.';
+    Result := '请将 Legion Rust 安装到 Program Files 下的固定目录。';
     Exit;
   end;
   if not TaskPaused then begin
     if not RunHelper(StagedCLI, 'pause-task', Code) or ((Code <> 0) and (Code <> 10) and (Code <> 11)) then begin
-      Result := 'Could not prepare the Legion Rust startup task.';
+      Result := '无法准备 Legion Rust 启动任务。';
       Exit;
     end;
     ExistingTask := (Code = 10) or (Code = 11);
@@ -95,11 +99,11 @@ begin
     TaskPaused := ExistingTask;
   end;
   if not RunHelper(StagedCLI, 'stop-agent', Code) or (Code <> 0) then begin
-    Result := 'LegionAgent is still running. Close it from the tray or use LegionCLI shutdown, then retry.';
+    Result := 'LegionAgent 仍在运行。请从系统托盘退出，或使用 LegionCLI shutdown 命令关闭后重试。';
     Exit;
   end;
   if not RunHelper(StagedCLI, 'prepare-storage', Code) or (Code <> 0) then
-    Result := 'Could not prepare the protected Legion Rust storage directory.';
+    Result := '无法准备 Legion Rust 受保护的数据存储目录。';
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
@@ -113,11 +117,11 @@ begin
   if LogonEnabled then
     Trigger := 'configure-task on';
   if not RunHelper(ExpandConstant('{app}\LegionCLI.exe'), Trigger, Code) or (Code <> 0) then
-    RaiseException('The Legion Rust on-demand startup task could not be registered.');
+    RaiseException('无法注册 Legion Rust 按需启动任务。');
   Installed := True;
   if not WizardSilent then begin
     if not RunHelper(ExpandConstant('{app}\LegionCLI.exe'), 'launch', Code) or (Code <> 0) then
-      MsgBox('Legion Rust was installed. Open the Start menu shortcut to launch it.', mbInformation, MB_OK);
+      MsgBox('Legion Rust 已安装完成。请通过开始菜单中的快捷方式启动应用。', mbInformation, MB_OK);
   end;
 end;
 
@@ -132,13 +136,14 @@ end;
 function InitializeUninstall(): Boolean;
 var
   Code: Integer;
+  DataChoice: Integer;
   Helper: String;
 begin
   Helper := ExpandConstant('{app}\LegionCLI.exe');
   Result := False;
   if not RunHelper(Helper, 'check-uninstall', Code) or
      ((Code <> 0) and (Code <> LenovoStartupRecoveryPending)) then begin
-    MsgBox('Could not verify Lenovo startup settings. Uninstall from the original desktop account. See the uninstall log for details.', mbError, MB_OK);
+    MsgBox('无法验证联想开机自启设置。请使用原安装账户卸载，详情请查看卸载日志。', mbError, MB_OK);
     Exit;
   end;
   if Code = LenovoStartupRecoveryPending then begin
@@ -146,23 +151,30 @@ begin
       Log('Lenovo startup recovery is pending. Run the interactive uninstaller to choose a recovery action.');
       Exit;
     end;
-    LenovoStartupChoice := MsgBox('Legion Rust has saved recovery records for Lenovo startup items.' + #13#10 + #13#10 +
-      'Yes: Restore their original startup settings and uninstall (recommended).' + #13#10 +
-      'No: Keep the current Lenovo startup settings and uninstall. Recovery records will be retained for a future reinstall.' + #13#10 +
-      'Cancel: Cancel uninstallation.', mbConfirmation, MB_YESNOCANCEL);
-    if LenovoStartupChoice = IDCANCEL then
+    LenovoStartupChoice := TaskDialogMsgBox('联想开机自启设置',
+      'Legion Rust 保存了联想启动项的恢复记录。请选择卸载时如何处理这些设置。',
+      mbConfirmation, MB_YESNOCANCEL, ['恢复原始状态并卸载（推荐）',
+       '保持当前状态并卸载' + #10 + '保留恢复记录，重新安装后仍可恢复。',
+       '取消卸载'], 0);
+    if (LenovoStartupChoice <> IDYES) and (LenovoStartupChoice <> IDNO) then
       Exit;
   end;
-  CleanUser := not UninstallSilent and
-    (MsgBox('Also remove Legion Rust settings, game profiles and plugins for this user?', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES);
+  if not UninstallSilent then begin
+    DataChoice := TaskDialogMsgBox('个人配置',
+      '请选择是否保留当前用户的 Legion Rust 设置、游戏配置和插件。',
+      mbConfirmation, MB_YESNOCANCEL, ['保留个人配置（推荐）', '删除个人配置', '取消卸载'], 0);
+    if (DataChoice <> IDYES) and (DataChoice <> IDNO) then
+      Exit;
+    CleanUser := DataChoice = IDNO;
+  end;
   if not RunHelper(Helper, 'pause-task', Code) or ((Code <> 0) and (Code <> 10) and (Code <> 11)) then begin
-    MsgBox('Could not disable the Legion Rust startup task.', mbError, MB_OK);
+    MsgBox('无法禁用 Legion Rust 启动任务。', mbError, MB_OK);
     Exit;
   end;
   TaskPaused := (Code = 10) or (Code = 11);
   if not RunHelper(Helper, 'stop-agent', Code) or (Code <> 0) then begin
     RunHelper(Helper, 'resume-task', Code);
-    MsgBox('LegionAgent is still running. Close it from the tray and retry.', mbError, MB_OK);
+    MsgBox('LegionAgent 仍在运行。请从系统托盘退出后重试。', mbError, MB_OK);
     Exit;
   end;
   Result := True;
@@ -177,18 +189,18 @@ begin
     Exit;
   if LenovoStartupChoice = IDYES then begin
     if not RunHelper(ExpandConstant('{app}\LegionCLI.exe'), 'restore-lenovo-startup', Code) or (Code <> 0) then
-      RaiseException('Could not restore all Lenovo startup settings. Run the uninstaller again to retry or keep the current settings.');
+      RaiseException('无法恢复全部联想开机自启设置。请重新运行卸载程序，重试恢复或选择保持当前状态。');
   end;
   if not RunHelper(ExpandConstant('{app}\LegionCLI.exe'), 'check-uninstall', Code) or
      ((Code <> 0) and ((Code <> LenovoStartupRecoveryPending) or (LenovoStartupChoice <> IDNO))) then
-    RaiseException('Lenovo startup recovery could not be verified. Run the uninstaller again to choose how to proceed.');
+    RaiseException('无法验证联想启动项恢复结果。请重新运行卸载程序并选择处理方式。');
   Operation := 'clean-user keep';
   if CleanUser then
     Operation := 'clean-user delete';
   if not RunHelper(ExpandConstant('{app}\LegionCLI.exe'), Operation, Code) or (Code <> 0) then
-    RaiseException('Could not clean the selected Legion Rust user data.');
+    RaiseException('无法按所选方式清理 Legion Rust 用户数据。');
   if not RunHelper(ExpandConstant('{app}\LegionCLI.exe'), 'remove-task', Code) or (Code <> 0) then
-    RaiseException('Could not remove the Legion Rust startup task.');
+    RaiseException('无法移除 Legion Rust 启动任务。');
   TaskPaused := False;
 end;
 

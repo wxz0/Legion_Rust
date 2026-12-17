@@ -12,3 +12,7 @@ files from those distributions in the installed `licenses` directory.
 
 The installer uses the Inno Setup engine. Its license is included in
 `licenses/Inno-Setup-LICENSE.txt`.
+
+The installer includes the Simplified Chinese translation maintained by
+Zhenghan Yang (Kira) from the Inno Setup `is-6_7_4` source tree. The vendored
+language file and its license are in `installer/languages/`.
