@@ -16,6 +16,7 @@ DisableProgramGroupPage=yes
 UsePreviousAppDir=yes
 UsePreviousTasks=yes
 UninstallDisplayIcon={app}\LegionUI.exe
+SetupIconFile={#RepoRoot}\assets\legion.ico
 OutputBaseFilename=Legion-Setup
 CloseApplications=yes
 RestartApplications=no

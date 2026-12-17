@@ -9,6 +9,9 @@ publish.workspace = true
 name = "LegionAgent"
 path = "src/main.rs"
 
+[build-dependencies]
+find-msvc-tools.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 legion-common.workspace = true
 legion-device.workspace = true

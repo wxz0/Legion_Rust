@@ -61,15 +61,10 @@ export component Sidebar inherits Rectangle {
             spacing: 10px;
             VerticalLayout {
                 alignment: center;
-                Rectangle {
-                    width: 28px; height: 28px; border-radius: 7px; background: Theme.selected;
-                    Path {
-                        x: (parent.width - self.width) / 2;
-                        y: (parent.height - self.height) / 2;
-                        width: 17px; height: 15px; viewbox-width: 20; viewbox-height: 18;
-                        commands: "M2 14 L10 3 L18 14 M5 14 L10 7 L15 14";
-                        stroke: Theme.accent; stroke-width: 1.5px;
-                    }
+                Image {
+                    width: 28px; height: 28px;
+                    source: @image-url("../../../../assets/legion.png");
+                    image-fit: contain;
                 }
             }
             if !root.collapsed: Text {

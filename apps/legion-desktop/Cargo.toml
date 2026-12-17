@@ -9,5 +9,8 @@ publish.workspace = true
 name = "LegionUI"
 path = "src/main.rs"
 
+[build-dependencies]
+find-msvc-tools.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 legion-ui.workspace = true

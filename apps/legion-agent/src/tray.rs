@@ -33,6 +33,7 @@ use windows_sys::{
 };
 
 const ICON_MESSAGE: u32 = WM_APP + 1;
+const APPLICATION_ICON_ID: windows_sys::core::PCWSTR = 1 as _;
 const CLASS: windows_sys::core::PCWSTR = w!("LegionRust.AgentTray");
 const TIMER: usize = 1;
 
@@ -177,7 +178,21 @@ fn icon(hwnd: HWND) -> NOTIFYICONDATAW {
         uID: 1,
         uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
         uCallbackMessage: ICON_MESSAGE,
-        hIcon: unsafe { LoadIconW(null_mut(), IDI_APPLICATION) },
+        hIcon: unsafe {
+            let icon = LoadImageW(
+                GetModuleHandleW(null()),
+                APPLICATION_ICON_ID,
+                IMAGE_ICON,
+                GetSystemMetrics(SM_CXSMICON),
+                GetSystemMetrics(SM_CYSMICON),
+                LR_SHARED,
+            );
+            if icon.is_null() {
+                LoadIconW(null_mut(), IDI_APPLICATION)
+            } else {
+                icon
+            }
+        },
         ..Default::default()
     };
     for (slot, name) in icon.szTip.iter_mut().zip("Legion Rust".encode_utf16()) {

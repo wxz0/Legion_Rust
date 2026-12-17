@@ -11,6 +11,7 @@ publish = false
 [workspace.dependencies]
 async-trait = "0.1"
 ed25519-dalek = { version = "2.2", default-features = false }
+find-msvc-tools = "0.1"
 futures-util = "0.3"
 hidapi = { version = "2.6", default-features = false, features = ["windows-native"] }
 legion-app = { path = "crates/legion-app" }

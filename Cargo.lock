@@ -2384,6 +2384,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 name = "legion-agent"
 version = "0.1.2"
 dependencies = [
+ "find-msvc-tools",
  "legion-common",
  "legion-device",
  "legion-hal",
@@ -2414,6 +2415,7 @@ dependencies = [
 name = "legion-cli"
 version = "0.1.2"
 dependencies = [
+ "find-msvc-tools",
  "legion-app",
  "legion-common",
  "legion-hal",
@@ -2437,6 +2439,7 @@ dependencies = [
 name = "legion-desktop"
 version = "0.1.2"
 dependencies = [
+ "find-msvc-tools",
  "legion-ui",
 ]
 

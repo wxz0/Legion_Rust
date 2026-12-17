@@ -9,6 +9,9 @@ publish.workspace = true
 name = "LegionCLI"
 path = "src/main.rs"
 
+[build-dependencies]
+find-msvc-tools.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 legion-app.workspace = true
 legion-common.workspace = true
