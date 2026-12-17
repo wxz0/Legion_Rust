@@ -7,8 +7,11 @@ mod windows_path;
 pub use windows_path::lock_path;
 
 pub use package::{
-    MAX_ARCHIVE_SIZE, MAX_FILE_SIZE, MAX_FILES, MAX_UNPACKED_SIZE, PackageFile, PackageManifest,
-    VerifiedPackage, is_package_path, is_plugin_id, is_reparse_point, read_archive, verify_package,
+    MAX_ARCHIVE_SIZE, MAX_FILE_SIZE, MAX_FILES, MAX_UNPACKED_SIZE, MAX_WASM_ARCHIVE_SIZE,
+    MAX_WASM_FILE_SIZE, MAX_WASM_UNPACKED_SIZE, PackageFile, PackageManifest, VerifiedPackage,
+    is_package_path, is_package_path_for_runtime, is_plugin_id, is_reparse_point,
+    max_archive_size_for_runtime, max_file_size_for_runtime, max_unpacked_size_for_runtime,
+    read_archive, verify_package,
 };
 pub use semver::Version;
 

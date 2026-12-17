@@ -12,6 +12,9 @@ use crate::{SigningDomain, TrustError, Version, decode_sha256, sha256};
 pub const MAX_ARCHIVE_SIZE: usize = 2 * 1024 * 1024;
 pub const MAX_UNPACKED_SIZE: usize = 4 * 1024 * 1024;
 pub const MAX_FILE_SIZE: usize = 256 * 1024;
+pub const MAX_WASM_ARCHIVE_SIZE: usize = 4 * 1024 * 1024;
+pub const MAX_WASM_UNPACKED_SIZE: usize = 8 * 1024 * 1024;
+pub const MAX_WASM_FILE_SIZE: usize = 2 * 1024 * 1024;
 pub const MAX_FILES: usize = 64;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -23,12 +26,44 @@ pub struct PackageManifest {
     pub version: String,
     pub host_version: u32,
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
     pub trust_tier: String,
     pub publisher: String,
     pub key_id: String,
     pub declared_permissions: Vec<String>,
     pub entry: String,
     pub files: Vec<PackageFile>,
+}
+
+impl PackageManifest {
+    pub fn runtime_kind(&self) -> &str {
+        self.runtime.as_deref().unwrap_or("lua")
+    }
+}
+
+pub fn max_archive_size_for_runtime(runtime: &str) -> usize {
+    if runtime == "wasm" {
+        MAX_WASM_ARCHIVE_SIZE
+    } else {
+        MAX_ARCHIVE_SIZE
+    }
+}
+
+pub fn max_unpacked_size_for_runtime(runtime: &str) -> usize {
+    if runtime == "wasm" {
+        MAX_WASM_UNPACKED_SIZE
+    } else {
+        MAX_UNPACKED_SIZE
+    }
+}
+
+pub fn max_file_size_for_runtime(runtime: &str) -> usize {
+    if runtime == "wasm" {
+        MAX_WASM_FILE_SIZE
+    } else {
+        MAX_FILE_SIZE
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -123,13 +158,19 @@ fn parse_manifest(bytes: &[u8]) -> Result<PackageManifest, TrustError> {
         return Err(TrustError::Limit("manifest size"));
     }
     let manifest: PackageManifest = serde_json::from_slice(bytes)?;
+    let runtime = manifest.runtime_kind();
+    let valid_entry = match runtime {
+        "lua" => manifest.entry.ends_with(".lua"),
+        "wasm" => manifest.entry.ends_with(".wasm"),
+        _ => false,
+    };
     if manifest.schema_version != 1
         || manifest.product != "LegionRust"
         || !is_plugin_id(&manifest.id)
         || !matches!(manifest.kind.as_str(), "event" | "game_discovery")
         || !matches!(manifest.trust_tier.as_str(), "official" | "community")
         || manifest.publisher.trim().is_empty()
-        || !manifest.entry.ends_with(".lua")
+        || !valid_entry
     {
         return Err(TrustError::Package("invalid package identity"));
     }
@@ -137,11 +178,13 @@ fn parse_manifest(bytes: &[u8]) -> Result<PackageManifest, TrustError> {
     if manifest.files.len() > MAX_FILES {
         return Err(TrustError::Limit("file count"));
     }
+    let file_limit = max_file_size_for_runtime(runtime);
+    let unpacked_limit = max_unpacked_size_for_runtime(runtime);
     let mut nodes = BTreeMap::new();
     let mut files = BTreeSet::new();
     let mut size = 0;
     for file in &manifest.files {
-        if !is_package_path(&file.path) || !files.insert(file.path.as_str()) {
+        if !is_package_path_for_runtime(&file.path, runtime) || !files.insert(file.path.as_str()) {
             return Err(TrustError::Package("invalid or duplicate file path"));
         }
         register_path(&mut nodes, &file.path, false)?;
@@ -149,11 +192,11 @@ fn parse_manifest(bytes: &[u8]) -> Result<PackageManifest, TrustError> {
             register_path(&mut nodes, &file.path[..index], true)?;
         }
         decode_sha256(&file.sha256)?;
-        if file.size > MAX_FILE_SIZE {
+        if file.size > file_limit {
             return Err(TrustError::Limit("file size"));
         }
         size += file.size;
-        if size > MAX_UNPACKED_SIZE {
+        if size > unpacked_limit {
             return Err(TrustError::Limit("unpacked size"));
         }
     }
@@ -197,6 +240,10 @@ fn is_windows_device(name: &str) -> bool {
 }
 
 pub fn is_package_path(path: &str) -> bool {
+    is_package_path_for_runtime(path, "lua")
+}
+
+pub fn is_package_path_for_runtime(path: &str, runtime: &str) -> bool {
     path.len() <= 240
         && !path.eq_ignore_ascii_case("package.json")
         && path.split('/').all(|part| {
@@ -211,7 +258,7 @@ pub fn is_package_path(path: &str) -> bool {
             matches!(
                 ext.to_ascii_lowercase().as_str(),
                 "toml" | "lua" | "json" | "md"
-            )
+            ) || (runtime == "wasm" && ext.eq_ignore_ascii_case("wasm"))
         })
 }
 
@@ -219,7 +266,7 @@ fn unpack(
     bytes: &[u8],
     manifest: &PackageManifest,
 ) -> Result<BTreeMap<String, Vec<u8>>, TrustError> {
-    if bytes.len() > MAX_ARCHIVE_SIZE {
+    if bytes.len() > max_archive_size_for_runtime(manifest.runtime_kind()) {
         return Err(TrustError::Limit("archive size"));
     }
     let directory = validate_zip_directory(bytes, manifest.files.len())?;
@@ -326,7 +373,11 @@ fn finish(
         if sha256(bytes) != decode_sha256(&entry.sha256)? {
             return Err(TrustError::DigestMismatch);
         }
-        if std::str::from_utf8(bytes).is_err() || bytes.contains(&0) {
+        if parsed.runtime_kind() == "wasm" && entry.path.ends_with(".wasm") {
+            if !bytes.starts_with(b"\0asm") {
+                return Err(TrustError::Package("invalid wasm module header"));
+            }
+        } else if std::str::from_utf8(bytes).is_err() || bytes.contains(&0) {
             return Err(TrustError::Package("package file is not UTF-8 text"));
         }
     }

@@ -12,11 +12,15 @@ use std::{
 use legion_common::{
     game_scheduler::{DiscoveredGame, GameSource},
     plugin_discovery::{
-        Candidate, PendingPath, RegisteredInstall, ScanResult, Settings, Source, SourceError,
+        Candidate, InstalledPlugin, PendingPath, RegisteredInstall, ScanResult, Settings, Source,
+        SourceError,
     },
 };
 use legion_hal::backends::{app_data, game_store, interactive_user};
-use legion_plugin::discovery::{Host, Script, local};
+use legion_plugin::{
+    EventPackage, ExternalPlugin,
+    discovery::{Host, Script, local},
+};
 use legion_trust::{Version, is_plugin_id, require_newer, verify_package};
 
 mod unsigned;
@@ -86,7 +90,7 @@ impl Registry {
                             if settings.local_unsigned && !settings.enabled {
                                 return Ok(());
                             }
-                            read_selected(root, id, version, &settings, &approvals)?;
+                            read_selected_package(root, id, version, &settings, &approvals)?;
                         }
                         Ok(())
                     });
@@ -102,7 +106,7 @@ impl Registry {
     pub fn register(&self, id: &str, version: &str) -> Result<(), Error> {
         let _guard = self.access.lock().map_err(|_| Error::Invalid)?;
         self.update(|root| {
-            let script = read_script(root, id, version)?;
+            let loaded = read_verified_package(root, id, version)?;
             let mut settings = read_settings(root, id)?;
             if settings.local_unsigned {
                 return Err(Error::Invalid);
@@ -110,27 +114,149 @@ impl Registry {
             if let Some(current) = &settings.version {
                 require_newer(version, current)?;
             }
+            let declared_permissions = loaded.permissions();
+            let scope_changed = settings.approved_permissions != declared_permissions
+                || settings.effective_kind() != loaded.kind()
+                || match &loaded {
+                    LoadedPackage::Discovery(script, _) => script
+                        .manifest()
+                        .sources
+                        .iter()
+                        .any(|source| !settings.sources.contains_key(source)),
+                    LoadedPackage::Event(_, _) => settings.ui_slots != loaded.ui_slots(),
+                };
             // Approval from an old version applies only to its previously declared scope.
-            if settings.approved_permissions != [PERMISSION]
-                || script
-                    .manifest()
-                    .sources
-                    .iter()
-                    .any(|source| !settings.sources.contains_key(source))
-            {
+            if scope_changed {
                 settings.enabled = false;
                 settings.approved_permissions.clear();
             }
-            settings
-                .sources
-                .retain(|source, _| script.manifest().sources.contains(source));
-            for &source in &script.manifest().sources {
-                settings.sources.entry(source).or_insert(false);
+            settings.kind = loaded.kind().into();
+            settings.name = loaded.display_name().map(ToOwned::to_owned);
+            settings.trust_tier = loaded.trust_tier().map(ToOwned::to_owned);
+            settings.declared_permissions = declared_permissions;
+            settings.ui_slots = loaded.ui_slots();
+            match &loaded {
+                LoadedPackage::Discovery(script, _) => {
+                    settings
+                        .sources
+                        .retain(|source, _| script.manifest().sources.contains(source));
+                    for &source in &script.manifest().sources {
+                        settings.sources.entry(source).or_insert(false);
+                    }
+                }
+                LoadedPackage::Event(_, _) => {
+                    settings.sources.clear();
+                }
             }
             settings.version = Some(version.into());
             write_settings(root, id, settings)
         })?;
         Ok(())
+    }
+
+    pub fn set_installed_enabled(&self, id: &str, enabled: bool) -> Result<(), Error> {
+        if !is_plugin_id(id) {
+            return Err(Error::Invalid);
+        }
+        let _guard = self.access.lock().map_err(|_| Error::Invalid)?;
+        self.update(|root| {
+            let mut settings = read_settings(root, id)?;
+            if settings.local_unsigned {
+                return Err(Error::Invalid);
+            }
+            let version = settings.version.as_deref().ok_or(Error::Invalid)?;
+            if enabled {
+                let loaded = read_verified_package(root, id, version)?;
+                let permissions = loaded.permissions();
+                settings.kind = loaded.kind().into();
+                settings.name = loaded.display_name().map(ToOwned::to_owned);
+                settings.trust_tier = loaded.trust_tier().map(ToOwned::to_owned);
+                settings.declared_permissions = permissions.clone();
+                settings.ui_slots = loaded.ui_slots();
+                settings.approved_permissions = permissions;
+                settings.enabled = true;
+                if let LoadedPackage::Discovery(script, _) = &loaded {
+                    for &source in &script.manifest().sources {
+                        settings.sources.entry(source).or_insert(false);
+                    }
+                    if settings.sources.values().all(|active| !active)
+                        && let Some(steam) = settings.sources.get_mut(&Source::Steam)
+                    {
+                        *steam = true;
+                    }
+                }
+            } else {
+                settings.enabled = false;
+                settings.approved_permissions.clear();
+            }
+            write_settings(root, id, settings)
+        })
+    }
+
+    pub fn active_event_plugins(&self) -> Result<Vec<ExternalPlugin>, Error> {
+        let approvals = self.scan_approvals();
+        self.with_root(|root| {
+            let directory = root.join("settings");
+            let Some(_guard) = optional(local::lock_path(&directory, true))? else {
+                return Ok(Vec::new());
+            };
+            let mut active = Vec::new();
+            for entry in fs::read_dir(directory)?.take(MAX_PLUGINS) {
+                let entry = entry?;
+                let name = entry.file_name();
+                let Some(id) = name
+                    .to_str()
+                    .and_then(|item| item.strip_suffix(".toml"))
+                    .filter(|id| is_plugin_id(id))
+                else {
+                    continue;
+                };
+                let Ok(settings) = read_settings(root, id) else {
+                    continue;
+                };
+                if !settings.enabled || settings.effective_kind() != "event" {
+                    continue;
+                }
+                let Some(version) = settings.version.as_deref() else {
+                    continue;
+                };
+                match read_selected_package(root, id, version, &settings, &approvals) {
+                    Ok((LoadedPackage::Event(package, _), revision_key)) => {
+                        if settings.approved_permissions == package.manifest.permission_names() {
+                            active.push(package.into_external(revision_key));
+                        }
+                    }
+                    Ok((LoadedPackage::Discovery(_, _), _)) => {}
+                    Err(error) => {
+                        tracing::warn!(plugin = id, %error, "event plugin skipped during sync");
+                    }
+                }
+            }
+            active.sort_by(|a, b| a.package.manifest.id.cmp(&b.package.manifest.id));
+            Ok(active)
+        })
+    }
+
+    pub fn uninstall(&self, id: &str) -> Result<(), Error> {
+        if !is_plugin_id(id) {
+            return Err(Error::Invalid);
+        }
+        let _guard = self.access.lock().map_err(|_| Error::Invalid)?;
+        self.update(|root| {
+            let settings = read_settings(root, id)?;
+            if settings.local_unsigned {
+                return Err(Error::Invalid);
+            }
+            let installed = root.join("installed");
+            let _parents = optional(local::lock_path(&installed, true))?;
+            match fs::remove_dir_all(installed.join(id)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            crate::user_config::remove(&state_path(root, id)?)?;
+            Ok(())
+        })
     }
 
     pub fn replace(&self, id: &str, revision: u32, mut settings: Settings) -> Result<(), Error> {
@@ -225,7 +351,9 @@ impl Registry {
             };
             let settings = match read_settings(root, id) {
                 Ok(settings)
-                    if settings.enabled && settings.approved_permissions == [PERMISSION] =>
+                    if settings.enabled
+                        && settings.effective_kind() == "game_discovery"
+                        && settings.approved_permissions == [PERMISSION] =>
                 {
                     settings
                 }
@@ -312,6 +440,73 @@ impl Registry {
     }
 }
 
+pub(super) enum LoadedPackage {
+    Discovery(Script, Option<String>),
+    Event(EventPackage, Option<String>),
+}
+
+impl LoadedPackage {
+    pub(super) fn kind(&self) -> &'static str {
+        match self {
+            Self::Discovery(_, _) => "game_discovery",
+            Self::Event(_, _) => "event",
+        }
+    }
+
+    pub(super) fn id(&self) -> &str {
+        match self {
+            Self::Discovery(script, _) => &script.manifest().id,
+            Self::Event(package, _) => &package.manifest.id,
+        }
+    }
+
+    pub(super) fn version(&self) -> &str {
+        match self {
+            Self::Discovery(script, _) => &script.manifest().version,
+            Self::Event(package, _) => &package.manifest.version,
+        }
+    }
+
+    pub(super) fn display_name(&self) -> Option<&str> {
+        match self {
+            Self::Discovery(_, _) => None,
+            Self::Event(package, _) => package.manifest.display_name(),
+        }
+    }
+
+    pub(super) fn trust_tier(&self) -> Option<&str> {
+        match self {
+            Self::Discovery(_, tier) | Self::Event(_, tier) => tier.as_deref(),
+        }
+    }
+
+    pub(super) fn permissions(&self) -> Vec<String> {
+        match self {
+            Self::Discovery(_, _) => vec![PERMISSION.into()],
+            Self::Event(package, _) => package.manifest.permission_names(),
+        }
+    }
+
+    pub(super) fn ui_slots(&self) -> Vec<String> {
+        match self {
+            Self::Discovery(script, _) => script
+                .manifest()
+                .effective_ui_slots()
+                .into_iter()
+                .map(|slot| slot.as_str().into())
+                .collect(),
+            Self::Event(package, _) => package.manifest.slot_names(),
+        }
+    }
+
+    pub(super) fn validate(&self) -> Result<(), Error> {
+        match self {
+            Self::Discovery(script, _) => Ok(script.validate()?),
+            Self::Event(_, _) => Ok(()),
+        }
+    }
+}
+
 fn read_selected(
     root: &Path,
     id: &str,
@@ -319,13 +514,27 @@ fn read_selected(
     settings: &Settings,
     approvals: &Approvals,
 ) -> Result<Script, Error> {
-    if settings.local_unsigned {
-        return unsigned::read_approved(root, id, version, approvals);
+    match read_selected_package(root, id, version, settings, approvals)? {
+        (LoadedPackage::Discovery(script, _), _) => Ok(script),
+        (LoadedPackage::Event(_, _), _) => Err(Error::Invalid),
     }
-    read_script(root, id, version)
 }
 
-fn read_script(root: &Path, id: &str, version: &str) -> Result<Script, Error> {
+fn read_selected_package(
+    root: &Path,
+    id: &str,
+    version: &str,
+    settings: &Settings,
+    approvals: &Approvals,
+) -> Result<(LoadedPackage, String), Error> {
+    if settings.local_unsigned {
+        return unsigned::read_approved_package(root, id, version, approvals);
+    }
+    let package = read_verified_package(root, id, version)?;
+    Ok((package, format!("signed:{version}")))
+}
+
+fn read_verified_package(root: &Path, id: &str, version: &str) -> Result<LoadedPackage, Error> {
     if !is_plugin_id(id) || Version::parse(version).is_err() {
         return Err(Error::Invalid);
     }
@@ -338,7 +547,100 @@ fn read_script(root: &Path, id: &str, version: &str) -> Result<Script, Error> {
     if package.manifest().id != id || package.manifest().version != version {
         return Err(Error::Invalid);
     }
-    Ok(Script::verified(package)?)
+    let trust_tier = Some(package.manifest().trust_tier.clone());
+    match package.manifest().kind.as_str() {
+        "game_discovery" => Ok(LoadedPackage::Discovery(
+            Script::verified(package)?,
+            trust_tier,
+        )),
+        "event" => {
+            let entry = package.manifest().entry.clone();
+            let declared = package.manifest().declared_permissions.clone();
+            let event_pkg = EventPackage::from_files(package.files(), Some(entry.as_str()))?;
+            if event_pkg.manifest.id != id
+                || event_pkg.manifest.version != version
+                || event_pkg.manifest.permission_names() != declared
+            {
+                return Err(Error::Invalid);
+            }
+            Ok(LoadedPackage::Event(event_pkg, trust_tier))
+        }
+        _ => Err(Error::Invalid),
+    }
+}
+
+fn list_installed_signed(root: &Path) -> Result<Vec<InstalledPlugin>, Error> {
+    let directory = root.join("settings");
+    let Some(_guard) = optional(local::lock_path(&directory, true))? else {
+        return Ok(Vec::new());
+    };
+    let mut installed = Vec::new();
+    for entry in fs::read_dir(directory)?.take(MAX_PLUGINS * 2) {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(id) = name
+            .to_str()
+            .and_then(|item| item.strip_suffix(".toml"))
+            .filter(|id| is_plugin_id(id))
+        else {
+            continue;
+        };
+        let Ok(settings) = read_settings(root, id) else {
+            continue;
+        };
+        if settings.local_unsigned {
+            continue;
+        }
+        let Some(version) = settings.version.clone() else {
+            continue;
+        };
+        let mut row = InstalledPlugin {
+            id: id.into(),
+            kind: settings.effective_kind().into(),
+            name: settings.name.clone(),
+            version: version.clone(),
+            trust_tier: settings
+                .trust_tier
+                .clone()
+                .unwrap_or_else(|| "official".into()),
+            permissions: if settings.declared_permissions.is_empty()
+                && settings.effective_kind() == "game_discovery"
+            {
+                vec![PERMISSION.into()]
+            } else {
+                settings.declared_permissions.clone()
+            },
+            ui_slots: if settings.ui_slots.is_empty()
+                && settings.effective_kind() == "game_discovery"
+            {
+                vec!["game_scheduler.discovery".into()]
+            } else {
+                settings.ui_slots.clone()
+            },
+            enabled: settings.enabled,
+            error: None,
+        };
+        match read_verified_package(root, id, &version) {
+            Ok(loaded) => {
+                row.kind = loaded.kind().into();
+                if let Some(display) = loaded.display_name() {
+                    row.name = Some(display.into());
+                }
+                if let Some(tier) = loaded.trust_tier() {
+                    row.trust_tier = tier.into();
+                }
+                row.permissions = loaded.permissions();
+                row.ui_slots = loaded.ui_slots();
+            }
+            Err(error) => {
+                row.enabled = false;
+                row.error = Some(error.to_string());
+            }
+        }
+        installed.push(row);
+    }
+    installed.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(installed)
 }
 
 fn state_path(root: &Path, id: &str) -> Result<PathBuf, Error> {
@@ -671,5 +973,41 @@ mod tests {
 
         let mut ea = Scanner::new("scanner", Source::Ea, &settings, true, &generation, 0).unwrap();
         assert!(ea.roots().unwrap().is_empty());
+    }
+
+    #[test]
+    fn uninstall_removes_signed_plugin_files_and_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(true, Some(dir.path().to_path_buf()));
+        let plugin_dir = dir
+            .path()
+            .join("plugins")
+            .join("installed")
+            .join("game-library-scanner")
+            .join("1.0.0");
+        fs::create_dir_all(&plugin_dir).unwrap();
+        fs::write(
+            plugin_dir.join("manifest.toml"),
+            b"id = 'game-library-scanner'",
+        )
+        .unwrap();
+        let settings = Settings {
+            enabled: true,
+            version: Some("1.0.0".into()),
+            approved_permissions: vec![PERMISSION.into()],
+            ..Settings::default()
+        };
+        write_settings(
+            &dir.path().join("plugins"),
+            "game-library-scanner",
+            settings,
+        )
+        .unwrap();
+
+        registry.uninstall("game-library-scanner").unwrap();
+        assert!(!plugin_dir.parent().unwrap().exists());
+        let after = registry.settings("game-library-scanner").unwrap();
+        assert!(!after.enabled);
+        assert!(after.version.is_none());
     }
 }

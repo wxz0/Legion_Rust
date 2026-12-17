@@ -2,6 +2,7 @@ import { Device } from "../model.slint";
 import { Theme } from "../theme/tokens.slint";
 import { Badge, Detail, Heading, Panel } from "../components/controls.slint";
 import { ModeSelector } from "../components/mode_selector.slint";
+import { PluginSlotHost } from "../components/plugin_ui.slint";
 import { StatCard } from "../components/stat_card.slint";
 
 component FanReading inherits VerticalLayout {
@@ -60,5 +61,8 @@ export component DashboardPage inherits VerticalLayout {
                 }
             }
         }
+    }
+    if Device.slot-dashboard-sections.length > 0: PluginSlotHost {
+        sections: Device.slot-dashboard-sections;
     }
 }

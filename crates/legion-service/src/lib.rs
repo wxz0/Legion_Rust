@@ -365,18 +365,21 @@ impl<H: Hardware> LegionService<H> {
         active: Vec<String>,
         plugins: Option<Vec<PluginInfo>>,
         log: Vec<String>,
+        plugin_ui: Vec<legion_common::plugin_ui::UiContribution>,
     ) {
         self.state.send_if_modified(|state| {
             let extensions = state.extensions.get_or_insert_with(Default::default);
             if state.active_plugins == active
                 && extensions.plugins == plugins
                 && extensions.plugin_log == log
+                && extensions.plugin_ui == plugin_ui
             {
                 return false;
             }
             state.active_plugins = active;
             extensions.plugins = plugins;
             extensions.plugin_log = log;
+            extensions.plugin_ui = plugin_ui;
             true
         });
     }

@@ -48,11 +48,13 @@ impl Registry {
     pub fn local_status(&self) -> Result<LocalPlugins, Error> {
         let approvals = self.load_approvals()?;
         self.with_root(|root| {
+            let installed = list_installed_signed(root)?;
             let stored = root.join("local");
             let Some(_directory) = optional(local::lock_path(&stored, true))? else {
                 return Ok(LocalPlugins {
                     allowed: approvals.allowed,
                     items: Vec::new(),
+                    installed,
                 });
             };
             let mut items = Vec::new();
@@ -69,15 +71,30 @@ impl Registry {
                 let approved = approvals.items.get(id);
                 let mut row = LocalPlugin {
                     id: id.into(),
-                    version: settings.version.unwrap_or_default(),
+                    kind: settings.effective_kind().into(),
+                    name: settings.name.clone(),
+                    version: settings.version.clone().unwrap_or_default(),
                     enabled: false,
-                    permissions: vec![PERMISSION.into()],
+                    permissions: if settings.declared_permissions.is_empty()
+                        && settings.effective_kind() == "game_discovery"
+                    {
+                        vec![PERMISSION.into()]
+                    } else {
+                        settings.declared_permissions.clone()
+                    },
+                    ui_slots: settings.ui_slots.clone(),
                     file_count: 0,
                     fingerprint: None,
                     error: None,
                 };
                 match inspect(&entry.path()) {
-                    Ok((_, actual)) => {
+                    Ok((loaded, actual)) => {
+                        row.kind = loaded.kind().into();
+                        if let Some(display) = loaded.display_name() {
+                            row.name = Some(display.into());
+                        }
+                        row.permissions = actual.permissions.clone();
+                        row.ui_slots = loaded.ui_slots();
                         row.file_count = actual.files.len();
                         row.fingerprint = Some(actual.digest()?);
                         if approved.is_some_and(|value| value != &actual) {
@@ -95,6 +112,7 @@ impl Registry {
             Ok(LocalPlugins {
                 allowed: approvals.allowed,
                 items,
+                installed,
             })
         })
     }
@@ -119,11 +137,10 @@ impl Registry {
         let from = local::normalize(from).ok_or(Error::Invalid)?;
         self.update(|root| {
             let files = unsigned_files(&from)?;
-            let script = Script::from_files(files.clone(), "plugin.lua")?;
-            script.validate()?;
-            let manifest = script.manifest();
-            let id = &manifest.id;
-            if read_settings(root, id)?.version.is_some() {
+            let loaded = parse_unsigned(files.clone())?;
+            loaded.validate()?;
+            let id = loaded.id().to_string();
+            if read_settings(root, &id)?.version.is_some() {
                 return Err(Error::Invalid);
             }
             let store = root.join("local");
@@ -142,19 +159,29 @@ impl Registry {
                 fs::create_dir_all(output.parent().ok_or(Error::Invalid)?)?;
                 fs::File::create_new(output)?.write_all(&bytes)?;
             }
-            let target = store.join(id);
+            let target = store.join(&id);
             fs::rename(payload, &target)?;
-            let settings = Settings {
-                local_unsigned: true,
-                version: Some(manifest.version.clone()),
-                sources: manifest
+            let sources = match &loaded {
+                LoadedPackage::Discovery(script, _) => script
+                    .manifest()
                     .sources
                     .iter()
                     .map(|source| (*source, false))
                     .collect(),
+                LoadedPackage::Event(_, _) => Default::default(),
+            };
+            let settings = Settings {
+                local_unsigned: true,
+                kind: loaded.kind().into(),
+                name: loaded.display_name().map(ToOwned::to_owned),
+                trust_tier: Some("development".into()),
+                declared_permissions: loaded.permissions(),
+                ui_slots: loaded.ui_slots(),
+                version: Some(loaded.version().into()),
+                sources,
                 ..Settings::default()
             };
-            if let Err(error) = write_settings(root, id, settings) {
+            if let Err(error) = write_settings(root, &id, settings) {
                 let _ = fs::remove_dir_all(target);
                 return Err(error);
             }
@@ -183,9 +210,8 @@ impl Registry {
             }
             Ok(actual)
         })?;
-        if self.mock && self.isolated.is_none()
-            || (!self.mock
-                && !interactive_user::confirm_unsigned_plugin(id, expected, preview.files.len())?)
+        if !self.mock
+            && !interactive_user::confirm_unsigned_plugin(id, expected, preview.files.len())?
         {
             return Err(Error::ApprovalDenied);
         }
@@ -197,16 +223,20 @@ impl Registry {
             }
             let settings = self.with_root(|root| {
                 let mut settings = read_settings(root, id)?;
-                let (script, actual) = inspect(&root.join("local").join(id))?;
+                let (loaded, actual) = inspect(&root.join("local").join(id))?;
                 if !settings.local_unsigned
                     || settings.version.as_deref() != Some(&actual.version)
                     || actual != preview
-                    || script.manifest().id != id
+                    || loaded.id() != id
                 {
                     return Err(Error::FingerprintMismatch);
                 }
-                script.validate()?;
+                loaded.validate()?;
                 settings.enabled = true;
+                settings.kind = loaded.kind().into();
+                settings.name = loaded.display_name().map(ToOwned::to_owned);
+                settings.declared_permissions = actual.permissions.clone();
+                settings.ui_slots = loaded.ui_slots();
                 settings.approved_permissions = actual.permissions;
                 Ok(settings)
             })?;
@@ -259,14 +289,8 @@ impl Registry {
 
     fn load_approvals(&self) -> Result<Approvals, Error> {
         let bytes = if self.mock {
-            if let Some(root) = &self.isolated {
-                crate::user_config::read(
-                    &root.join("mock-approved-local.json"),
-                    protected_data::APPROVAL_LIMIT,
-                )?
-            } else {
-                None
-            }
+            let path = self.mock_approvals_path()?;
+            crate::user_config::read(&path, protected_data::APPROVAL_LIMIT)?
         } else {
             protected_data::read_approvals()?
         };
@@ -286,16 +310,22 @@ impl Registry {
             return Err(Error::Invalid);
         }
         if self.mock {
-            let root = self.isolated.as_ref().ok_or(Error::ApprovalDenied)?;
-            crate::user_config::save(
-                &root.join("mock-approved-local.json"),
-                protected_data::APPROVAL_LIMIT,
-                &bytes,
-            )?;
+            let path = self.mock_approvals_path()?;
+            crate::user_config::save(&path, protected_data::APPROVAL_LIMIT, &bytes)?;
         } else {
             protected_data::write_approvals(&bytes)?;
         }
         Ok(())
+    }
+
+    fn mock_approvals_path(&self) -> Result<PathBuf, Error> {
+        if let Some(root) = &self.isolated {
+            Ok(root.join("mock-approved-local.json"))
+        } else {
+            Ok(app_data::product_data()?
+                .join("plugins.mock")
+                .join("mock-approved-local.json"))
+        }
     }
 }
 
@@ -313,36 +343,55 @@ fn unsigned_files(path: &Path) -> Result<Files, Error> {
     Ok(files.contents)
 }
 
-fn inspect(path: &Path) -> Result<(Script, Fingerprint), Error> {
+fn parse_unsigned(files: Files) -> Result<LoadedPackage, Error> {
+    #[derive(Deserialize)]
+    struct KindPeek {
+        #[serde(default)]
+        kind: String,
+    }
+    let manifest_bytes = files.get("manifest.toml").ok_or(Error::Invalid)?;
+    let manifest_text = std::str::from_utf8(manifest_bytes).map_err(|_| Error::Invalid)?;
+    let peek: KindPeek = toml::from_str(manifest_text).map_err(|_| Error::Invalid)?;
+    if peek.kind == "event" {
+        let package = EventPackage::from_files(&files, None)?;
+        Ok(LoadedPackage::Event(package, Some("development".into())))
+    } else {
+        let script = Script::from_files_auto(files)?;
+        Ok(LoadedPackage::Discovery(script, Some("development".into())))
+    }
+}
+
+fn inspect(path: &Path) -> Result<(LoadedPackage, Fingerprint), Error> {
     let files = unsigned_files(path)?;
     let fingerprints = files
         .iter()
         .map(|(name, bytes)| (name.clone(), sha256(bytes)))
         .collect();
-    let script = Script::from_files(files, "plugin.lua")?;
+    let loaded = parse_unsigned(files)?;
     let fingerprint = Fingerprint {
-        version: script.manifest().version.clone(),
-        permissions: vec![PERMISSION.into()],
+        version: loaded.version().into(),
+        permissions: loaded.permissions(),
         files: fingerprints,
     };
-    Ok((script, fingerprint))
+    Ok((loaded, fingerprint))
 }
 
-pub(super) fn read_approved(
+pub(super) fn read_approved_package(
     root: &Path,
     id: &str,
     version: &str,
     approvals: &Approvals,
-) -> Result<Script, Error> {
+) -> Result<(LoadedPackage, String), Error> {
     let Some(approved) = approvals.items.get(id).filter(|_| approvals.allowed) else {
         return Err(Error::ApprovalDenied);
     };
-    let (script, actual) =
+    let (loaded, actual) =
         inspect(&root.join("local").join(id)).map_err(|_| Error::FingerprintMismatch)?;
-    if &actual != approved || actual.version != version || script.manifest().id != id {
+    if &actual != approved || actual.version != version || loaded.id() != id {
         return Err(Error::FingerprintMismatch);
     }
-    Ok(script)
+    let digest = actual.digest()?;
+    Ok((loaded, format!("local:{digest}")))
 }
 
 #[cfg(test)]
@@ -422,5 +471,58 @@ end"#;
         registry.revoke_unsigned("local-test", true).unwrap();
         assert!(registry.local_status().unwrap().items.is_empty());
         assert!(registry.load_approvals().unwrap().items.is_empty());
+    }
+
+    #[test]
+    fn local_event_plugin_imports_approves_and_exposes_active_runtime_package() {
+        let temp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let source = temp.path().join("quick-source");
+        let installed = temp.path().join("profile");
+        fs::create_dir(&source).unwrap();
+        fs::write(
+            source.join("manifest.toml"),
+            r#"
+id = "quick-local"
+version = "1.0.0"
+host_version = 2
+kind = "event"
+title = "快捷本地扩展"
+trust_tier = "development"
+ui_slots = ["sidebar", "dashboard"]
+permissions = ["read_state", "set_performance"]
+"#,
+        )
+        .unwrap();
+        fs::write(
+            source.join("plugin.lua"),
+            r#"return {
+    render_ui = function()
+        return { id = "main", slot = "sidebar", title = "快捷本地扩展", controls = {} }
+    end,
+}"#,
+        )
+        .unwrap();
+
+        let registry = Registry::new(true, Some(installed));
+        registry.allow_unsigned(true).unwrap();
+        registry.import_unsigned(source.to_str().unwrap()).unwrap();
+        let status = registry.local_status().unwrap();
+        assert_eq!(status.items.len(), 1);
+        assert_eq!(status.items[0].kind, "event");
+        assert_eq!(status.items[0].name.as_deref(), Some("快捷本地扩展"));
+        assert!(!status.items[0].enabled);
+        assert!(registry.active_event_plugins().unwrap().is_empty());
+
+        let digest = status.items[0].fingerprint.as_deref().unwrap();
+        registry.approve_unsigned("quick-local", digest).unwrap();
+        let active = registry.active_event_plugins().unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].package.manifest.id, "quick-local");
+
+        registry.revoke_unsigned("quick-local", false).unwrap();
+        assert!(registry.active_event_plugins().unwrap().is_empty());
+
+        registry.revoke_unsigned("quick-local", true).unwrap();
+        assert!(registry.local_status().unwrap().items.is_empty());
     }
 }

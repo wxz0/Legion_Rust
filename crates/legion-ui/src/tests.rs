@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
@@ -150,27 +150,105 @@ fn battery_health_shows_only_available_metrics_without_enabling_charge_controls(
 }
 
 #[test]
-fn plugin_log_is_a_separate_view() {
+fn plugins_page_stays_focused_and_bios_quirks_live_in_settings() {
     i_slint_backend_testing::init_no_event_loop();
     let window = AppWindow::new().unwrap();
-    window.window().set_size(PhysicalSize::new(720, 530));
+    window.window().set_size(PhysicalSize::new(1020, 1200));
     window.show().unwrap();
     let device = window.global::<Device>();
+    device.set_quirks(crate::bindings::model(["quirk: demo-bios-rule".into()]));
     device.set_page(Page::Plugins);
-    device.set_plugin_log(crate::bindings::model(["test: plugin startup".into()]));
     let find = |label| ElementHandle::find_by_accessible_label(&window, label).next();
-    assert!(find("test: plugin startup").is_none());
-    find("运行日志")
+    assert!(find("运行日志").is_none());
+    assert!(find("插件运行日志").is_none());
+    assert!(find("生效的 BIOS 规则").is_none());
+    assert!(find("刷新目录").is_some());
+    assert!(find("重新读取").is_some());
+    assert!(find("导入本地插件").is_some());
+
+    device.set_page(Page::Settings);
+    assert!(find("生效的 BIOS 规则").is_some());
+    assert!(find("quirk: demo-bios-rule").is_some());
+}
+
+#[test]
+fn discovery_plugin_slot_lives_in_game_scheduler_and_hides_when_disabled() {
+    i_slint_backend_testing::init_no_event_loop();
+    let window = AppWindow::new().unwrap();
+    window.window().set_size(PhysicalSize::new(1020, 2200));
+    window.show().unwrap();
+    let device = window.global::<Device>();
+    device.set_connected(true);
+    device.set_installed_plugins(crate::bindings::model([crate::InstalledPluginRow {
+        id: "game-library-scanner".into(),
+        name: "游戏库扫描".into(),
+        version: "1.0.0".into(),
+        kind: "game_discovery".into(),
+        trust: "官方签名".into(),
+        permissions: "权限：只读访问已允许的游戏库".into(),
+        slot_hint: "自动化调度 → 游戏自动调度（扫描游戏）".into(),
+        enabled: true,
+        has_action: true,
+        action_label: "前往游戏调度".into(),
+        sidebar_view_id: "".into(),
+        error: "".into(),
+    }]));
+    device.set_official_scanner_version("1.0.0".into());
+    device.set_official_scanner_enabled(true);
+    device.set_library_version("1.0.0".into());
+    device.set_library_enabled(true);
+    device.set_library_slot_active(true);
+
+    let find = |label| ElementHandle::find_by_accessible_label(&window, label).next();
+
+    // PluginsPage manages lifecycle (enable/jump/uninstall), not scanner source controls.
+    device.set_page(Page::Plugins);
+    assert!(find("启用游戏库扫描").is_some());
+    assert!(find("前往游戏调度").is_some());
+    assert!(find("卸载").is_some());
+    assert!(find("添加目录").is_none());
+
+    // Inline uninstall confirmation avoids blocking Win32 modal dialogs inside click handlers.
+    let uninstalled = Rc::new(RefCell::new(String::new()));
+    let captured = uninstalled.clone();
+    device.on_registry_uninstall(move |id| *captured.borrow_mut() = id.to_string());
+    find("卸载")
         .unwrap()
         .mock_single_click(PointerEventButton::Left);
-    assert!(find("插件运行日志").is_some());
-    assert!(find("test: plugin startup").is_some());
-    assert!(find("热重载").is_none());
-    find("插件与规则")
+    assert!(find("确认卸载").is_some());
+    assert!(find("取消").is_some());
+    find("取消")
         .unwrap()
         .mock_single_click(PointerEventButton::Left);
-    assert!(find("test: plugin startup").is_none());
-    assert!(find("热重载").is_some());
+    assert!(find("确认卸载").is_none());
+    assert!(uninstalled.borrow().is_empty());
+    find("卸载")
+        .unwrap()
+        .mock_single_click(PointerEventButton::Left);
+    find("确认卸载")
+        .unwrap()
+        .mock_single_click(PointerEventButton::Left);
+    assert_eq!(uninstalled.borrow().as_str(), "game-library-scanner");
+
+    // GameSchedulerPage shows the discovery slot when enabled, and hides it when disabled.
+    let mut live = device.get_game_live();
+    live.supported = true;
+    device.set_game_live(live);
+    device.set_game_loaded(true);
+    device.set_game_tab(true);
+    device.set_overlay_detail(false);
+    device.set_page(Page::Automation);
+
+    assert!(find("扫描游戏").is_some());
+    find("扫描来源设置")
+        .unwrap()
+        .mock_single_click(PointerEventButton::Left);
+    assert!(find("添加目录").is_some());
+
+    device.set_library_slot_active(false);
+    assert!(find("扫描游戏").is_some());
+    assert!(find("扫描来源设置").is_none());
+    assert!(find("添加目录").is_none());
 }
 
 #[test]
@@ -607,4 +685,234 @@ fn conflict_banner_offers_jump_to_settings_page() {
         .unwrap()
         .mock_single_click(PointerEventButton::Left);
     assert_eq!(device.get_page(), Page::Settings);
+}
+
+#[test]
+fn plugin_ui_sidebar_and_page_slots_appear_dispatch_and_fallback_when_disabled() {
+    use legion_common::{
+        Extensions, PluginInfo,
+        plugin_ui::{UiBadgeTone, UiContribution, UiControl, UiOption, UiSlot},
+    };
+    i_slint_backend_testing::init_no_event_loop();
+    let window = AppWindow::new().unwrap();
+    window.window().set_size(PhysicalSize::new(1020, 1200));
+    window.show().unwrap();
+    let device = window.global::<Device>();
+    let state = std::rc::Rc::new(RefCell::new(ViewState::default()));
+
+    let select_window = window.as_weak();
+    let select_state = state.clone();
+    device.on_select_plugin_view(move |plugin_id, view_id| {
+        if let Some(window) = select_window.upgrade() {
+            select_state
+                .borrow()
+                .open_plugin_view(&window, &plugin_id, &view_id);
+        }
+    });
+
+    let toggle_event = std::rc::Rc::new(RefCell::new(None::<(String, String, String, bool)>));
+    let toggle_sink = toggle_event.clone();
+    device.on_plugin_ui_toggle(move |plugin_id, view_id, control_id, value| {
+        *toggle_sink.borrow_mut() =
+            Some((plugin_id.into(), view_id.into(), control_id.into(), value));
+    });
+
+    let button_event = std::rc::Rc::new(RefCell::new(None::<(String, String, String)>));
+    let button_sink = button_event.clone();
+    device.on_plugin_ui_button(move |plugin_id, view_id, control_id| {
+        *button_sink.borrow_mut() = Some((plugin_id.into(), view_id.into(), control_id.into()));
+    });
+
+    let mut snapshot: legion_common::Snapshot =
+        serde_json::from_str(r#"{"mock":true,"performance_modes":[]}"#).unwrap();
+    snapshot.active_plugins = vec!["quick-controls".into()];
+    snapshot.extensions = Some(Extensions {
+        plugins: Some(vec![PluginInfo {
+            id: "quick-controls".into(),
+            enabled: true,
+            can_enable: true,
+            permissions: vec!["切换性能模式".into()],
+            trust_tier: Some("development".into()),
+        }]),
+        plugin_ui: vec![
+            UiContribution {
+                plugin_id: "quick-controls".into(),
+                id: "main".into(),
+                slot: UiSlot::Sidebar,
+                title: "快捷控制".into(),
+                summary: Some("插件侧栏页面".into()),
+                icon: Some("sliders".into()),
+                controls: vec![
+                    UiControl::Badge {
+                        id: "status".into(),
+                        label: "扩展运行中".into(),
+                        tone: UiBadgeTone::Positive,
+                    },
+                    UiControl::Toggle {
+                        id: "eco".into(),
+                        label: "电池养护开关".into(),
+                        description: None,
+                        value: false,
+                        enabled: true,
+                    },
+                    UiControl::Select {
+                        id: "mode".into(),
+                        label: "性能选择".into(),
+                        description: None,
+                        options: vec![
+                            UiOption {
+                                value: "quiet".into(),
+                                label: "安静".into(),
+                            },
+                            UiOption {
+                                value: "balanced".into(),
+                                label: "均衡".into(),
+                            },
+                        ],
+                        value: "balanced".into(),
+                        enabled: true,
+                    },
+                    UiControl::Slider {
+                        id: "limit".into(),
+                        label: "温控阈值".into(),
+                        description: None,
+                        min: 60,
+                        max: 95,
+                        step: 5,
+                        value: 80,
+                        unit: Some("°C".into()),
+                        enabled: true,
+                    },
+                    UiControl::Button {
+                        id: "apply-quiet".into(),
+                        label: "一键安静".into(),
+                        description: None,
+                        danger: false,
+                        enabled: true,
+                    },
+                    UiControl::Text {
+                        id: "note".into(),
+                        label: Some("状态说明".into()),
+                        text: "就绪".into(),
+                    },
+                ],
+            },
+            UiContribution {
+                plugin_id: "quick-controls".into(),
+                id: "dash-card".into(),
+                slot: UiSlot::Dashboard,
+                title: "首页扩展区块".into(),
+                summary: None,
+                icon: None,
+                controls: vec![UiControl::Button {
+                    id: "dash-action".into(),
+                    label: "首页快捷按钮".into(),
+                    description: None,
+                    danger: false,
+                    enabled: true,
+                }],
+            },
+        ],
+        ..Default::default()
+    });
+    state.borrow_mut().update(&window, snapshot.clone());
+
+    assert_eq!(device.get_plugin_nav_items().row_count(), 1);
+    assert_eq!(device.get_slot_dashboard_sections().row_count(), 1);
+    let find = |label: &str| {
+        ElementHandle::find_by_accessible_label(&window, label)
+            .find(|el| el.size().width > 0.0 && el.size().height > 0.0)
+    };
+
+    // Dashboard slot renders injected button and dispatches action.
+    find("首页快捷按钮")
+        .unwrap()
+        .mock_single_click(PointerEventButton::Left);
+    assert_eq!(
+        *button_event.borrow(),
+        Some((
+            "quick-controls".into(),
+            "dash-card".into(),
+            "dash-action".into()
+        ))
+    );
+
+    // Dynamic sidebar item opens the generic PluginViewPage.
+    find("快捷控制")
+        .unwrap()
+        .mock_single_click(PointerEventButton::Left);
+    assert_eq!(device.get_page(), Page::PluginView);
+    assert_eq!(device.get_active_plugin_title(), "快捷控制");
+
+    ElementHandle::find_by_accessible_label(&window, "电池养护开关")
+        .find(|el| {
+            el.accessible_role() == Some(AccessibleRole::Switch)
+                && el.size().width > 0.0
+                && el.size().height > 0.0
+        })
+        .unwrap()
+        .mock_single_click(PointerEventButton::Left);
+    assert_eq!(
+        *toggle_event.borrow(),
+        Some(("quick-controls".into(), "main".into(), "eco".into(), true))
+    );
+
+    find("一键安静")
+        .unwrap()
+        .mock_single_click(PointerEventButton::Left);
+    assert_eq!(
+        *button_event.borrow(),
+        Some(("quick-controls".into(), "main".into(), "apply-quiet".into()))
+    );
+
+    // Updating a plugin toggle reuses both the slot section model and control model in place.
+    let active_controls_ptr = device
+        .get_active_plugin_view()
+        .controls
+        .as_any()
+        .downcast_ref::<slint::VecModel<crate::PluginControlItem>>()
+        .expect("active controls VecModel") as *const _;
+    let dash_sections_ptr = device
+        .get_slot_dashboard_sections()
+        .as_any()
+        .downcast_ref::<slint::VecModel<crate::PluginSectionItem>>()
+        .expect("dashboard sections VecModel") as *const _;
+    let UiControl::Toggle { value, .. } =
+        &mut snapshot.extensions.as_mut().unwrap().plugin_ui[0].controls[1]
+    else {
+        panic!("expected toggle control at index 1");
+    };
+    *value = true;
+    state.borrow_mut().update(&window, snapshot.clone());
+    let active_controls_ptr_after = device
+        .get_active_plugin_view()
+        .controls
+        .as_any()
+        .downcast_ref::<slint::VecModel<crate::PluginControlItem>>()
+        .expect("active controls VecModel") as *const _;
+    let dash_sections_ptr_after = device
+        .get_slot_dashboard_sections()
+        .as_any()
+        .downcast_ref::<slint::VecModel<crate::PluginSectionItem>>()
+        .expect("dashboard sections VecModel") as *const _;
+    assert_eq!(active_controls_ptr, active_controls_ptr_after);
+    assert_eq!(dash_sections_ptr, dash_sections_ptr_after);
+    assert!(
+        device
+            .get_active_plugin_view()
+            .controls
+            .row_data(1)
+            .unwrap()
+            .bool_value
+    );
+
+    // Disabling the plugin removes sidebar & slot contributions and falls back to Dashboard.
+    snapshot.active_plugins.clear();
+    snapshot.extensions.as_mut().unwrap().plugin_ui.clear();
+    state.borrow_mut().update(&window, snapshot);
+    assert_eq!(device.get_plugin_nav_items().row_count(), 0);
+    assert_eq!(device.get_slot_dashboard_sections().row_count(), 0);
+    assert_eq!(device.get_page(), Page::Dashboard);
+    assert!(find("快捷控制").is_none());
+    assert!(find("首页快捷按钮").is_none());
 }

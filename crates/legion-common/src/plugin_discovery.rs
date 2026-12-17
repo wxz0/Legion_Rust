@@ -31,6 +31,16 @@ pub struct Settings {
     pub revision: u32,
     pub enabled: bool,
     pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub declared_permissions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ui_slots: Vec<String>,
     pub approved_permissions: Vec<String>,
     pub sources: BTreeMap<Source, bool>,
     pub approved_roots: BTreeMap<Source, Vec<String>>,
@@ -41,17 +51,54 @@ pub struct Settings {
     pub local_unsigned: bool,
 }
 
+impl Settings {
+    pub fn effective_kind(&self) -> &str {
+        if self.kind.is_empty() {
+            "game_discovery"
+        } else {
+            self.kind.as_str()
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct InstalledPlugin {
+    pub id: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub version: String,
+    #[serde(default)]
+    pub trust_tier: String,
+    #[serde(default)]
+    pub permissions: Vec<String>,
+    #[serde(default)]
+    pub ui_slots: Vec<String>,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct LocalPlugins {
     pub allowed: bool,
     pub items: Vec<LocalPlugin>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub installed: Vec<InstalledPlugin>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct LocalPlugin {
     pub id: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub version: String,
     pub permissions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ui_slots: Vec<String>,
     pub fingerprint: Option<String>,
     pub file_count: usize,
     pub enabled: bool,

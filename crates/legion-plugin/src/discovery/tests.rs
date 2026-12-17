@@ -257,3 +257,39 @@ fn launcher_manifests_and_ubisoft_paths_preserve_source_grants() {
         ]
     );
 }
+
+#[test]
+fn discovery_runtime_defaults_to_lua_slot_and_reserves_wasm() {
+    let lua_script = Script::from_files_auto(package()).unwrap();
+    let runtime: &dyn DiscoveryRuntime = &lua_script;
+    assert_eq!(runtime.manifest().runtime, RuntimeKind::Lua);
+    assert_eq!(runtime.manifest().entry_path(), "plugin.lua");
+    assert_eq!(
+        runtime.manifest().effective_ui_slots(),
+        vec![UiSlot::GameSchedulerDiscovery]
+    );
+
+    let mut wasm_files = Files::new();
+    wasm_files.insert(
+        "manifest.toml".into(),
+        br#"id = "wasm-scanner"
+version = "1.0.0"
+host_version = 2
+kind = "game_discovery"
+runtime = "wasm"
+trust_tier = "official"
+permissions = ["game_discovery_read"]
+sources = ["steam"]
+ui_slots = ["game_scheduler.discovery"]
+"#
+        .to_vec(),
+    );
+    wasm_files.insert("plugin.wasm".into(), b"\0asm\x01\x00\x00\x00".to_vec());
+    let wasm_script = Script::from_files_auto(wasm_files).unwrap();
+    assert_eq!(wasm_script.manifest().runtime, RuntimeKind::Wasm);
+    assert_eq!(wasm_script.manifest().entry_path(), "plugin.wasm");
+    assert!(matches!(
+        wasm_script.validate(),
+        Err(PluginError::UnsupportedRuntime("wasm"))
+    ));
+}

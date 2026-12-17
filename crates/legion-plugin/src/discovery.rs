@@ -1,21 +1,24 @@
-//! Load verified, read-only discovery scripts into a bounded Lua sandbox.
+//! Load verified, read-only discovery plugins behind a runtime-agnostic host boundary.
 
-use std::{cell::RefCell, collections::BTreeMap, io};
+use std::{collections::BTreeMap, io};
 
 #[cfg(windows)]
 use std::path::Path;
 
 use legion_common::plugin_discovery::{RegisteredInstall, Source};
-use legion_plugin_sdk::{HOST_VERSION, Permission, TrustTier};
+use legion_plugin_sdk::{
+    HOST_VERSION, Permission, RuntimeKind, TrustTier, UiSlot, default_slots_for_kind,
+};
 use legion_trust::VerifiedPackage;
-use mlua::{ChunkMode, Function, StdLib, Value};
 use serde::{Deserialize, Serialize};
 
-use crate::{PluginError, runtime::sandbox};
+use crate::PluginError;
 
 pub type Files = BTreeMap<String, Vec<u8>>;
 
+mod lua;
 mod metadata;
+mod wasm;
 
 #[cfg(windows)]
 pub mod local;
@@ -29,9 +32,38 @@ pub struct Manifest {
     pub version: String,
     pub host_version: u16,
     pub kind: String,
+    #[serde(default)]
+    pub runtime: RuntimeKind,
+    #[serde(default)]
+    pub entry: Option<String>,
     pub trust_tier: TrustTier,
     pub permissions: Vec<Permission>,
     pub sources: Vec<Source>,
+    #[serde(default)]
+    pub ui_slots: Vec<UiSlot>,
+}
+
+impl Manifest {
+    pub fn entry_path(&self) -> &str {
+        self.entry
+            .as_deref()
+            .unwrap_or_else(|| self.runtime.default_entry())
+    }
+
+    pub fn effective_ui_slots(&self) -> Vec<UiSlot> {
+        if self.ui_slots.is_empty() {
+            default_slots_for_kind(&self.kind)
+        } else {
+            self.ui_slots.clone()
+        }
+    }
+}
+
+/// Runtime-agnostic execution interface for discovery plugins (Lua now, Wasm in Phase 3).
+pub trait DiscoveryRuntime {
+    fn manifest(&self) -> &Manifest;
+    fn validate(&self) -> Result<(), PluginError>;
+    fn run(&self, source: Source, host: &mut dyn Host) -> Result<(), PluginError>;
 }
 
 pub struct Script {
@@ -68,6 +100,7 @@ impl Script {
             || metadata.version != manifest.version
             || metadata.host_version != u32::from(manifest.host_version)
             || metadata.kind != manifest.kind
+            || metadata.runtime_kind() != manifest.runtime.as_str()
             || metadata.trust_tier != tier
             || metadata.declared_permissions != ["game_discovery_read"]
         {
@@ -77,19 +110,16 @@ impl Script {
     }
 
     pub fn from_files(files: Files, entry: &str) -> Result<Self, PluginError> {
-        let bytes = files
-            .get("manifest.toml")
-            .ok_or(PluginError::InvalidManifest)?;
-        let text = std::str::from_utf8(bytes).map_err(|_| PluginError::InvalidManifest)?;
-        let manifest: Manifest = toml::from_str(text)?;
-        if !legion_trust::is_plugin_id(&manifest.id)
-            || manifest.version.len() > 64
-            || legion_trust::Version::parse(&manifest.version).is_err()
-            || manifest.host_version != HOST_VERSION
-            || manifest.kind != "game_discovery"
-            || manifest.permissions != [Permission::GameDiscoveryRead]
-            || manifest.sources.is_empty()
-            || manifest.sources.len() > 5
+        let manifest = parse_manifest(&files)?;
+        let expected_ext = match manifest.runtime {
+            RuntimeKind::Lua => ".lua",
+            RuntimeKind::Wasm => ".wasm",
+        };
+        if !entry.ends_with(expected_ext)
+            || manifest
+                .entry
+                .as_deref()
+                .is_some_and(|declared| declared != entry)
             || !files.contains_key(entry)
         {
             return Err(PluginError::InvalidManifest);
@@ -101,6 +131,11 @@ impl Script {
         })
     }
 
+    pub fn from_files_auto(files: Files) -> Result<Self, PluginError> {
+        let entry = parse_manifest(&files)?.entry_path().to_owned();
+        Self::from_files(files, &entry)
+    }
+
     pub fn manifest(&self) -> &Manifest {
         &self.manifest
     }
@@ -108,7 +143,7 @@ impl Script {
     #[cfg(windows)]
     pub fn validate_directory(path: &Path) -> Result<Manifest, PluginError> {
         let files = local::read_package(path)?;
-        let script = Self::from_files(files.contents, "plugin.lua")?;
+        let script = Self::from_files_auto(files.contents)?;
         script.validate()?;
         Ok(script.manifest)
     }
@@ -120,131 +155,49 @@ impl Script {
         Ok(())
     }
 
-    pub fn run(&self, source: Source, host: &mut impl Host) -> Result<(), PluginError> {
+    pub fn run(&self, source: Source, host: &mut dyn Host) -> Result<(), PluginError> {
         if !self.manifest.sources.contains(&source) {
             return Err(PluginError::InvalidManifest);
         }
-        let (lua, _) = sandbox(
-            StdLib::MATH | StdLib::TABLE | StdLib::STRING,
-            4 * 1024 * 1024,
-            1000,
-        )?;
-        let host = RefCell::new(host);
-        lua.scope(|scope| {
-            let api = lua.create_table()?;
-            api.set(
-                "roots",
-                scope.create_function(|_, ()| {
-                    host.borrow_mut().roots().map_err(mlua::Error::external)
-                })?,
-            )?;
-            api.set(
-                "approve_root",
-                scope.create_function(|_, path: String| {
-                    host.borrow_mut()
-                        .approve_root(&path)
-                        .map_err(mlua::Error::external)
-                })?,
-            )?;
-            api.set(
-                "read_text",
-                scope.create_function(|_, path: String| {
-                    host.borrow_mut()
-                        .read_text(&path)
-                        .map_err(mlua::Error::external)
-                })?,
-            )?;
-            api.set(
-                "list_files",
-                scope.create_function(|_, dir: String| {
-                    host.borrow_mut()
-                        .list_files(&dir)
-                        .map_err(mlua::Error::external)
-                })?,
-            )?;
-            api.set(
-                "install_metadata",
-                scope.create_function(|lua, path: String| {
-                    if !matches!(source, Source::Epic | Source::Ea) {
-                        return Ok(None);
-                    }
-                    let mut host = host.borrow_mut();
-                    let Some(text) = host.read_text(&path).map_err(mlua::Error::external)? else {
-                        return Ok(None);
-                    };
-                    match metadata::parse(source, &text) {
-                        Ok(Some(install)) => {
-                            let row = lua.create_table()?;
-                            row.set("id", install.id)?;
-                            row.set("title", install.title)?;
-                            row.set("directory", install.directory)?;
-                            row.set("executables", install.executables)?;
-                            Ok(Some(row))
-                        }
-                        Ok(None) => Ok(None),
-                        Err(message) => {
-                            host.metadata_error(&path, message);
-                            Ok(None)
-                        }
-                    }
-                })?,
-            )?;
-            api.set(
-                "registered_installs",
-                scope.create_function(|lua, ()| {
-                    let mut rows = Vec::new();
-                    if source == Source::Ubisoft {
-                        for install in host
-                            .borrow_mut()
-                            .registered_installs()
-                            .map_err(mlua::Error::external)?
-                        {
-                            let row = lua.create_table()?;
-                            row.set("id", install.id)?;
-                            row.set("directory", install.directory)?;
-                            row.set("executable", install.executable)?;
-                            rows.push(row);
-                        }
-                    }
-                    Ok(rows)
-                })?,
-            )?;
-            api.set(
-                "candidate",
-                scope.create_function(
-                    |_, (path, title, id): (String, String, Option<String>)| {
-                        host.borrow_mut()
-                            .candidate(&path, &title, id.as_deref())
-                            .map_err(mlua::Error::external)
-                    },
-                )?,
-            )?;
-            api.set(
-                "include",
-                scope.create_function(|lua, name: String| {
-                    if !name.starts_with("lib/") || !name.ends_with(".lua") {
-                        return Err(mlua::Error::runtime("invalid plugin module path"));
-                    }
-                    let bytes = self
-                        .files
-                        .get(&name)
-                        .ok_or_else(|| mlua::Error::runtime("plugin module missing"))?;
-                    lua.load(bytes)
-                        .set_mode(ChunkMode::Text)
-                        .set_name(name)
-                        .eval::<Value>()
-                })?,
-            )?;
-            lua.globals().raw_set("legion", api)?;
-            let callback: Function = lua
-                .load(self.files[self.entry.as_str()].as_slice())
-                .set_mode(ChunkMode::Text)
-                .set_name(&self.entry)
-                .eval()?;
-            callback.call::<()>(source.as_str())
-        })?;
-        Ok(())
+        match self.manifest.runtime {
+            RuntimeKind::Lua => lua::run(&self.entry, &self.files, source, host),
+            RuntimeKind::Wasm => wasm::run(&self.entry, &self.files, source, host),
+        }
     }
+}
+
+impl DiscoveryRuntime for Script {
+    fn manifest(&self) -> &Manifest {
+        self.manifest()
+    }
+
+    fn validate(&self) -> Result<(), PluginError> {
+        self.validate()
+    }
+
+    fn run(&self, source: Source, host: &mut dyn Host) -> Result<(), PluginError> {
+        self.run(source, host)
+    }
+}
+
+fn parse_manifest(files: &Files) -> Result<Manifest, PluginError> {
+    let bytes = files
+        .get("manifest.toml")
+        .ok_or(PluginError::InvalidManifest)?;
+    let text = std::str::from_utf8(bytes).map_err(|_| PluginError::InvalidManifest)?;
+    let manifest: Manifest = toml::from_str(text)?;
+    if !legion_trust::is_plugin_id(&manifest.id)
+        || manifest.version.len() > 64
+        || legion_trust::Version::parse(&manifest.version).is_err()
+        || manifest.host_version != HOST_VERSION
+        || manifest.kind != "game_discovery"
+        || manifest.permissions != [Permission::GameDiscoveryRead]
+        || manifest.sources.is_empty()
+        || manifest.sources.len() > 5
+    {
+        return Err(PluginError::InvalidManifest);
+    }
+    Ok(manifest)
 }
 
 struct EmptyHost;

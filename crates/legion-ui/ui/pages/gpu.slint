@@ -2,6 +2,7 @@ import { Slider } from "std-widgets.slint";
 import { Device, Choice } from "../model.slint";
 import { Theme } from "../theme/tokens.slint";
 import { Action, Detail, Divider, Heading, Panel, ToggleRow } from "../components/controls.slint";
+import { PluginSlotHost } from "../components/plugin_ui.slint";
 
 export component GpuPage inherits VerticalLayout {
     in-out property <int> confirm-mode: -1;
@@ -89,5 +90,8 @@ export component GpuPage inherits VerticalLayout {
                 }
             }
         }
+    }
+    if Device.slot-gpu-sections.length > 0: PluginSlotHost {
+        sections: Device.slot-gpu-sections;
     }
 }

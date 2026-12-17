@@ -123,8 +123,12 @@ mod windows {
         }
 
         async fn dispatch_plugin_registry(&self, call: Call) -> Result<Outcome, ApiError> {
+            let mutates = !matches!(
+                call,
+                Call::PluginLocalStatus | Call::PluginGetDiscoverySettings { .. }
+            );
             let registry = self.discoveries.clone();
-            tokio::task::spawn_blocking(move || {
+            let outcome = tokio::task::spawn_blocking(move || {
                 let id = match call {
                     Call::PluginLocalStatus => {
                         return Ok(Outcome::LocalPlugins(Box::new(registry.local_status()?)));
@@ -149,8 +153,16 @@ mod windows {
                         registry.revoke_unsigned(&id, true)?;
                         return Ok(Outcome::LocalPlugins(Box::new(registry.local_status()?)));
                     }
+                    Call::PluginSetInstalledEnabled { id, enabled } => {
+                        registry.set_installed_enabled(&id, enabled)?;
+                        return Ok(Outcome::LocalPlugins(Box::new(registry.local_status()?)));
+                    }
                     Call::PluginInstallLocal { id, version } => {
                         registry.register(&id, &version)?;
+                        id
+                    }
+                    Call::PluginUninstall { id } => {
+                        registry.uninstall(&id)?;
                         id
                     }
                     Call::PluginGetDiscoverySettings { id } => id,
@@ -179,7 +191,17 @@ mod windows {
                     DiscoveryError::ApprovalDenied => ApiError::AccessDenied,
                     _ => ApiError::Backend,
                 }
-            })
+            })?;
+            if mutates {
+                sync_packaged_event_plugins(
+                    &self.service,
+                    &self.plugins,
+                    &self.pipelines,
+                    &self.discoveries,
+                )
+                .await;
+            }
+            Ok(outcome)
         }
 
         async fn dispatch(&self, call: Call) -> Result<Snapshot, ApiError> {
@@ -210,9 +232,25 @@ mod windows {
                     let snapshot = self.service.update_host_settings(host.snapshot().await);
                     result.map(|()| snapshot)
                 }
-                Call::SetPerformance { mode } => self.service.set_performance(mode).await,
+                Call::SetPerformance { mode } => {
+                    let result = self.service.set_performance(mode).await;
+                    if result.is_ok() {
+                        let mut plugins = self.plugins.lock().await;
+                        let samples = self.pipelines.lock().await.samples_temperature();
+                        refresh_and_publish_plugins(&self.service, &mut plugins, samples).await;
+                        return Ok(self.service.snapshot());
+                    }
+                    result
+                }
                 Call::SetBatteryConservation { enabled } => {
-                    self.service.set_battery_conservation(enabled).await
+                    let result = self.service.set_battery_conservation(enabled).await;
+                    if result.is_ok() {
+                        let mut plugins = self.plugins.lock().await;
+                        let samples = self.pipelines.lock().await.samples_temperature();
+                        refresh_and_publish_plugins(&self.service, &mut plugins, samples).await;
+                        return Ok(self.service.snapshot());
+                    }
+                    result
                 }
                 Call::Apply(action) => self.service.apply_advanced(action).await,
                 Call::ApplyPowerPreset { limits } => self.service.apply_power_preset(limits).await,
@@ -254,7 +292,8 @@ mod windows {
                     return Ok(self.service.snapshot());
                 }
                 call @ (Call::ReloadPlugins | Call::SetPluginEnabled { .. }) => {
-                    if matches!(call, Call::ReloadPlugins) {
+                    let is_reload = matches!(call, Call::ReloadPlugins);
+                    if is_reload {
                         audit_discovery(self.discoveries.clone()).await;
                     }
                     let mut plugins = self.plugins.lock().await;
@@ -264,11 +303,61 @@ mod windows {
                     }
                     .map_err(plugin_error)?;
                     self.service.release_plugins(&released).await;
-                    publish_plugins(
-                        &self.service,
-                        &plugins,
-                        self.pipelines.lock().await.samples_temperature(),
-                    );
+                    drop(plugins);
+                    if is_reload {
+                        sync_packaged_event_plugins(
+                            &self.service,
+                            &self.plugins,
+                            &self.pipelines,
+                            &self.discoveries,
+                        )
+                        .await;
+                    } else {
+                        let mut plugins = self.plugins.lock().await;
+                        let samples = self.pipelines.lock().await.samples_temperature();
+                        refresh_and_publish_plugins(&self.service, &mut plugins, samples).await;
+                    }
+                    return Ok(self.service.snapshot());
+                }
+                Call::PluginUiAction {
+                    plugin_id,
+                    view_id,
+                    control_id,
+                    value,
+                } => {
+                    let mut plugins = self.plugins.lock().await;
+                    let result = plugins
+                        .dispatch_ui_action(
+                            &plugin_id,
+                            &view_id,
+                            &control_id,
+                            &value,
+                            &self.service.snapshot(),
+                        )
+                        .map_err(plugin_error)?;
+                    if !result.disabled.is_empty() {
+                        self.service.release_plugins(&result.disabled).await;
+                    }
+                    let mut applied_any = false;
+                    let mut first_error = None;
+                    for (_plugin, action) in result.actions {
+                        match self.service.apply(ControlOrigin::User, action).await {
+                            Ok(_) => applied_any = true,
+                            Err(error) => {
+                                tracing::warn!(%error, "plugin UI action hardware write rejected");
+                                if first_error.is_none() {
+                                    first_error = Some(error);
+                                }
+                            }
+                        }
+                    }
+                    let samples = self.pipelines.lock().await.samples_temperature();
+                    refresh_and_publish_plugins(&self.service, &mut plugins, samples).await;
+                    if let Some(error) = first_error
+                        && !applied_any
+                    {
+                        return Err(ApiError::from(&error));
+                    }
                     return Ok(self.service.snapshot());
                 }
                 _ => return Err(ApiError::Unsupported),
@@ -366,18 +455,17 @@ mod windows {
                 Pipelines::default()
             }
         };
-        let samples = pipelines.samples_temperature();
         let (games, watched_games) = watch::channel(pipelines.games());
         service.update_automation(pipelines.rules());
         let pipelines = Arc::new(Mutex::new(pipelines));
         let manager = Manager::new(options.plugins)?;
-        publish_plugins(&service, &manager, samples);
         let plugins = Arc::new(Mutex::new(manager));
         let events = service.events();
         let exe = std::env::current_exe()?;
         let mock_dir = options.mock_game_dir.map(std::path::absolute).transpose()?;
         let discoveries = Arc::new(Registry::new(mock, mock_dir.clone()));
         audit_discovery(discoveries.clone()).await;
+        sync_packaged_event_plugins(&service, &plugins, &pipelines, &discoveries).await;
         let settings = match &mock_dir {
             Some(path) => InteractiveGameFiles::isolated_mock(path.clone()),
             None => InteractiveGameFiles::new(mock),
@@ -441,6 +529,7 @@ mod windows {
             () = handle_tray(&service, scheduler.as_ref(), &overlay, Desktop::next_to(&exe), tray_actions) => Ok(()),
             () = service.watch_games(watched_games) => Ok(()),
             () = service.expire_leases() => Ok(()),
+            () = sync_plugin_ui_on_state_change(&service, plugins.clone(), pipelines.clone()) => Ok(()),
             () = automate(&service, plugins, pipelines, events) => Ok(()),
             result = tokio::signal::ctrl_c() => result,
         };
@@ -460,6 +549,34 @@ mod windows {
             Ok(Err(error)) => tracing::warn!(%error, "discovery plugin audit failed"),
             Err(error) => tracing::warn!(%error, "discovery plugin audit worker stopped"),
         }
+    }
+
+    async fn sync_packaged_event_plugins<H: Hardware>(
+        service: &LegionService<H>,
+        plugins: &Mutex<Manager>,
+        pipelines: &Mutex<Pipelines>,
+        registry: &Arc<Registry>,
+    ) {
+        let registry = registry.clone();
+        let active =
+            match tokio::task::spawn_blocking(move || registry.active_event_plugins()).await {
+                Ok(Ok(active)) => active,
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "packaged event plugin sync failed");
+                    Vec::new()
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "packaged event plugin sync worker stopped");
+                    Vec::new()
+                }
+            };
+        let mut manager = plugins.lock().await;
+        let released = manager.sync_external(active);
+        if !released.is_empty() {
+            service.release_plugins(&released).await;
+        }
+        let samples = pipelines.lock().await.samples_temperature();
+        refresh_and_publish_plugins(service, &mut manager, samples).await;
     }
 
     async fn handle_tray<H: Hardware>(
@@ -518,6 +635,30 @@ mod windows {
         std::future::pending::<()>().await;
     }
 
+    async fn sync_plugin_ui_on_state_change<H: Hardware>(
+        service: &LegionService<H>,
+        plugins: Arc<Mutex<Manager>>,
+        pipelines: Arc<Mutex<Pipelines>>,
+    ) {
+        let (mut receiver, _interest) = service.subscribe(false);
+        let mut last_mode = receiver.borrow().performance_mode;
+        let mut last_conservation = receiver.borrow().battery_conservation;
+        while receiver.changed().await.is_ok() {
+            let (mode, conservation) = {
+                let current = receiver.borrow();
+                (current.performance_mode, current.battery_conservation)
+            };
+            if mode == last_mode && conservation == last_conservation {
+                continue;
+            }
+            last_mode = mode;
+            last_conservation = conservation;
+            let mut manager = plugins.lock().await;
+            let samples = pipelines.lock().await.samples_temperature();
+            refresh_and_publish_plugins(service, &mut manager, samples).await;
+        }
+    }
+
     async fn automate<H: Hardware>(
         service: &LegionService<H>,
         plugins: Arc<Mutex<Manager>>,
@@ -547,17 +688,26 @@ mod windows {
             if !result.disabled.is_empty() {
                 service.release_plugins(&result.disabled).await;
             }
-            publish_plugins(
-                service,
-                &plugins,
-                pipelines.lock().await.samples_temperature(),
-            );
             for (plugin, action) in result.actions {
                 if let Err(error) = service.apply(ControlOrigin::Plugin(plugin), action).await {
                     tracing::debug!(%error, "plugin action was rejected");
                 }
             }
+            let samples = pipelines.lock().await.samples_temperature();
+            refresh_and_publish_plugins(service, &mut plugins, samples).await;
         }
+    }
+
+    async fn refresh_and_publish_plugins<H: Hardware>(
+        service: &LegionService<H>,
+        plugins: &mut Manager,
+        temperature_pipelines: bool,
+    ) {
+        let disabled = plugins.refresh_ui(&service.snapshot());
+        if !disabled.is_empty() {
+            service.release_plugins(&disabled).await;
+        }
+        publish_plugins(service, plugins, temperature_pipelines);
     }
 
     fn publish_plugins<H: Hardware>(
@@ -565,13 +715,22 @@ mod windows {
         plugins: &Manager,
         temperature_pipelines: bool,
     ) {
-        service.update_plugins(plugins.enabled(), plugins.inventory(), plugins.log());
+        service.update_plugins(
+            plugins.enabled(),
+            plugins.inventory(),
+            plugins.log(),
+            plugins.ui_contributions(),
+        );
         service.set_background_sampling(temperature_pipelines || plugins.wants_temperature());
     }
 
     fn plugin_error(error: PluginError) -> ApiError {
         tracing::warn!(%error, "plugin update failed");
-        ApiError::Backend
+        match error {
+            PluginError::InvalidManifest | PluginError::InvalidUiAction => ApiError::InvalidValue,
+            PluginError::UnsupportedRuntime(_) => ApiError::Unsupported,
+            _ => ApiError::Backend,
+        }
     }
 
     #[derive(Default)]

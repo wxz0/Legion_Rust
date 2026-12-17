@@ -1,15 +1,80 @@
-export enum Page { dashboard, performance, gpu, battery, keyboard, automation, plugins, settings }
+export enum Page { dashboard, performance, gpu, battery, keyboard, automation, plugins, plugin-view, settings }
 export struct Info { label: string, value: string }
 export struct Metric { name: string, value: string, detail: string, fill: float, rows: [Info] }
 export struct Choice { label: string, value: int }
 export struct PowerControl { name: string, id: int, watts: int, low: int, high: int, step: int, unit: string, thermal: bool, choices: [int], choice-index: int }
 export struct Curve { label: string, plot: string, points: string }
-export struct PluginRow { id: string, enabled: bool, can-enable: bool, permissions: string, trust: string }
-export struct RegistryRow { id: string, name: string, version: string, summary: string, trust: string }
+export struct PluginRow { id: string, enabled: bool, can-enable: bool, permissions: string, trust: string, has-sidebar-view: bool, sidebar-view-id: string }
+export struct PluginNavItem { plugin-id: string, view-id: string, title: string, symbol: string }
+export struct PluginControlItem {
+    id: string,
+    kind: string,
+    label: string,
+    description: string,
+    bool-value: bool,
+    int-value: int,
+    min-value: int,
+    max-value: int,
+    step-value: int,
+    unit: string,
+    text-value: string,
+    options: [string],
+    option-values: [string],
+    option-index: int,
+    tone: string,
+    danger: bool,
+    enabled: bool,
+}
+export struct PluginSectionItem {
+    plugin-id: string,
+    view-id: string,
+    title: string,
+    summary: string,
+    controls: [PluginControlItem],
+}
+export struct RegistryRow {
+    id: string,
+    name: string,
+    version: string,
+    summary: string,
+    trust: string,
+    kind: string,
+    slot-hint: string,
+    installed-version: string,
+    installed-enabled: bool,
+}
+export struct InstalledPluginRow {
+    id: string,
+    name: string,
+    version: string,
+    kind: string,
+    trust: string,
+    permissions: string,
+    slot-hint: string,
+    enabled: bool,
+    has-action: bool,
+    action-label: string,
+    sidebar-view-id: string,
+    error: string,
+}
 export struct LibrarySource { id: string, name: string, enabled: bool }
 export struct LibraryDirectory { path: string, enabled: bool }
 export struct LibraryPath { plugin: string, source: string, label: string, path: string }
-export struct LocalPluginRow { id: string, version: string, permissions: string, fingerprint: string, file-count: int, enabled: bool, error: string }
+export struct LocalPluginRow {
+    id: string,
+    name: string,
+    kind: string,
+    version: string,
+    permissions: string,
+    slot-hint: string,
+    fingerprint: string,
+    file-count: int,
+    enabled: bool,
+    has-action: bool,
+    action-label: string,
+    sidebar-view-id: string,
+    error: string,
+}
 export enum ReleaseAction { check, download, install, cancel, catalog, library-refresh, add-directory, scan }
 export struct ConflictRow { id: int, name: string, status: string, can-stop: bool }
 export struct RuleRow { label: string, enabled: bool }
@@ -66,10 +131,14 @@ export global Device {
     in property <bool> registry-busy;
     in property <string> registry-status;
     in property <string> library-target: "game-library-scanner";
+    in property <string> official-scanner-version;
+    in property <bool> official-scanner-enabled;
+    in property <bool> library-slot-active;
     in property <bool> local-allowed;
     in property <bool> local-busy;
     in property <string> local-status;
     in property <[LocalPluginRow]> local-items;
+    in property <[InstalledPluginRow]> installed-plugins;
     in property <[RegistryRow]> registry-items;
     in property <string> library-version;
     in property <bool> library-enabled;
@@ -82,6 +151,10 @@ export global Device {
     in property <[string]> library-errors;
     callback release-action(ReleaseAction);
     callback registry-download(string);
+    callback registry-uninstall(string);
+    callback installed-plugin-toggle(string, bool);
+    callback official-scanner-enable(bool);
+    callback open-plugin-slot(string);
     callback library-configure(string);
     callback local-allow(bool);
     callback local-import();
@@ -243,6 +316,21 @@ export global Device {
     in property <[PluginRow]> plugins;
     in property <[string]> plugin-log;
     in property <bool> plugins-configured;
+    in property <[PluginNavItem]> plugin-nav-items;
+    in-out property <string> active-plugin-id;
+    in-out property <string> active-plugin-view-id;
+    in property <string> active-plugin-title;
+    in property <PluginSectionItem> active-plugin-view;
+    in property <[PluginSectionItem]> slot-dashboard-sections;
+    in property <[PluginSectionItem]> slot-performance-sections;
+    in property <[PluginSectionItem]> slot-gpu-sections;
+    in property <[PluginSectionItem]> slot-battery-sections;
+    in property <[PluginSectionItem]> slot-keyboard-sections;
+    callback select-plugin-view(string, string);
+    callback plugin-ui-toggle(string, string, string, bool);
+    callback plugin-ui-select(string, string, string, string);
+    callback plugin-ui-slider(string, string, string, int);
+    callback plugin-ui-button(string, string, string);
     in-out property <int> theme-mode;
     in property <bool> autostart;
     in property <bool> automation-supported;

@@ -1,8 +1,8 @@
 import { ComboBox, LineEdit, SpinBox } from "std-widgets.slint";
 import { OverlaySettingsPage } from "overlay_settings.slint";
-import { Device, GameOption, GameAction, GameText } from "../model.slint";
+import { Device, GameOption, GameAction, GameText, ReleaseAction } from "../model.slint";
 import { Theme } from "../theme/tokens.slint";
-import { Action, Badge, Detail, Heading, Panel, ToggleSwitch } from "../components/controls.slint";
+import { Action, Badge, Detail, Heading, Panel, ToggleRow, ToggleSwitch } from "../components/controls.slint";
 
 component SwitchRow inherits HorizontalLayout {
     in property <string> label;
@@ -239,6 +239,90 @@ component GlobalPolicyCard inherits Panel {
     }
 }
 
+component DiscoveryPluginSlot inherits Rectangle {
+    property <bool> expanded: false;
+    background: Theme.window;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: Theme.border;
+    VerticalLayout {
+        padding: 12px; spacing: 8px;
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: (Device.library-target == "game-library-scanner" ? "游戏库扫描" : Device.library-target) + (Device.library-version != "" ? " · " + Device.library-version : "");
+                color: Theme.primary; font-size: 13px; font-weight: 650;
+                vertical-alignment: center; horizontal-stretch: 1;
+            }
+            Badge { label: "插件扩展"; tint: Theme.accent; horizontal-stretch: 0; }
+            if Device.library-target != "game-library-scanner" && Device.official-scanner-enabled: Action {
+                label: "官方扫描器"; enabled: Device.connected && !Device.registry-busy;
+                activated => { Device.library-configure("game-library-scanner"); }
+            }
+            Action {
+                label: root.expanded ? "收起来源设置" : "扫描来源设置";
+                enabled: Device.connected && !Device.registry-busy;
+                activated => { root.expanded = !root.expanded; }
+            }
+        }
+        if Device.library-scan-status != "": Detail { text: Device.library-scan-status; wrap: word-wrap; }
+        for row in Device.library-pending: VerticalLayout {
+            spacing: 3px;
+            Detail { text: row.label; }
+            Detail { text: row.path; wrap: char-wrap; }
+            HorizontalLayout {
+                alignment: start; spacing: 8px;
+                Action {
+                    label: "授权此目录"; enabled: Device.connected && Device.library-enabled && !Device.registry-busy;
+                    activated => { Device.library-path(row.plugin, row.source, row.path, true); }
+                }
+                Action {
+                    label: "拒绝"; enabled: Device.connected && !Device.registry-busy;
+                    activated => { Device.library-path(row.plugin, row.source, row.path, false); }
+                }
+            }
+        }
+        for error in Device.library-errors: Detail { text: error; color: Theme.warning; wrap: word-wrap; }
+        if root.expanded: VerticalLayout {
+            spacing: 8px;
+            Rectangle { height: 1px; background: Theme.border; }
+            ToggleRow {
+                title: "打开添加游戏时自动扫描"; checked: Device.library-auto-scan;
+                enabled: Device.connected && !Device.registry-busy;
+                toggled(value) => { Device.library-auto(value); }
+            }
+            for source in Device.library-sources: ToggleRow {
+                title: source.name; checked: source.enabled;
+                enabled: Device.connected && Device.library-enabled && !Device.registry-busy;
+                toggled(value) => { Device.library-source(source.id, value); }
+            }
+            for directory in Device.library-directories: HorizontalLayout {
+                spacing: 8px;
+                Detail { text: directory.path; wrap: char-wrap; horizontal-stretch: 1; }
+                ToggleSwitch {
+                    label: "扫描"; checked: directory.enabled; enabled: Device.connected && !Device.registry-busy;
+                    toggled(value) => { Device.library-directory(directory.path, value); }
+                }
+                Action {
+                    label: "移除"; enabled: Device.connected && !Device.registry-busy;
+                    activated => { Device.library-remove-directory(directory.path); }
+                }
+            }
+            HorizontalLayout {
+                alignment: start; spacing: 8px;
+                Action {
+                    label: "添加目录"; enabled: Device.connected && !Device.registry-busy;
+                    activated => { Device.release-action(ReleaseAction.add-directory); }
+                }
+                Action {
+                    label: "重新读取"; enabled: Device.connected && !Device.registry-busy;
+                    activated => { Device.release-action(ReleaseAction.library-refresh); }
+                }
+            }
+        }
+    }
+}
+
 component ProfilesCard inherits Panel {
     VerticalLayout {
         padding: 16px; spacing: 9px;
@@ -248,6 +332,7 @@ component ProfilesCard inherits Panel {
             Action { label: "新建"; enabled: Device.game-editable && Device.game-profiles.length < 64; activated => { Device.game-action(GameAction.create); } }
             Action { label: "扫描游戏"; enabled: Device.game-editable; activated => { Device.game-action(GameAction.discover); } }
         }
+        if Device.library-slot-active: DiscoveryPluginSlot {}
         if Device.game-discovered && Device.game-discoveries.length == 0: Detail { text: "未扫描到游戏"; }
         if Device.game-discoveries.length > 0: HorizontalLayout {
             spacing: 8px;

@@ -1,6 +1,7 @@
 pub mod game_scheduler;
 pub mod overlay;
 pub mod plugin_discovery;
+pub mod plugin_ui;
 
 use serde::{Deserialize, Serialize};
 
@@ -73,6 +74,8 @@ pub struct Extensions {
     pub game_scheduler: Option<game_scheduler::GameSchedulerStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overlay: Option<overlay::OverlayStatus>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugin_ui: Vec<plugin_ui::UiContribution>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

@@ -23,6 +23,7 @@ fn package(extra: impl IntoIterator<Item = PackageFile>) -> PackageManifest {
         version: "1.0.0".into(),
         host_version: 2,
         kind: "game_discovery".into(),
+        runtime: None,
         trust_tier: "official".into(),
         publisher: "Legion Rust Official".into(),
         key_id: SigningDomain::Plugin.key_id().into(),
@@ -125,4 +126,38 @@ fn rejects_hidden_entries_special_files_and_size_violations() {
         unpack(&vec![0; MAX_ARCHIVE_SIZE + 1], &manifest),
         Err(TrustError::Limit(_))
     ));
+}
+
+#[test]
+fn validates_wasm_package_manifest_and_rejects_invalid_runtime() {
+    let wasm_bytes = b"\0asm\x01\x00\x00\x00";
+    let mut wasm_pkg = package([]);
+    wasm_pkg.runtime = Some("wasm".into());
+    wasm_pkg.entry = "plugin.wasm".into();
+    wasm_pkg.files = vec![
+        file("manifest.toml", MANIFEST),
+        file("plugin.wasm", wasm_bytes),
+    ];
+    let bytes = serde_json::to_vec(&wasm_pkg).unwrap();
+    let manifest = parse_manifest(&bytes).unwrap();
+    assert_eq!(manifest.runtime_kind(), "wasm");
+    let zip = archive(&[("manifest.toml", MANIFEST), ("plugin.wasm", wasm_bytes)]);
+    let files = unpack(&zip, &manifest).unwrap();
+    let verified = finish(manifest, &bytes, &[], files).unwrap();
+    assert_eq!(verified.files()["plugin.wasm"], wasm_bytes);
+
+    let mut bad_magic = wasm_pkg.clone();
+    bad_magic.files = vec![
+        file("manifest.toml", MANIFEST),
+        file("plugin.wasm", b"not-wasm"),
+    ];
+    let bad_bytes = serde_json::to_vec(&bad_magic).unwrap();
+    let bad_manifest = parse_manifest(&bad_bytes).unwrap();
+    let bad_zip = archive(&[("manifest.toml", MANIFEST), ("plugin.wasm", b"not-wasm")]);
+    let bad_files = unpack(&bad_zip, &bad_manifest).unwrap();
+    assert!(finish(bad_manifest, &bad_bytes, &[], bad_files).is_err());
+
+    let mut unknown_runtime = package([]);
+    unknown_runtime.runtime = Some("python".into());
+    assert!(parse_manifest(&serde_json::to_vec(&unknown_runtime).unwrap()).is_err());
 }

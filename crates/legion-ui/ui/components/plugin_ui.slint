@@ -1,0 +1,177 @@
+import { ComboBox, Slider } from "std-widgets.slint";
+import { Device, PluginControlItem, PluginSectionItem } from "../model.slint";
+import { Theme } from "../theme/tokens.slint";
+import { Action, Badge, Detail, Divider, Heading, InfoRow, Panel, SettingRow, ToggleRow } from "controls.slint";
+
+component PluginSliderControl inherits VerticalLayout {
+    in property <string> plugin-id;
+    in property <string> view-id;
+    in property <PluginControlItem> control;
+    property <int> draft-value: round(slider.value);
+    spacing: 6px;
+    HorizontalLayout {
+        spacing: 8px;
+        Text {
+            text: root.control.label;
+            color: Theme.primary;
+            font-size: 14px;
+            horizontal-stretch: 1;
+            vertical-alignment: center;
+        }
+        Detail {
+            text: root.draft-value + (root.control.unit != "" ? " " + root.control.unit : "");
+            color: Theme.primary;
+            vertical-alignment: center;
+        }
+    }
+    if root.control.description != "": Detail { text: root.control.description; }
+    HorizontalLayout {
+        spacing: 8px;
+        slider := Slider {
+            minimum: root.control.min-value;
+            maximum: root.control.max-value;
+            step: max(1, root.control.step-value);
+            value: root.control.int-value;
+            enabled: Device.connected && !Device.busy && root.control.enabled && self.maximum > self.minimum;
+            horizontal-stretch: 1;
+        }
+        Action {
+            label: "应用";
+            enabled: slider.enabled && root.draft-value != root.control.int-value;
+            activated => {
+                Device.plugin-ui-slider(root.plugin-id, root.view-id, root.control.id, root.draft-value);
+            }
+        }
+    }
+}
+
+component PluginControlRow inherits VerticalLayout {
+    in property <string> plugin-id;
+    in property <string> view-id;
+    in property <PluginControlItem> control;
+    spacing: 4px;
+
+    if root.control.kind == "toggle": VerticalLayout {
+        spacing: 4px;
+        ToggleRow {
+            title: root.control.label;
+            checked: root.control.bool-value;
+            enabled: Device.connected && !Device.busy && root.control.enabled;
+            toggled(value) => {
+                Device.plugin-ui-toggle(root.plugin-id, root.view-id, root.control.id, value);
+            }
+        }
+        if root.control.description != "": Detail { text: root.control.description; }
+    }
+
+    if root.control.kind == "select": VerticalLayout {
+        spacing: 4px;
+        SettingRow {
+            title: root.control.label;
+            selector := ComboBox {
+                model: root.control.options;
+                current-index: root.control.option-index;
+                enabled: Device.connected && !Device.busy && root.control.enabled && root.control.options.length > 0;
+                accessible-label: root.control.label;
+                selected(_) => {
+                    if (self.current-index >= 0 && self.current-index < root.control.option-values.length) {
+                        Device.plugin-ui-select(
+                            root.plugin-id,
+                            root.view-id,
+                            root.control.id,
+                            root.control.option-values[self.current-index]
+                        );
+                    }
+                }
+            }
+        }
+        if root.control.description != "": Detail { text: root.control.description; }
+    }
+
+    if root.control.kind == "slider": PluginSliderControl {
+        plugin-id: root.plugin-id;
+        view-id: root.view-id;
+        control: root.control;
+    }
+
+    if root.control.kind == "button": VerticalLayout {
+        spacing: 4px;
+        HorizontalLayout {
+            spacing: 12px;
+            alignment: root.control.description != "" ? space-between : start;
+            if root.control.description != "": Detail {
+                text: root.control.description;
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+            }
+            Action {
+                label: root.control.label;
+                danger: root.control.danger;
+                enabled: Device.connected && !Device.busy && root.control.enabled;
+                activated => {
+                    Device.plugin-ui-button(root.plugin-id, root.view-id, root.control.id);
+                }
+            }
+        }
+    }
+
+    if root.control.kind == "text" && root.control.label != "": InfoRow {
+        label: root.control.label;
+        value: root.control.text-value;
+    }
+
+    if root.control.kind == "text" && root.control.label == "": Detail {
+        text: root.control.text-value;
+    }
+
+    if root.control.kind == "badge": HorizontalLayout {
+        alignment: start;
+        Badge {
+            label: root.control.label;
+            dot: true;
+            tint: root.control.tone == "positive" ? Theme.positive
+                : root.control.tone == "warning" ? Theme.warning
+                : root.control.tone == "accent" ? Theme.accent
+                : Theme.muted;
+        }
+    }
+}
+
+export component PluginSectionPanel inherits Panel {
+    in property <PluginSectionItem> section;
+    in property <bool> show-plugin-badge: true;
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+        HorizontalLayout {
+            spacing: 8px;
+            Heading {
+                text: root.section.title;
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+            }
+            if root.show-plugin-badge && root.section.plugin-id != "": Badge {
+                label: "扩展 · " + root.section.plugin-id;
+                tint: Theme.accent;
+            }
+        }
+        if root.section.summary != "": Detail { text: root.section.summary; }
+        for control[index] in root.section.controls: VerticalLayout {
+            spacing: 10px;
+            if index > 0: Divider {}
+            PluginControlRow {
+                plugin-id: root.section.plugin-id;
+                view-id: root.section.view-id;
+                control: control;
+            }
+        }
+    }
+}
+
+export component PluginSlotHost inherits VerticalLayout {
+    in property <[PluginSectionItem]> sections;
+    spacing: Theme.gap;
+    for section in root.sections: PluginSectionPanel {
+        section: section;
+    }
+}

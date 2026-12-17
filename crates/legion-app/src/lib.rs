@@ -116,6 +116,22 @@ impl Client {
         self.request(Call::SetPluginEnabled { id, enabled }).await
     }
 
+    pub async fn plugin_ui_action(
+        &self,
+        plugin_id: String,
+        view_id: String,
+        control_id: String,
+        value: legion_common::plugin_ui::UiActionValue,
+    ) -> Result<Snapshot, IpcError> {
+        self.request(Call::PluginUiAction {
+            plugin_id,
+            view_id,
+            control_id,
+            value,
+        })
+        .await
+    }
+
     // Calling again after a disconnect always retrieves a fresh snapshot first.
     pub async fn subscribe(&self) -> Result<(Snapshot, Subscription), IpcError> {
         legion_ipc::subscribe(&self.endpoint, self.next_id()).await
@@ -196,6 +212,23 @@ impl Client {
     ) -> Result<Settings, IpcError> {
         self.plugin_request(Call::PluginInstallLocal { id, version })
             .await
+    }
+
+    pub async fn plugin_uninstall(&self, id: String) -> Result<Settings, IpcError> {
+        self.plugin_request(Call::PluginUninstall { id }).await
+    }
+
+    pub async fn set_installed_plugin_enabled(
+        &self,
+        id: String,
+        enabled: bool,
+    ) -> Result<LocalPlugins, IpcError> {
+        let call = Call::PluginSetInstalledEnabled { id, enabled };
+        self.check_control(&call).await?;
+        match legion_ipc::request_outcome(&self.endpoint, self.next_id(), call).await? {
+            Outcome::LocalPlugins(status) => Ok(*status),
+            _ => Err(IpcError::UnexpectedResponse),
+        }
     }
 
     pub async fn plugin_discovery_settings(&self, id: String) -> Result<Settings, IpcError> {

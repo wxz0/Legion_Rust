@@ -1,5 +1,5 @@
 import { Palette, ScrollView } from "std-widgets.slint";
-import { Device, Page, GameLive, GamePolicyFields, GameProfileFields, GamePowerRow, GameFanPoint, GameOption, GameText, GameAction } from "model.slint";
+import { Device, Page, GameLive, GamePolicyFields, GameProfileFields, GamePowerRow, GameFanPoint, GameOption, GameText, GameAction, PluginNavItem, PluginControlItem, PluginSectionItem, InstalledPluginRow } from "model.slint";
 import { Theme } from "theme/tokens.slint";
 import { Action, Badge, Detail } from "components/controls.slint";
 import { Sidebar, Navigation } from "components/sidebar.slint";
@@ -10,9 +10,10 @@ import { BatteryPage } from "pages/battery.slint";
 import { KeyboardPage } from "pages/keyboard.slint";
 import { AutomationPage } from "pages/automation.slint";
 import { PluginsPage } from "pages/plugins.slint";
+import { PluginViewPage } from "pages/plugin_view.slint";
 import { SettingsPage } from "pages/settings.slint";
 import { OverlayLive, OverlayDraft, OverlayOption, OverlayMetric } from "model.slint";
-export { Device, Theme, Page, GameLive, GamePolicyFields, GameProfileFields, GamePowerRow, GameFanPoint, GameOption, GameText, GameAction }
+export { Device, Theme, Page, GameLive, GamePolicyFields, GameProfileFields, GamePowerRow, GameFanPoint, GameOption, GameText, GameAction, PluginNavItem, PluginControlItem, PluginSectionItem, InstalledPluginRow }
 export { OverlayLive, OverlayDraft, OverlayOption, OverlayMetric }
 
 export component AppWindow inherits Window {
@@ -43,7 +44,7 @@ export component AppWindow inherits Window {
                 VerticalLayout {
                     spacing: 3px; horizontal-stretch: 1;
                     Text {
-                        text: Navigation.page-name(Device.page); color: Theme.primary;
+                        text: Device.page == Page.plugin-view && Device.active-plugin-title != "" ? Device.active-plugin-title : Navigation.page-name(Device.page); color: Theme.primary;
                         font-size: 27px; font-weight: 700; overflow: elide;
                     }
                     Detail { text: Device.model; }
@@ -79,6 +80,7 @@ export component AppWindow inherits Window {
                     if Device.page == Page.keyboard: KeyboardPage {}
                     if Device.page == Page.automation: AutomationPage {}
                     if Device.page == Page.plugins: PluginsPage {}
+                    if Device.page == Page.plugin-view: PluginViewPage {}
                     if Device.page == Page.settings: SettingsPage {}
                     Rectangle { min-height: 0px; vertical-stretch: 1; }
                 }

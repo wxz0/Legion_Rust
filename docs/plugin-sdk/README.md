@@ -34,7 +34,17 @@ cargo run -p legion-cli -- --mock plugins-reload
 
 回调最多提出四个动作。Agent 在回调成功后按优先级处理这些动作，手动操作和内置规则拥有更高优先级。动作仍需通过硬件能力与安全校验。插件停用、超限或租约到期时，如果设置仍等于该插件最后写入的值，Agent 会尝试恢复先前状态。
 
-每个 Lua VM 的内存上限为 1 MiB，单次回调约有十万条 Lua 指令。可用标准库为基础运算、`math` 和 `table`，脚本没有文件、网络、进程或动态模块能力。错误或超限会自动停用该脚本。修复脚本后使用 `plugin ID enable` 重新加载。
+每个 Lua VM 的内存上限为 1 MiB，单次回调约有十万条 Lua 指令。可用标准库为基础运算、`math`、`table` 和 `string`（移除 `string.dump`），脚本没有文件、网络、进程或动态模块能力。错误或超限会自动停用该脚本。修复脚本后使用 `plugin ID enable` 重新加载。
+
+## 声明式 UI 扩展点（Phase 2）
+
+插件可在清单中声明 `host_version = 2` 与 `ui_slots`（可与 `events` 并存，也可作为纯界面插件省略 `events`），通过返回模块表导出 `render_ui(state)` 和 `on_ui_action(control_id, value, state, view_id)`：
+
+- 支持的槽位（`ui_slots`）：`sidebar`（动态侧边栏独立页面）、`dashboard`（性能总览）、`performance`（自定义模式）、`gpu`（显卡与显示）、`battery`（电池与电源）、`keyboard`（键盘与外设）。
+- 支持的控件（`kind`）：`toggle`、`select`、`slider`、`button`、`text`、`badge`（`tone` 支持 `neutral`/`accent`/`positive`/`warning`）。
+- 图标白名单（`icon`）：`extension`、`spark`、`sliders`、`bolt`、`gauge`、`battery`、`keyboard`、`display`、`shield`、`game`。
+- 安全边界：`render_ui` 禁止调用硬件写入函数且不得挂载未在清单声明的槽位；`on_ui_action` 走与事件回调一致的权限、指令预算与硬件安全校验，异常时自动停用插件并从侧边栏/页面即时移除入口（若当前正浏览该插件页则自动回退到首页）。
+- 完整标准包示例见 `plugins/examples/quick-controls/`（含 `manifest.toml` 与 `plugin.lua`，既可作为远程签名包发布，也可直接在「插件与扩展 → 本地插件」中点击「导入本地插件」加载）。
 
 ## 游戏库扫描插件
 

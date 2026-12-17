@@ -1,16 +1,13 @@
 import { Device, ReleaseAction } from "../model.slint";
 import { Theme } from "../theme/tokens.slint";
-import { Action, Badge, Detail, Heading, Panel, ToggleRow, ToggleSwitch } from "../components/controls.slint";
+import { Action, Badge, Detail, Divider, Heading, Panel, ToggleRow, ToggleSwitch } from "../components/controls.slint";
 
 export component PluginsPage inherits VerticalLayout {
-    property <bool> show-log;
+    property <string> confirm-uninstall-id;
+    property <string> confirm-local-remove-id;
     spacing: Theme.gap;
-    HorizontalLayout {
-        spacing: 8px; alignment: start;
-        Action { label: "插件与规则"; selected: !root.show-log; activated => { root.show-log = false; } }
-        Action { label: "运行日志"; selected: root.show-log; activated => { root.show-log = true; } }
-    }
-    if !root.show-log: Panel {
+
+    Panel {
         VerticalLayout {
             padding: 16px; spacing: 10px;
             HorizontalLayout {
@@ -22,100 +19,150 @@ export component PluginsPage inherits VerticalLayout {
                 }
             }
             if Device.registry-status != "": Detail { text: Device.registry-status; wrap: word-wrap; }
-            for item in Device.registry-items: HorizontalLayout {
+            if Device.registry-items.length == 0 && Device.registry-status == "": Detail {
+                text: "点击「刷新目录」从远程仓库拉取可用插件列表。";
+                wrap: word-wrap;
+            }
+            for item[index] in Device.registry-items: VerticalLayout {
                 spacing: 8px;
-                VerticalLayout {
-                    horizontal-stretch: 1; spacing: 4px;
-                    Heading { text: item.name + " · " + item.version; }
-                    Badge { label: item.trust; horizontal-stretch: 0; }
-                    Detail { text: item.summary; wrap: word-wrap; }
-                }
-                Action {
-                    label: "下载"; enabled: Device.connected && !Device.registry-busy && (item.id != "game-library-scanner" || item.version != Device.library-version);
-                    activated => { Device.registry-download(item.id); }
+                if index > 0: Divider {}
+                HorizontalLayout {
+                    spacing: 8px;
+                    VerticalLayout {
+                        horizontal-stretch: 1; spacing: 4px;
+                        Heading { text: item.name + " · " + item.version; }
+                        HorizontalLayout {
+                            alignment: start; spacing: 6px;
+                            Badge { label: item.trust; horizontal-stretch: 0; }
+                            if item.installed-version != "": Badge {
+                                label: item.installed-version == item.version ? "已安装" : "已安装 " + item.installed-version;
+                                tint: item.installed-enabled ? Theme.positive : Theme.accent;
+                                horizontal-stretch: 0;
+                            }
+                        }
+                        Detail { text: item.summary; wrap: word-wrap; }
+                        if item.slot-hint != "": Detail { text: "扩展位置：" + item.slot-hint; wrap: word-wrap; }
+                    }
+                    Action {
+                        label: item.installed-version != "" ? (item.installed-version == item.version ? "已安装" : "更新") : "下载";
+                        enabled: Device.connected && !Device.registry-busy && item.version != item.installed-version;
+                        activated => { Device.registry-download(item.id); }
+                    }
                 }
             }
         }
     }
-    if !root.show-log: Panel {
+
+    Panel {
         VerticalLayout {
             padding: 16px; spacing: 10px;
             HorizontalLayout {
                 spacing: 8px;
-                Heading { text: Device.library-target == "game-library-scanner" ? "游戏库扫描" : Device.library-target; horizontal-stretch: 1; vertical-alignment: center; }
-                if Device.library-version != "": Detail { text: Device.library-version; }
-                if Device.library-target != "game-library-scanner": Action {
-                    label: "官方扫描器"; enabled: Device.connected && !Device.registry-busy;
-                    activated => { Device.library-configure("game-library-scanner"); }
+                Heading { text: "已安装插件"; horizontal-stretch: 1; vertical-alignment: center; }
+                if Device.plugins-configured: Action {
+                    label: "热重载"; enabled: Device.connected && !Device.busy;
+                    activated => { Device.reload-plugins(); }
                 }
                 Action {
-                    label: "重新读取"; enabled: Device.connected && !Device.registry-busy;
+                    label: "重新读取"; enabled: Device.connected && !Device.registry-busy && !Device.local-busy;
                     activated => { Device.release-action(ReleaseAction.library-refresh); }
                 }
             }
-            if Device.library-version == "": Detail { text: "请从插件仓库下载游戏库扫描插件。"; }
-            if Device.library-version != "": VerticalLayout {
+            if Device.installed-plugins.length == 0 && Device.plugins.length == 0: Detail {
+                text: "暂无已安装插件，可从上方插件仓库下载，或在下方导入本地插件。";
+                wrap: word-wrap;
+            }
+            for item[index] in Device.installed-plugins: VerticalLayout {
                 spacing: 8px;
-                ToggleRow {
-                    title: "允许读取游戏库"; checked: Device.library-enabled;
-                    enabled: Device.connected && !Device.registry-busy;
-                    toggled(value) => { Device.library-enable(value); }
-                }
-                ToggleRow {
-                    title: "打开添加游戏时自动扫描"; checked: Device.library-auto-scan;
-                    enabled: Device.connected && !Device.registry-busy;
-                    toggled(value) => { Device.library-auto(value); }
-                }
-                for source in Device.library-sources: ToggleRow {
-                    title: source.name; checked: source.enabled;
-                    enabled: Device.connected && Device.library-enabled && !Device.registry-busy;
-                    toggled(value) => { Device.library-source(source.id, value); }
-                }
-                for directory in Device.library-directories: HorizontalLayout {
-                    spacing: 8px;
-                    Detail { text: directory.path; wrap: char-wrap; horizontal-stretch: 1; }
+                if index > 0: Divider {}
+                HorizontalLayout {
+                    spacing: 10px;
+                    VerticalLayout {
+                        horizontal-stretch: 1; spacing: 4px;
+                        HorizontalLayout {
+                            alignment: start; spacing: 8px;
+                            Heading { text: item.name + " · " + item.version; }
+                            Badge { label: item.trust; horizontal-stretch: 0; }
+                        }
+                        if item.permissions != "": Detail { text: item.permissions; wrap: word-wrap; }
+                        if item.slot-hint != "": Detail { text: "扩展位置：" + item.slot-hint; wrap: word-wrap; }
+                        if item.error != "": Detail { text: item.error; color: Theme.warning; wrap: word-wrap; }
+                    }
                     ToggleSwitch {
-                        label: "扫描"; checked: directory.enabled; enabled: Device.connected && !Device.registry-busy;
-                        toggled(value) => { Device.library-directory(directory.path, value); }
-                    }
-                    Action {
-                        label: "移除"; enabled: Device.connected && !Device.registry-busy;
-                        activated => { Device.library-remove-directory(directory.path); }
+                        label: "启用" + item.name;
+                        checked: item.enabled;
+                        enabled: Device.connected && !Device.registry-busy && (item.enabled || item.error == "");
+                        toggled(value) => { Device.installed-plugin-toggle(item.id, value); }
                     }
                 }
                 HorizontalLayout {
                     alignment: start; spacing: 8px;
-                    Action {
-                        label: "添加目录"; enabled: Device.connected && !Device.registry-busy;
-                        activated => { Device.release-action(ReleaseAction.add-directory); }
+                    if item.enabled && item.has-action && root.confirm-uninstall-id != item.id: Action {
+                        label: item.action-label;
+                        enabled: Device.connected && !Device.registry-busy;
+                        activated => {
+                            if (item.sidebar-view-id != "") {
+                                Device.select-plugin-view(item.id, item.sidebar-view-id);
+                            } else {
+                                Device.open-plugin-slot(item.id);
+                            }
+                        }
                     }
-                    Action {
-                        label: "立即扫描"; enabled: Device.connected && Device.library-enabled && !Device.game-busy && !Device.library-scan-busy;
-                        activated => { Device.release-action(ReleaseAction.scan); }
+                    if root.confirm-uninstall-id != item.id: Action {
+                        label: "卸载"; danger: true;
+                        enabled: Device.connected && !Device.registry-busy;
+                        activated => { root.confirm-uninstall-id = item.id; }
+                    }
+                    if root.confirm-uninstall-id == item.id: Detail {
+                        text: "确认卸载并清除插件配置？";
+                        vertical-alignment: center;
+                    }
+                    if root.confirm-uninstall-id == item.id: Action {
+                        label: "确认卸载"; danger: true;
+                        enabled: Device.connected && !Device.registry-busy;
+                        activated => {
+                            root.confirm-uninstall-id = "";
+                            Device.registry-uninstall(item.id);
+                        }
+                    }
+                    if root.confirm-uninstall-id == item.id: Action {
+                        label: "取消";
+                        enabled: !Device.registry-busy;
+                        activated => { root.confirm-uninstall-id = ""; }
                     }
                 }
             }
-            if Device.library-scan-status != "": Detail { text: Device.library-scan-status; }
-            for row in Device.library-pending: VerticalLayout {
-                spacing: 3px;
-                Detail { text: row.label; }
-                Detail { text: row.path; wrap: char-wrap; }
+            for plugin[index] in Device.plugins: VerticalLayout {
+                spacing: 8px;
+                if Device.installed-plugins.length > 0 || index > 0: Divider {}
                 HorizontalLayout {
-                    alignment: start; spacing: 8px;
-                    Action {
-                        label: "授权此目录"; enabled: Device.connected && Device.library-enabled && !Device.registry-busy;
-                        activated => { Device.library-path(row.plugin, row.source, row.path, true); }
+                    spacing: 10px;
+                    VerticalLayout {
+                        spacing: 4px; horizontal-stretch: 1;
+                        HorizontalLayout {
+                            alignment: start; spacing: 8px;
+                            Heading { text: plugin.id; }
+                            if plugin.trust != "": Badge { label: plugin.trust; horizontal-stretch: 0; }
+                        }
+                        Detail { text: plugin.permissions; wrap: word-wrap; }
                     }
-                    Action {
-                        label: "拒绝"; enabled: Device.connected && !Device.registry-busy;
-                        activated => { Device.library-path(row.plugin, row.source, row.path, false); }
+                    if plugin.enabled && plugin.has-sidebar-view: Action {
+                        label: "打开扩展页";
+                        enabled: Device.connected && !Device.busy;
+                        activated => { Device.select-plugin-view(plugin.id, plugin.sidebar-view-id); }
+                    }
+                    ToggleSwitch {
+                        label: plugin.id;
+                        checked: plugin.enabled;
+                        enabled: Device.connected && !Device.busy && (plugin.enabled || plugin.can-enable);
+                        toggled(value) => { Device.toggle-plugin(plugin.id, value); }
                     }
                 }
             }
-            for error in Device.library-errors: Detail { text: error; wrap: word-wrap; }
         }
     }
-    if !root.show-log: Panel {
+
+    Panel {
         VerticalLayout {
             padding: 16px; spacing: 10px;
             HorizontalLayout {
@@ -132,86 +179,54 @@ export component PluginsPage inherits VerticalLayout {
                 toggled(value) => { Device.local-allow(value); }
             }
             if Device.local-status != "": Detail { text: Device.local-status; wrap: word-wrap; }
-            for item in Device.local-items: VerticalLayout {
+            for item[index] in Device.local-items: VerticalLayout {
                 spacing: 6px;
+                if index > 0: Divider {}
                 HorizontalLayout {
                     alignment: start; spacing: 8px;
-                    Heading { text: item.id + " · " + item.version; }
+                    Heading { text: item.name + " · " + item.version; }
                     Badge { label: "本地未签名"; tint: Theme.warning; }
                 }
-                Detail { text: item.permissions; }
-                if item.fingerprint != "": Detail { text: "SHA-256 (" + item.file-count + " 个文件) " + item.fingerprint; wrap: char-wrap; }
                 if item.error != "": Detail { text: item.error; color: Theme.warning; wrap: word-wrap; }
                 HorizontalLayout {
                     alignment: start; spacing: 8px;
-                    Action {
-                        label: item.enabled ? "撤销授权" : "确认并启用";
+                    if root.confirm-local-remove-id != item.id: Action {
+                        label: item.enabled ? "关闭" : "确认并启用";
                         enabled: Device.connected && Device.local-allowed && !Device.local-busy && item.fingerprint != "" && (item.enabled || item.error == "");
                         activated => { Device.local-toggle(item.id, item.fingerprint, !item.enabled); }
                     }
-                    Action {
-                        label: "库目录设置"; enabled: Device.connected && item.enabled && !Device.registry-busy;
-                        activated => { Device.library-configure(item.id); }
+                    if item.enabled && item.has-action && root.confirm-local-remove-id != item.id: Action {
+                        label: item.action-label;
+                        enabled: Device.connected && !Device.local-busy;
+                        activated => {
+                            if (item.sidebar-view-id != "") {
+                                Device.select-plugin-view(item.id, item.sidebar-view-id);
+                            } else {
+                                Device.open-plugin-slot(item.id);
+                            }
+                        }
                     }
-                    Action {
+                    if root.confirm-local-remove-id != item.id: Action {
                         label: "卸载"; danger: true; enabled: Device.connected && !Device.local-busy;
-                        activated => { Device.local-remove(item.id); }
+                        activated => { root.confirm-local-remove-id = item.id; }
+                    }
+                    if root.confirm-local-remove-id == item.id: Detail {
+                        text: "确认卸载本地插件并清除指纹？";
+                        vertical-alignment: center;
+                    }
+                    if root.confirm-local-remove-id == item.id: Action {
+                        label: "确认卸载"; danger: true; enabled: Device.connected && !Device.local-busy;
+                        activated => {
+                            root.confirm-local-remove-id = "";
+                            Device.local-remove(item.id);
+                        }
+                    }
+                    if root.confirm-local-remove-id == item.id: Action {
+                        label: "取消"; enabled: !Device.local-busy;
+                        activated => { root.confirm-local-remove-id = ""; }
                     }
                 }
             }
-        }
-    }
-    if !root.show-log: Panel {
-        VerticalLayout {
-            padding: 16px; spacing: 11px;
-            HorizontalLayout {
-                Heading { text: "Lua 插件"; horizontal-stretch: 1; vertical-alignment: center; }
-                Action {
-                    label: "热重载"; enabled: Device.connected && Device.plugins-configured && !Device.busy;
-                    activated => { Device.reload-plugins(); }
-                }
-            }
-            if !Device.plugins-configured: Detail { text: "未配置插件目录。"; }
-            if Device.plugins-configured && Device.plugins.length == 0: Detail { text: "暂无插件。"; }
-            for plugin in Device.plugins: HorizontalLayout {
-                spacing: 10px;
-                VerticalLayout {
-                    spacing: 4px; horizontal-stretch: 1;
-                    Heading { text: plugin.id; }
-                    if plugin.trust != "": Detail { text: plugin.trust; }
-                    Detail { text: plugin.permissions; }
-                }
-                ToggleSwitch {
-                    label: plugin.id;
-                    checked: plugin.enabled;
-                    enabled: Device.connected && !Device.busy && (plugin.enabled || plugin.can-enable);
-                    toggled(value) => { Device.toggle-plugin(plugin.id, value); }
-                }
-            }
-        }
-    }
-    if root.show-log: Panel {
-        VerticalLayout {
-            padding: 16px; spacing: 9px;
-            Heading { text: "插件运行日志"; accessible-role: text; accessible-label: self.text; }
-            if Device.plugin-log.length == 0: Detail {
-                text: !Device.connected ? "连接后台服务后可查看日志。"
-                    : !Device.plugins-configured ? "未配置插件目录。"
-                    : "暂无运行记录。";
-            }
-            for message in Device.plugin-log: VerticalLayout {
-                spacing: 8px;
-                Rectangle { height: 1px; background: Theme.border; }
-                Detail { text: message; color: Theme.primary; wrap: char-wrap; accessible-role: text; accessible-label: self.text; }
-            }
-        }
-    }
-    if !root.show-log: Panel {
-        VerticalLayout {
-            padding: 16px; spacing: 8px;
-            Heading { text: "生效的 BIOS 规则"; }
-            if Device.quirks.length == 0: Detail { text: "当前没有匹配的兼容规则。"; }
-            for rule in Device.quirks: Detail { text: rule; }
         }
     }
 }

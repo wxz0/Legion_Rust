@@ -2,6 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
+pub use legion_common::plugin_ui::{
+    UiActionValue, UiBadgeTone, UiContribution, UiControl, UiOption, UiSlot,
+};
 pub use legion_common::{ControlAction, Trigger};
 
 pub const HOST_VERSION: u16 = 2;
@@ -14,6 +17,37 @@ pub enum Permission {
     SetPerformance,
     SetConservation,
     GameDiscoveryRead,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeKind {
+    #[default]
+    Lua,
+    Wasm,
+}
+
+impl RuntimeKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Lua => "lua",
+            Self::Wasm => "wasm",
+        }
+    }
+
+    pub const fn default_entry(self) -> &'static str {
+        match self {
+            Self::Lua => "plugin.lua",
+            Self::Wasm => "plugin.wasm",
+        }
+    }
+}
+
+pub fn default_slots_for_kind(kind: &str) -> Vec<UiSlot> {
+    match kind {
+        "game_discovery" => vec![UiSlot::GameSchedulerDiscovery],
+        _ => Vec::new(),
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]

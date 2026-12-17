@@ -10,7 +10,8 @@ public pure function page-name(page: Page) -> string {
         : page == Page.battery ? "电池与电源"
         : page == Page.keyboard ? "键盘与外设"
         : page == Page.automation ? "自动化调度"
-        : page == Page.plugins ? "插件与扩展" : "设置与诊断";
+        : page == Page.plugins ? "插件与扩展"
+        : page == Page.plugin-view ? "插件扩展" : "设置与诊断";
 }
 }
 
@@ -78,6 +79,21 @@ export component Sidebar inherits Rectangle {
         keyboard := Nav { page: Page.keyboard; symbol: "\u{E765}"; icon-only: root.collapsed; visible: Device.keyboard-visible; }
         automation := Nav { page: Page.automation; symbol: "\u{EC7A}"; icon-only: root.collapsed; }
         plugins := Nav { page: Page.plugins; symbol: "\u{E8F1}"; icon-only: root.collapsed; }
+        if Device.plugin-nav-items.length > 0: Rectangle { height: 1px; background: Theme.border; }
+        for item in Device.plugin-nav-items: Action {
+            label: item.title;
+            symbol: item.symbol != "" ? item.symbol : "\u{EA86}";
+            flat: true;
+            icon-only: root.collapsed;
+            selected: Device.page == Page.plugin-view
+                && Device.active-plugin-id == item.plugin-id
+                && Device.active-plugin-view-id == item.view-id;
+            activated => { Device.select-plugin-view(item.plugin-id, item.view-id); }
+            if self.selected: Rectangle {
+                x: 0px; y: 10px; width: 2px; height: parent.height - 20px;
+                border-radius: 1px; background: Theme.accent;
+            }
+        }
         Rectangle { vertical-stretch: 1; min-height: 0px; }
         Rectangle { height: 1px; background: Theme.border; }
         Rectangle { height: 5px; }

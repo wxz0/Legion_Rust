@@ -123,8 +123,19 @@ pub enum Call {
     ReloadPlugins,
     #[serde(rename = "plugins.set_enabled")]
     SetPluginEnabled { id: String, enabled: bool },
+    #[serde(rename = "plugins.ui_action")]
+    PluginUiAction {
+        plugin_id: String,
+        view_id: String,
+        control_id: String,
+        value: legion_common::plugin_ui::UiActionValue,
+    },
     #[serde(rename = "plugins.install_local")]
     PluginInstallLocal { id: String, version: String },
+    #[serde(rename = "plugins.set_installed_enabled")]
+    PluginSetInstalledEnabled { id: String, enabled: bool },
+    #[serde(rename = "plugins.uninstall")]
+    PluginUninstall { id: String },
     #[serde(rename = "plugins.get_discovery_settings")]
     PluginGetDiscoverySettings { id: String },
     #[serde(rename = "plugins.local_status")]
@@ -202,6 +213,8 @@ impl Call {
         matches!(
             self,
             Self::PluginInstallLocal { .. }
+                | Self::PluginSetInstalledEnabled { .. }
+                | Self::PluginUninstall { .. }
                 | Self::PluginGetDiscoverySettings { .. }
                 | Self::PluginReplaceDiscoverySettings { .. }
                 | Self::PluginLocalStatus
@@ -749,4 +762,62 @@ fn overlay_methods_round_trip_in_v1_and_old_extensions_ignore_overlay() {
     let old: OldExtensions =
         serde_json::from_value(serde_json::to_value(extensions).unwrap()).unwrap();
     assert_eq!(old.automation_revision, 9);
+}
+
+#[test]
+fn plugin_ui_action_and_snapshot_extensions_round_trip_in_v1() {
+    use legion_common::{
+        Extensions,
+        plugin_ui::{UiActionValue, UiBadgeTone, UiContribution, UiControl, UiSlot},
+    };
+
+    let request = Request {
+        version: VERSION,
+        id: 11,
+        godmode_v2: true,
+        power_settings: true,
+        display_controls: true,
+        peripheral_locks: true,
+        include_steam: false,
+        lifecycle: true,
+        plugin_game_discovery: false,
+        call: Call::PluginUiAction {
+            plugin_id: "quick-controls".into(),
+            view_id: "main".into(),
+            control_id: "eco".into(),
+            value: UiActionValue::Bool(true),
+        },
+    };
+    assert!(request.call.is_control_write());
+    let wire = serde_json::to_value(&request).unwrap();
+    assert_eq!(wire["method"], "plugins.ui_action");
+    let decoded: Request = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
+
+    let extensions = Extensions {
+        automation_revision: 4,
+        plugin_ui: vec![UiContribution {
+            plugin_id: "quick-controls".into(),
+            id: "main".into(),
+            slot: UiSlot::Sidebar,
+            title: "快捷控制".into(),
+            summary: None,
+            icon: Some("sliders".into()),
+            controls: vec![UiControl::Badge {
+                id: "status".into(),
+                label: "已启用".into(),
+                tone: UiBadgeTone::Positive,
+            }],
+        }],
+        ..Default::default()
+    };
+    #[derive(Deserialize)]
+    struct LegacyExtensions {
+        automation_revision: u32,
+    }
+    let json = serde_json::to_value(&extensions).unwrap();
+    let legacy: LegacyExtensions = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(legacy.automation_revision, 4);
+    let roundtrip: Extensions = serde_json::from_value(json).unwrap();
+    assert_eq!(roundtrip.plugin_ui, extensions.plugin_ui);
 }
