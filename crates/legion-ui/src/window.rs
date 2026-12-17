@@ -180,6 +180,8 @@ pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::
     let device = window.global::<Device>();
     device.set_theme_mode(config::theme());
     device.set_autostart(config::autostart());
+    device.set_app_version(env!("CARGO_PKG_VERSION").into());
+    device.set_auto_check_update(config::auto_check_update());
     show_dashboard(&device, Default::default());
     if settings {
         device.set_page(Page::Settings);
@@ -223,6 +225,7 @@ pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::
     crate::editor::bind(&window, &state);
     crate::presets::bind(&window, &state);
     let releases = crate::release_controls::bind(&window, mock);
+    releases.schedule_startup_check(&window);
     let close_demand = demand.clone();
     window.window().on_close_requested(move || {
         close_demand.send_replace(Demand::Dormant);
@@ -841,6 +844,18 @@ fn submitter_with_gate(
 
 fn bind_preferences(window: &AppWindow, state: &Rc<RefCell<ViewState>>) {
     let device = window.global::<Device>();
+    let view = window.as_weak();
+    device.on_set_auto_check_update(move |enabled| {
+        if let Some(window) = view.upgrade() {
+            let device = window.global::<Device>();
+            match config::set_auto_check_update(enabled) {
+                Ok(()) => device.set_auto_check_update(enabled),
+                Err(error) => {
+                    device.set_error(format!("无法保存自动检查更新设置（{error}）。").into())
+                }
+            }
+        }
+    });
     let view = window.as_weak();
     device.on_set_theme(move |mode| {
         if let Some(window) = view.upgrade() {

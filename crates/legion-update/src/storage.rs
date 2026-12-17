@@ -44,7 +44,11 @@ impl PreparedInstaller {
         self.update.version()
     }
 
-    pub fn launch(self, current: &str) -> Result<(), Error> {
+    pub fn launch(mut self, current: &str) -> Result<(), Error> {
+        self.try_launch(current)
+    }
+
+    pub fn try_launch(&mut self, current: &str) -> Result<(), Error> {
         require_newer(self.version(), current)?;
         let path = self.directory.path().join(INSTALLER_NAME);
         let handles = lock_path(&path, false)?;
@@ -83,7 +87,7 @@ impl PreparedInstaller {
         }
         drop(handles);
         // Setup may still be reading its executable after ShellExecuteW returns.
-        let _ = self.directory.keep();
+        self.directory.disable_cleanup(true);
         Ok(())
     }
 }

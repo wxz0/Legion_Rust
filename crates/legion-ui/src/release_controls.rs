@@ -2,12 +2,12 @@ use std::{
     cell::{Cell, RefCell},
     io,
     rc::{Rc, Weak as RcWeak},
-    sync::{Arc, mpsc},
+    sync::{Arc, Mutex, mpsc},
     thread,
-    time::Duration,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use legion_app::{Client, LocalPluginAction};
+use legion_app::{Client, LocalPluginAction, config};
 use legion_common::{
     game_scheduler::GameSchedulerPhase,
     plugin_discovery::{CustomDirectory, LocalPlugins, ScanResult, Settings, Source},
@@ -28,8 +28,12 @@ use windows::Win32::{
     },
 };
 use windows_sys::{
-    Win32::UI::WindowsAndMessaging::{
-        IDYES, MB_APPLMODAL, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_YESNO, MessageBoxW,
+    Win32::UI::{
+        Shell::ShellExecuteW,
+        WindowsAndMessaging::{
+            IDYES, MB_APPLMODAL, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_YESNO,
+            MessageBoxW, SW_SHOWNORMAL,
+        },
     },
     w,
 };
@@ -55,9 +59,9 @@ type SettingsEdit = Box<dyn FnOnce(&mut Settings) + Send>;
 type Result = std::result::Result<Output, String>;
 
 enum Job {
-    Check,
+    Check { silent: bool },
     Download(Update),
-    Launch(PreparedInstaller),
+    Launch(Arc<Mutex<PreparedInstaller>>),
     Catalog,
     Install(Arc<Catalog>, String),
     SetInstalledEnabled(String, bool),
@@ -90,14 +94,21 @@ enum Output {
     Local(LocalPlugins),
 }
 
+enum WorkerEvent {
+    Progress(usize, usize),
+    Finished(usize, Result),
+}
+
 impl Job {
-    async fn run(self, mock: bool) -> Result {
+    async fn run(self, mock: bool, on_progress: impl FnMut(usize, usize)) -> Result {
         let work = async {
             Ok::<_, Box<dyn std::error::Error>>(match self {
-                Self::Check => Output::Update(Downloads::new()?.check_update(APP_VERSION).await?),
+                Self::Check { .. } => {
+                    Output::Update(Downloads::new()?.check_update(APP_VERSION).await?)
+                }
                 Self::Download(update) => {
                     let bytes = Downloads::new()?
-                        .download_installer(&update, APP_VERSION)
+                        .download_installer_with_progress(&update, APP_VERSION, on_progress)
                         .await?;
                     Output::Prepared(legion_update::stage_installer(
                         &app_data::product_data()?,
@@ -123,7 +134,10 @@ impl Job {
                         )
                         .into());
                     }
-                    installer.launch(APP_VERSION)?;
+                    installer
+                        .lock()
+                        .map_err(|_| io::Error::other("无法访问已下载的安装包。"))?
+                        .try_launch(APP_VERSION)?;
                     Output::Launched
                 }
                 Self::Catalog => Output::Catalog(Downloads::new()?.plugin_catalog().await?),
@@ -209,16 +223,36 @@ thread_local! {
 pub(crate) struct Controls {
     mock: bool,
     update: RefCell<Option<Update>>,
-    installer: RefCell<Option<PreparedInstaller>>,
+    installer: RefCell<Option<Arc<Mutex<PreparedInstaller>>>>,
+    dismissed_version: RefCell<Option<String>>,
+    quiet_release_check: Cell<bool>,
     catalog: RefCell<Option<Arc<Catalog>>>,
-    working: RefCell<[Option<oneshot::Sender<()>>; 4]>,
+    working: RefCell<[Option<Work>; 4]>,
     entered_library: Cell<bool>,
     was_connected: Cell<bool>,
     loaded_local: Cell<bool>,
     loaded_settings: Cell<bool>,
     local_allow_rollback: Cell<Option<bool>>,
-    output: mpsc::Sender<(usize, Result)>,
-    incoming: mpsc::Receiver<(usize, Result)>,
+    output: mpsc::Sender<WorkerEvent>,
+    incoming: mpsc::Receiver<WorkerEvent>,
+}
+
+struct Work {
+    cancel: Option<oneshot::Sender<()>>,
+}
+
+fn notify_worker_event(output: &mpsc::Sender<WorkerEvent>, event: WorkerEvent) {
+    let _ = output.send(event);
+    let _ = slint::invoke_from_event_loop(|| {
+        ACTIVE_CONTROLS.with(|active| {
+            let pair = active.borrow().clone();
+            if let Some((window, controls)) = pair
+                && let (Some(window), Some(controls)) = (window.upgrade(), controls.upgrade())
+            {
+                controls.drain(&window);
+            }
+        });
+    });
 }
 
 impl Controls {
@@ -230,6 +264,12 @@ impl Controls {
         let (cancel, stop) = oneshot::channel();
         let output = self.output.clone();
         let mock = self.mock;
+        let quiet_check = matches!(job, Job::Check { silent: true });
+        let download_size = match &job {
+            Job::Download(update) => Some(update.installer_size()),
+            _ => None,
+        };
+        let can_cancel = matches!(job, Job::Check { .. } | Job::Download(_));
         let worker = thread::Builder::new()
             .name("legion-ui-release".into())
             .spawn(move || {
@@ -239,31 +279,51 @@ impl Controls {
                     .map_err(|error| error.to_string())
                     .and_then(|runtime| {
                         runtime.block_on(async {
+                            let mut last_progress = Instant::now();
+                            let run = job.run(mock, |received, total| {
+                                if received == total
+                                    || last_progress.elapsed() >= Duration::from_millis(80)
+                                {
+                                    last_progress = Instant::now();
+                                    notify_worker_event(
+                                        &output,
+                                        WorkerEvent::Progress(received, total),
+                                    );
+                                }
+                            });
                             tokio::select! {
                                 biased;
                                 _ = stop => Err("已取消。".into()),
-                                result = job.run(mock) => result,
+                                result = run => result,
                             }
                         })
                     });
-                let _ = output.send((slot, result));
-                let _ = slint::invoke_from_event_loop(|| {
-                    ACTIVE_CONTROLS.with(|active| {
-                        let pair = active.borrow().clone();
-                        if let Some((window, controls)) = pair
-                            && let (Some(window), Some(controls)) =
-                                (window.upgrade(), controls.upgrade())
-                        {
-                            controls.drain(&window);
-                        }
-                    });
-                });
+                notify_worker_event(&output, WorkerEvent::Finished(slot, result));
             });
         if let Err(error) = worker {
-            self.message(device, slot, &error.to_string());
+            if !quiet_check {
+                if slot == RELEASE {
+                    self.release_error(device, &error.to_string());
+                } else {
+                    self.message(device, slot, &error.to_string());
+                }
+            }
             return;
         }
-        working[slot] = Some(cancel);
+        working[slot] = Some(Work {
+            cancel: Some(cancel),
+        });
+        if slot == RELEASE {
+            self.quiet_release_check.set(quiet_check);
+            if !quiet_check {
+                device.set_release_error(false);
+                device.set_release_cancellable(can_cancel);
+            }
+            if let Some(total) = download_size {
+                device.set_release_downloading(true);
+                render_download_progress(device, 0, total);
+            }
+        }
         if feedback == Feedback::Busy {
             if !message.is_empty() {
                 self.message(device, slot, message);
@@ -284,6 +344,126 @@ impl Controls {
             LOCAL => device.set_local_status(text.into()),
             _ => device.set_library_scan_status(text.into()),
         }
+    }
+
+    fn release_error(&self, device: &Device, message: &str) {
+        device.set_release_error(true);
+        self.message(device, RELEASE, message);
+    }
+
+    pub(crate) fn schedule_startup_check(self: &Rc<Self>, window: &AppWindow) {
+        if self.mock {
+            return;
+        }
+        let handle = window.as_weak();
+        let control = Rc::downgrade(self);
+        slint::Timer::single_shot(Duration::from_secs(2), move || {
+            if let (Some(window), Some(control)) = (handle.upgrade(), control.upgrade())
+                && config::should_auto_check_update(
+                    config::auto_check_update(),
+                    config::last_update_check_at(),
+                    unix_secs(),
+                    config::AUTO_UPDATE_CHECK_INTERVAL_SECS,
+                )
+            {
+                control.start(
+                    &window.global::<Device>(),
+                    RELEASE,
+                    Job::Check { silent: true },
+                    Feedback::Quiet,
+                    "",
+                );
+            }
+        });
+    }
+
+    fn check_manually(&self, device: &Device) {
+        if device.get_release_busy() {
+            return;
+        }
+        let message = "正在检查更新…";
+        if self.quiet_release_check.replace(false) {
+            self.message(device, RELEASE, message);
+            device.set_release_error(false);
+            device.set_release_cancellable(true);
+            device.set_release_busy(true);
+        } else {
+            self.start(
+                device,
+                RELEASE,
+                Job::Check { silent: false },
+                Feedback::Busy,
+                message,
+            );
+        }
+    }
+
+    fn apply_update(&self, device: &Device, update: Option<Update>, silent: bool) {
+        let _ = config::set_last_update_check_at(unix_secs());
+        let current = self.update.borrow();
+        if current.as_ref().map(Update::version) != update.as_ref().map(Update::version) {
+            self.installer.take();
+            device.set_release_prepared(false);
+            device.set_release_progress(0.0);
+            device.set_release_progress_text("".into());
+        }
+        drop(current);
+        device.set_release_available(update.is_some());
+        if let Some(update) = &update {
+            let version = update.version();
+            device.set_release_version(version.into());
+            device.set_release_published_at(update.published_at().into());
+            device.set_release_size_text(
+                format!("{:.1} MB", megabytes(update.installer_size())).into(),
+            );
+            device.set_release_summary(update.summary().into());
+            device.set_release_notes_available(valid_notes_url(update.notes_url()));
+            sync_model(
+                &device.get_release_highlights(),
+                update
+                    .highlights()
+                    .iter()
+                    .map(|value| value.as_str().into())
+                    .collect(),
+                |next| device.set_release_highlights(next),
+            );
+            let show_badge = !silent
+                || (!config::is_update_version_skipped(
+                    version,
+                    config::skipped_update_version().as_deref(),
+                ) && !config::is_update_version_skipped(
+                    version,
+                    self.dismissed_version.borrow().as_deref(),
+                ));
+            device.set_release_badge_visible(show_badge);
+            if !silent {
+                self.message(
+                    device,
+                    RELEASE,
+                    &format!("发现新版本 {version}（当前 {APP_VERSION}）。"),
+                );
+                device.set_release_dialog_open(true);
+            }
+        } else {
+            device.set_release_badge_visible(false);
+            device.set_release_dialog_open(false);
+            device.set_release_version("".into());
+            device.set_release_published_at("".into());
+            device.set_release_size_text("".into());
+            device.set_release_summary("".into());
+            device.set_release_notes_available(false);
+            sync_model(&device.get_release_highlights(), Vec::new(), |next| {
+                device.set_release_highlights(next);
+            });
+            if !silent {
+                self.message(
+                    device,
+                    RELEASE,
+                    &format!("当前版本 {APP_VERSION} 已是最新。"),
+                );
+            }
+        }
+        self.update.replace(update);
     }
 
     pub(crate) fn poll(&self, window: &AppWindow) {
@@ -325,23 +505,37 @@ impl Controls {
 
     fn drain(&self, window: &AppWindow) {
         let device = window.global::<Device>();
-        for (slot, result) in self.incoming.try_iter() {
+        for event in self.incoming.try_iter() {
+            let (slot, result) = match event {
+                WorkerEvent::Progress(received, total) => {
+                    render_download_progress(&device, received, total);
+                    continue;
+                }
+                WorkerEvent::Finished(slot, result) => (slot, result),
+            };
             self.working.borrow_mut()[slot] = None;
+            let silent = slot == RELEASE && self.quiet_release_check.replace(false);
             match slot {
-                RELEASE => device.set_release_busy(false),
+                RELEASE => {
+                    if !silent {
+                        device.set_release_busy(false);
+                        device.set_release_cancellable(false);
+                    }
+                    if device.get_release_downloading() {
+                        device.set_release_downloading(false);
+                        if result.is_err() {
+                            device.set_release_progress(0.0);
+                            device.set_release_progress_text("".into());
+                        }
+                    }
+                }
                 REGISTRY => device.set_registry_busy(false),
                 LOCAL => device.set_local_busy(false),
                 _ => device.set_library_scan_busy(false),
             }
             match result {
                 Ok(Output::Update(update)) => {
-                    device.set_release_available(update.is_some());
-                    let status = update.as_ref().map_or_else(
-                        || format!("当前版本 {APP_VERSION} 已是最新。"),
-                        |value| format!("发现新版本 {}（当前 {APP_VERSION}）。", value.version()),
-                    );
-                    self.message(&device, RELEASE, &status);
-                    self.update.replace(update);
+                    self.apply_update(&device, update, silent);
                 }
                 Ok(Output::Prepared(installer)) => {
                     self.message(
@@ -349,7 +543,8 @@ impl Controls {
                         RELEASE,
                         &format!("{} 安装包已下载并校验。", installer.version()),
                     );
-                    self.installer.replace(Some(installer));
+                    self.installer
+                        .replace(Some(Arc::new(Mutex::new(installer))));
                     device.set_release_prepared(true);
                 }
                 Ok(Output::Launched) => {
@@ -498,6 +693,8 @@ impl Controls {
                         self.message(&device, REGISTRY, "");
                     }
                 }
+                Err(_) if silent => {}
+                Err(error) if slot == RELEASE => self.release_error(&device, &error),
                 Err(error) => {
                     if slot == LOCAL
                         && let Some(previous) = self.local_allow_rollback.take()
@@ -527,6 +724,8 @@ pub(crate) fn bind(window: &AppWindow, mock: bool) -> Rc<Controls> {
         mock,
         update: Default::default(),
         installer: Default::default(),
+        dismissed_version: Default::default(),
+        quiet_release_check: Default::default(),
         catalog: Default::default(),
         working: Default::default(),
         entered_library: Default::default(),
@@ -549,18 +748,43 @@ pub(crate) fn bind(window: &AppWindow, mock: bool) -> Rc<Controls> {
         };
         let device = window.global::<Device>();
         match action {
-            ReleaseAction::Check if !device.get_release_busy() => {
-                control.installer.take();
-                device.set_release_prepared(false);
-                control.start(
-                    &device,
-                    RELEASE,
-                    Job::Check,
-                    Feedback::Busy,
-                    "正在检查更新…",
-                );
+            ReleaseAction::Check => control.check_manually(&device),
+            ReleaseAction::OpenDialog if control.update.borrow().is_some() => {
+                if !device.get_release_dialog_open() {
+                    device.set_release_error(false);
+                    device.set_release_dialog_open(true);
+                }
             }
-            ReleaseAction::Download => {
+            ReleaseAction::CloseDialog if !device.get_release_downloading() => {
+                device.set_release_dialog_open(false);
+            }
+            ReleaseAction::Dismiss if !device.get_release_busy() => {
+                control
+                    .dismissed_version
+                    .replace(Some(device.get_release_version().to_string()));
+                device.set_release_dialog_open(false);
+                device.set_release_badge_visible(false);
+            }
+            ReleaseAction::Skip if !device.get_release_busy() => {
+                let version = device.get_release_version();
+                match config::set_skipped_update_version(Some(version.as_str())) {
+                    Ok(()) => {
+                        device.set_release_dialog_open(false);
+                        device.set_release_badge_visible(false);
+                    }
+                    Err(error) => {
+                        control.release_error(&device, &format!("无法保存跳过的版本（{error}）。"))
+                    }
+                }
+            }
+            ReleaseAction::OpenNotes => {
+                if let Some(update) = control.update.borrow().as_ref()
+                    && let Err(error) = open_release_notes(&window, update.notes_url())
+                {
+                    control.release_error(&device, &error.to_string());
+                }
+            }
+            ReleaseAction::Download if !device.get_release_prepared() => {
                 if let Some(update) = control.update.borrow().clone() {
                     control.start(
                         &device,
@@ -571,30 +795,24 @@ pub(crate) fn bind(window: &AppWindow, mock: bool) -> Rc<Controls> {
                     );
                 }
             }
-            ReleaseAction::Install if !device.get_release_busy() => {
-                let control = control.clone();
-                confirm_deferred(
-                    window.as_weak(),
-                    "启动安装程序会请求管理员权限，并在启动成功后关闭当前界面。现在安装？".into(),
-                    move |window| {
-                        let device = window.global::<Device>();
-                        if !device.get_release_busy()
-                            && let Some(installer) = control.installer.take()
-                        {
-                            device.set_release_prepared(false);
-                            control.start(
-                                &device,
-                                RELEASE,
-                                Job::Launch(installer),
-                                Feedback::Busy,
-                                "正在确认游戏状态并启动安装…",
-                            );
-                        }
-                    },
-                );
+            ReleaseAction::Install
+                if device.get_release_dialog_open() && !device.get_release_busy() =>
+            {
+                if let Some(installer) = control.installer.borrow().clone() {
+                    control.start(
+                        &device,
+                        RELEASE,
+                        Job::Launch(installer),
+                        Feedback::Busy,
+                        "正在确认游戏状态并启动安装…",
+                    );
+                }
             }
-            ReleaseAction::Cancel => {
-                if let Some(signal) = control.working.borrow_mut()[RELEASE].take() {
+            ReleaseAction::Cancel if device.get_release_cancellable() => {
+                if let Some(signal) = control.working.borrow_mut()[RELEASE]
+                    .as_mut()
+                    .and_then(|work| work.cancel.take())
+                {
                     let _ = signal.send(());
                 }
             }
@@ -986,6 +1204,62 @@ pub(crate) fn bind(window: &AppWindow, mock: bool) -> Rc<Controls> {
         }
     });
     controls
+}
+
+fn unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn megabytes(bytes: usize) -> f64 {
+    bytes as f64 / 1_000_000.0
+}
+
+fn render_download_progress(device: &Device, received: usize, total: usize) {
+    let fraction = received as f64 / total as f64;
+    device.set_release_progress(fraction as f32);
+    device.set_release_progress_text(
+        format!(
+            "{:.1} / {:.1} MB ({:.0}%)",
+            megabytes(received),
+            megabytes(total),
+            fraction * 100.0
+        )
+        .into(),
+    );
+}
+
+fn valid_notes_url(url: &str) -> bool {
+    url.starts_with(&format!(
+        "https://github.com/{}/releases/tag/v",
+        legion_update::RELEASE_REPO
+    )) && !url.chars().any(char::is_control)
+}
+
+fn open_release_notes(window: &AppWindow, url: &str) -> io::Result<()> {
+    if !valid_notes_url(url) {
+        return Err(io::Error::other("发行说明地址不受信任。"));
+    }
+    let uri = url.encode_utf16().chain([0]).collect::<Vec<_>>();
+    let result = unsafe {
+        ShellExecuteW(
+            hwnd(window).unwrap_or_default(),
+            w!("open"),
+            uri.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result as isize <= 32 {
+        return Err(io::Error::other(format!(
+            "无法打开发行说明（{}）。",
+            result as isize
+        )));
+    }
+    Ok(())
 }
 
 fn render_official(device: &Device, settings: &Settings) {
@@ -1426,6 +1700,8 @@ mod tests {
             mock: true,
             update: Default::default(),
             installer: Default::default(),
+            dismissed_version: Default::default(),
+            quiet_release_check: Default::default(),
             catalog: Default::default(),
             working: Default::default(),
             entered_library: Default::default(),
@@ -1539,7 +1815,9 @@ mod tests {
 
         device.set_local_allowed(true);
         controls.local_allow_rollback.set(Some(false));
-        let _ = controls.output.send((LOCAL, Err("保存失败".into())));
+        let _ = controls
+            .output
+            .send(WorkerEvent::Finished(LOCAL, Err("保存失败".into())));
         controls.drain(&window);
 
         assert!(!device.get_local_allowed());

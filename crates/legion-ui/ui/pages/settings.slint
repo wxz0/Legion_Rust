@@ -27,7 +27,7 @@ export component SettingsPage inherits VerticalLayout {
                 if Device.release-prepared: Action {
                     label: "安装更新"; enabled: !Device.release-busy; activated => { Device.release-action(ReleaseAction.open-dialog); }
                 }
-                if Device.release-busy: Action {
+                if Device.release-cancellable: Action {
                     label: "取消"; activated => { Device.release-action(ReleaseAction.cancel); }
                 }
             }
