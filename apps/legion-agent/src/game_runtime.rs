@@ -17,20 +17,28 @@ use legion_common::{
         DiscoveredGame, GameSchedulerConfig, GameSchedulerPhase, GameSource, MemoryCleanupMode,
     },
 };
-use legion_hal::{Hardware, backends::power};
-use legion_protocol::{ApiError, Call, MAX_FRAME, MAX_GAME_CONFIG_BYTES, Outcome};
+use legion_hal::{
+    Hardware,
+    backends::{game_store::GameStoreCache, power},
+};
+use legion_protocol::{
+    ApiError, Call, MAX_FRAME, MAX_GAME_CONFIG_BYTES, Outcome, game_library::merge_discovered_games,
+};
 use legion_service::{
     AutomationEvent, LegionService,
     game_scheduler::{
         Clock, GameScheduler, InteractiveGameFiles, ManualOverrideEvent, PeripheralLock,
         PowerProvider,
-        detection::{Detection, GameDetector},
+        detection::{self, Detection},
     },
 };
 use tokio::{
     sync::{broadcast, mpsc, oneshot},
+    task::JoinSet,
     time::{Instant, sleep_until},
 };
+
+const LIBRARY_SCAN_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 pub(super) struct SchedulerHandle(mpsc::Sender<Command>);
@@ -55,7 +63,8 @@ pub(super) struct Runtime<H> {
     service: Arc<LegionService<H>>,
     settings: InteractiveGameFiles,
     scheduler: GameScheduler<InteractiveGameFiles>,
-    detector: Arc<Mutex<GameDetector>>,
+    game_store: Arc<Mutex<GameStoreCache>>,
+    catalog: Arc<[DiscoveredGame]>,
     popup: Notices,
     mock: bool,
     power: AgentPower,
@@ -63,6 +72,8 @@ pub(super) struct Runtime<H> {
     events: broadcast::Receiver<AutomationEvent>,
     overrides: broadcast::Receiver<ManualOverrideEvent>,
     next_poll: Option<Instant>,
+    next_library_scan: Instant,
+    library_writes_allowed: bool,
     power_epoch: u64,
     detection_failed: bool,
     last_phase: Option<GameSchedulerPhase>,
@@ -76,9 +87,9 @@ impl<H: Hardware> Runtime<H> {
         mock_power: MockPower,
     ) -> io::Result<(Self, SchedulerHandle)> {
         let files = settings.clone();
-        let scheduler = tokio::task::spawn_blocking(move || {
-            let config = match files.load_config() {
-                Ok(config) if config_fits_ipc(&config) => config,
+        let (scheduler, library_writes_allowed) = tokio::task::spawn_blocking(move || {
+            let (config, valid) = match files.load_config() {
+                Ok(config) if config_fits_ipc(&config) => (config, true),
                 result => {
                     let reason = match result {
                         Ok(_) => "config exceeds the IPC limit",
@@ -87,10 +98,10 @@ impl<H: Hardware> Runtime<H> {
                         Err(_) => "config could not be read",
                     };
                     tracing::warn!(reason, "game scheduler config unavailable; using defaults without overwriting the file");
-                    GameSchedulerConfig::default()
+                    (GameSchedulerConfig::default(), false)
                 }
             };
-            GameScheduler::new(config, files)
+            GameScheduler::new(config, files).map(|scheduler| (scheduler, valid))
         }).await.map_err(io::Error::other)?.map_err(io::Error::other)?;
         // Keep mock automation silent; the explicit preview RPC still exercises its payload.
         let popup = if mock {
@@ -110,7 +121,8 @@ impl<H: Hardware> Runtime<H> {
             service,
             settings,
             scheduler,
-            detector: Arc::new(Mutex::new(GameDetector::default())),
+            game_store: Arc::new(Mutex::new(GameStoreCache::default())),
+            catalog: Arc::default(),
             popup: Notices::new(popup, mock),
             mock,
             power: if mock {
@@ -120,6 +132,8 @@ impl<H: Hardware> Runtime<H> {
             },
             commands,
             next_poll: Some(Instant::now()),
+            next_library_scan: Instant::now(),
+            library_writes_allowed,
             power_epoch: 0,
             detection_failed: false,
             last_phase: None,
@@ -129,6 +143,7 @@ impl<H: Hardware> Runtime<H> {
     }
 
     pub(super) async fn run(mut self, mut shutdown: oneshot::Receiver<()>) {
+        let mut scans = JoinSet::new();
         loop {
             let deadline = if self.scheduler.is_suspended() {
                 None
@@ -157,8 +172,78 @@ impl<H: Hardware> Runtime<H> {
                 () = async {
                     match deadline { Some(deadline) => sleep_until(deadline).await, None => pending().await }
                 } => self.tick().await,
+                () = sleep_until(self.next_library_scan), if self.monitors_library() && scans.is_empty() => {
+                    self.drain_events();
+                    if self.monitors_library() {
+                        self.next_library_scan = Instant::now() + LIBRARY_SCAN_INTERVAL;
+                        let store = self.game_store.clone();
+                        let mock = self.mock;
+                        let epoch = self.power_epoch;
+                        scans.spawn_blocking(move || (epoch, discover_library(mock, &store, true)));
+                    }
+                }
+                Some(result) = scans.join_next(), if !scans.is_empty() => {
+                    self.drain_events();
+                    match result {
+                        Ok((epoch, Ok(games))) if epoch == self.power_epoch && self.monitors_library() => {
+                            if let Err(error) = self.save_discovered_games(&games).await {
+                                tracing::warn!(%error, "could not save newly discovered games");
+                            }
+                            self.catalog = games.into();
+                        }
+                        Ok((_, Err(error))) => tracing::debug!(%error, "Windows game catalog unavailable"),
+                        Err(error) => tracing::warn!(%error, "Windows game discovery worker stopped"),
+                        Ok(_) => {}
+                    }
+                }
             }
         }
+    }
+
+    fn monitors_library(&self) -> bool {
+        self.library_writes_allowed
+            && !self.scheduler.is_suspended()
+            && self.scheduler.config().detection.use_game_config_store
+    }
+
+    async fn save_discovered_games(&mut self, games: &[DiscoveredGame]) -> Result<(), ApiError> {
+        if !self.monitors_library() {
+            return Ok(());
+        }
+        let current = self.scheduler.config();
+        if current.profiles.len() >= legion_common::game_scheduler::MAX_GAME_PROFILES {
+            return Ok(());
+        }
+        let new_games = games.iter().filter(|game| {
+            !current.profiles.iter().any(|profile| {
+                profile
+                    .match_target
+                    .matches(&game.executable, game.full_path.as_deref())
+            })
+        });
+        let mut config = current.clone();
+        let count = config.profiles.len();
+        merge_discovered_games(&mut config, &[], new_games);
+        if config.profiles.len() > count {
+            let added = config.profiles.len() - count;
+            self.persist_config(config).await?;
+            self.publish();
+            tracing::info!(added, "added newly recognized Windows games to the library");
+        }
+        Ok(())
+    }
+
+    async fn persist_config(&mut self, config: GameSchedulerConfig) -> Result<(), ApiError> {
+        // Save before publishing a new revision, even if the requesting client disconnects.
+        let files = self.settings.clone();
+        let config = tokio::task::spawn_blocking(move || {
+            files.save_config(&config)?;
+            Ok::<_, legion_service::game_scheduler::ConfigError>(config)
+        })
+        .await
+        .map_err(backend)?
+        .map_err(backend)?;
+        self.scheduler.replace_config(config).map_err(backend)
     }
 
     fn hardware_event(&mut self, event: Result<AutomationEvent, broadcast::error::RecvError>) {
@@ -171,6 +256,7 @@ impl<H: Hardware> Runtime<H> {
                 self.power_epoch = self.power_epoch.wrapping_add(1);
                 self.scheduler.wake();
                 self.next_poll = Some(Instant::now());
+                self.next_library_scan = Instant::now();
             }
             Ok(Trigger::OnAc | Trigger::OnBattery)
             | Err(broadcast::error::RecvError::Lagged(_)) => {
@@ -238,15 +324,10 @@ impl<H: Hardware> Runtime<H> {
             config.detection.use_game_config_store = false;
             config.detection.use_discrete_gpu_processes = false;
         }
-        let detector = self.detector.clone();
-        tokio::task::spawn_blocking(move || {
-            detector
-                .lock()
-                .map_err(|_| io::Error::other("game detector lock poisoned"))?
-                .poll(&config)
-        })
-        .await
-        .map_err(io::Error::other)?
+        let catalog = self.catalog.clone();
+        tokio::task::spawn_blocking(move || detection::poll(&config, &catalog))
+            .await
+            .map_err(io::Error::other)?
     }
 
     async fn tick(&mut self) {
@@ -329,35 +410,23 @@ impl<H: Hardware> Runtime<H> {
                 if config.validate().is_err() || !config_fits_ipc(&config) {
                     return Err(ApiError::InvalidValue);
                 }
-                // Save before publishing a new revision. The actor continues if the IPC client disconnects.
-                let files = self.settings.clone();
-                let config = tokio::task::spawn_blocking(move || {
-                    files.save_config(&config)?;
-                    Ok::<_, legion_service::game_scheduler::ConfigError>(*config)
-                })
-                .await
-                .map_err(backend)?
-                .map_err(backend)?;
-                self.scheduler.replace_config(config).map_err(backend)?;
-                self.detector.lock().map_err(backend)?.config_changed();
+                let was_monitoring = self.monitors_library();
+                self.persist_config(*config).await?;
+                self.library_writes_allowed = true;
+                if !was_monitoring && self.monitors_library() {
+                    self.next_library_scan = Instant::now();
+                }
                 self.tick().await;
             }
             Call::GameSchedulerSetPaused { paused } => self.pause(paused).await?,
             Call::GameSchedulerDiscoverGames => {
-                let games = if self.mock {
-                    vec![mock_game()]
-                } else {
-                    let detector = self.detector.clone();
-                    tokio::task::spawn_blocking(move || -> io::Result<_> {
-                        detector
-                            .lock()
-                            .map_err(|_| io::Error::other("game detector lock poisoned"))?
-                            .discover_games()
-                    })
-                    .await
-                    .map_err(backend)?
-                    .map_err(backend)?
-                };
+                let store = self.game_store.clone();
+                let mock = self.mock;
+                let games =
+                    tokio::task::spawn_blocking(move || discover_library(mock, &store, false))
+                        .await
+                        .map_err(backend)?
+                        .map_err(backend)?;
                 return Ok(Outcome::DiscoveredGames(bounded_discovery(games)));
             }
             Call::GameSchedulerTestPopup => self.popup.preview(self.scheduler.config())?,
@@ -418,6 +487,23 @@ fn backend(error: impl std::fmt::Display) -> ApiError {
 
 fn config_fits_ipc(config: &GameSchedulerConfig) -> bool {
     serde_json::to_vec(config).is_ok_and(|bytes| bytes.len() <= MAX_GAME_CONFIG_BYTES)
+}
+
+fn discover_library(
+    mock: bool,
+    store: &Mutex<GameStoreCache>,
+    periodic: bool,
+) -> io::Result<Vec<DiscoveredGame>> {
+    if mock {
+        return Ok(vec![mock_game()]);
+    }
+    let mut store = store
+        .lock()
+        .map_err(|_| io::Error::other("game catalog lock poisoned"))?;
+    if periodic {
+        store.invalidate();
+    }
+    store.refresh().map(<[DiscoveredGame]>::to_vec)
 }
 
 fn bounded_discovery(games: Vec<DiscoveredGame>) -> Vec<DiscoveredGame> {

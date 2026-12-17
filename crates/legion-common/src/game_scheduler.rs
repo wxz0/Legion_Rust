@@ -18,6 +18,8 @@ pub struct GameSchedulerConfig {
     pub detection: GameDetectionConfig,
     pub default_profile: GameProfileSpec,
     pub profiles: Vec<GameProfile>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ignored_discoveries: Vec<GameMatchTarget>,
 }
 
 impl Default for GameSchedulerConfig {
@@ -32,6 +34,7 @@ impl Default for GameSchedulerConfig {
             detection: GameDetectionConfig::default(),
             default_profile: GameProfileSpec::default(),
             profiles: Vec::new(),
+            ignored_discoveries: Vec::new(),
         }
     }
 }
@@ -53,6 +56,9 @@ impl GameSchedulerConfig {
             .all(|name| valid_executable(name))
         {
             return Err("invalid excluded executable");
+        }
+        if !self.ignored_discoveries.iter().all(GameMatchTarget::valid) {
+            return Err("invalid ignored game match target");
         }
         self.default_profile.validate()?;
         let mut ids = BTreeSet::new();
@@ -152,6 +158,11 @@ pub enum GameMatchTarget {
 }
 
 impl GameMatchTarget {
+    pub fn same_target(&self, other: &Self) -> bool {
+        std::mem::discriminant(self) == std::mem::discriminant(other)
+            && self.normalized() == other.normalized()
+    }
+
     fn valid(&self) -> bool {
         match self {
             Self::Executable(name) => valid_executable(name),

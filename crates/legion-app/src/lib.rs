@@ -13,7 +13,7 @@ use legion_common::plugin_discovery::{
 use legion_common::{AdvancedAction, AutomationRule, PerformanceMode, PowerSetting, Snapshot};
 pub use legion_ipc::IpcError;
 use legion_ipc::{Endpoint, Subscription};
-pub use legion_protocol::{ApiError, MAX_GAME_CONFIG_BYTES};
+pub use legion_protocol::{ApiError, MAX_GAME_CONFIG_BYTES, game_library};
 use legion_protocol::{Call, Outcome};
 
 pub struct Client {

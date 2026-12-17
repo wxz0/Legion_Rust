@@ -3,6 +3,8 @@ use legion_common::{
 };
 use serde::{Deserialize, Serialize};
 
+pub mod game_library;
+
 pub fn supports_rule(
     rule: &AutomationRule,
     godmode_v2: bool,

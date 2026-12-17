@@ -6,97 +6,76 @@ use legion_common::game_scheduler::{
 };
 use legion_common::plugin_discovery::{Candidate, ScanResult};
 use legion_hal::backends::{
-    game_store::{self, GameStoreCache},
-    gpu,
+    game_store, gpu,
     processes::{self, MatchIndex, ProcessInfo},
 };
 
 use super::GameObservation;
-
-#[derive(Default)]
-pub struct GameDetector {
-    store: GameStoreCache,
-}
 
 pub struct Detection {
     pub games: Vec<GameObservation>,
     pub foreground_pid: Option<u32>,
 }
 
-impl GameDetector {
-    pub fn config_changed(&mut self) {
-        self.store.invalidate();
+/// This is a blocking, read-only pass. Run it from the caller's blocking worker.
+pub fn poll(config: &GameSchedulerConfig, catalog: &[DiscoveredGame]) -> io::Result<Detection> {
+    if !config.enabled {
+        return Ok(Detection {
+            games: Vec::new(),
+            foreground_pid: None,
+        });
     }
-
-    pub fn discover_games(&mut self) -> io::Result<Vec<DiscoveredGame>> {
-        self.store.refresh().map(<[DiscoveredGame]>::to_vec)
+    let catalog = if config.detection.use_game_config_store {
+        catalog
+    } else {
+        &[]
+    };
+    let mut index = MatchIndex::default();
+    index
+        .executables
+        .extend(catalog.iter().map(|game| game.executable.to_lowercase()));
+    for profile in config.profiles.iter().filter(|profile| profile.enabled) {
+        let name = match &profile.match_target {
+            GameMatchTarget::Executable(name) => name,
+            GameMatchTarget::FullPath(path) => path.rsplit(['\\', '/']).next().unwrap_or(path),
+        };
+        index.executables.insert(name.to_lowercase());
     }
-
-    /// This is a blocking, read-only pass. Run it from the caller's blocking worker.
-    pub fn poll(&mut self, config: &GameSchedulerConfig) -> io::Result<Detection> {
-        if !config.enabled {
-            return Ok(Detection {
-                games: Vec::new(),
-                foreground_pid: None,
-            });
-        }
-        if config.detection.use_game_config_store
-            && let Err(error) = self.store.refresh()
-        {
-            tracing::debug!(%error, "using the last available GameConfigStore index");
-        }
-        let catalog = if config.detection.use_game_config_store {
-            self.store.cached()
-        } else {
-            &[]
-        };
-        let mut index = MatchIndex::default();
-        index
-            .executables
-            .extend(catalog.iter().map(|game| game.executable.to_lowercase()));
-        for profile in config.profiles.iter().filter(|profile| profile.enabled) {
-            let name = match &profile.match_target {
-                GameMatchTarget::Executable(name) => name,
-                GameMatchTarget::FullPath(path) => path.rsplit(['\\', '/']).next().unwrap_or(path),
-            };
-            index.executables.insert(name.to_lowercase());
-        }
-        if config.detection.use_discrete_gpu_processes {
-            index.pids.extend(
-                gpu::active_processes_without_wake()
-                    .into_iter()
-                    .flatten()
-                    .map(|p| p.pid),
-            );
-        }
-        let windows = if index.pids.is_empty() {
-            None
-        } else {
-            game_store::windows_directory().ok()
-        };
-        let candidates = processes::enumerate_matching(&index)?;
-        let games: Vec<_> = candidates
-            .into_iter()
-            .filter_map(|process| classify(config, catalog, &index, windows.as_deref(), process))
-            .collect();
-        let distinct: std::collections::BTreeSet<_> = games
-            .iter()
-            .map(|entry| {
-                entry
-                    .game
-                    .full_path
-                    .as_deref()
-                    .unwrap_or(&entry.game.executable)
-            })
-            .collect();
-        let foreground_pid = (distinct.len() > 1)
-            .then(processes::foreground_pid)
-            .flatten();
-        Ok(Detection {
-            games,
-            foreground_pid,
+    if config.detection.use_discrete_gpu_processes {
+        index.pids.extend(
+            gpu::active_processes_without_wake()
+                .into_iter()
+                .flatten()
+                .map(|p| p.pid),
+        );
+    }
+    let windows = if index.pids.is_empty() {
+        None
+    } else {
+        game_store::windows_directory().ok()
+    };
+    let candidates = processes::enumerate_matching(&index)?;
+    let games: Vec<_> = candidates
+        .into_iter()
+        .filter_map(|process| classify(config, catalog, &index, windows.as_deref(), process))
+        .collect();
+    let distinct: std::collections::BTreeSet<_> = games
+        .iter()
+        .map(|entry| {
+            entry
+                .game
+                .full_path
+                .as_deref()
+                .unwrap_or(&entry.game.executable)
         })
-    }
+        .collect();
+    let foreground_pid = (distinct.len() > 1)
+        .then(processes::foreground_pid)
+        .flatten();
+    Ok(Detection {
+        games,
+        foreground_pid,
+    })
 }
 
 pub fn merge_discovery(
@@ -186,6 +165,12 @@ fn classify(
             return None;
         } // An explicit opt-out wins over automatic sources.
         (GameSource::Profile, profile.name.clone())
+    } else if config
+        .ignored_discoveries
+        .iter()
+        .any(|target| target.matches(&exe, full_path.as_deref()))
+    {
+        return None;
     } else if let Some(game) = catalog
         .iter()
         .find(|game| full_path.is_some() && game.full_path == full_path)
