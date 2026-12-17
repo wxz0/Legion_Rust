@@ -77,6 +77,7 @@ cargo run -p legion-cli -- --mock battery-conservation on
 - 「后台 Agent 管理员自启」管理计划任务 `\LegionRust\LegionAgent`，与「登录时打开控制界面」相互独立。
 - 安装向导默认使用 `%ProgramFiles%\LegionRust\`，首次安装也可以选择固定本地磁盘上的独立安全目录，例如 `D:\LegionRust`。自定义目录的父目录必须已存在，所有路径都需要通过权限、所有者和重解析点校验。
 - 安装路径写入 `HKLM\SOFTWARE\LegionRust\Installation`。后台 Agent、自启任务、自动更新和卸载均使用该路径；升级沿用已安装位置。开发目录运行会提示原因并禁用管理员自启按钮。
+- 安装时可选择创建桌面快捷方式和开始菜单快捷方式，默认均勾选。升级沿用上次的选择，也可重新调整；卸载会清理软件创建的快捷方式。
 
 ### 个人配置与卸载
 - 主题、预设和更新偏好等保存在 `HKCU\Software\LegionRust`，自动化、游戏调度、插件与其他文件数据位于 `%LOCALAPPDATA%\LegionRust`。

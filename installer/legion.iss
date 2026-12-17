@@ -14,6 +14,7 @@ PrivilegesRequired=admin
 DisableDirPage=auto
 DisableProgramGroupPage=yes
 UsePreviousAppDir=yes
+UsePreviousTasks=yes
 UninstallDisplayIcon={app}\LegionUI.exe
 OutputBaseFilename=Legion-Setup
 CloseApplications=yes
@@ -31,6 +32,10 @@ LicenseFile={#RepoRoot}\LICENSE
 [Languages]
 Name: "chinesesimplified"; MessagesFile: "languages\ChineseSimplified.isl"
 
+[Tasks]
+Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "快捷方式"
+Name: "startmenuicon"; Description: "创建开始菜单快捷方式"; GroupDescription: "快捷方式"
+
 [Files]
 Source: "{#BinDir}\LegionCLI.exe"; Flags: dontcopy noencryption
 Source: "{#BinDir}\LegionUI.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -43,7 +48,13 @@ Source: "{#RepoRoot}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 #endif
 
 [Icons]
-Name: "{group}\Legion Rust"; Filename: "{app}\LegionUI.exe"; WorkingDir: "{app}"
+Name: "{commondesktop}\Legion Rust"; Filename: "{app}\LegionUI.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{group}\Legion Rust"; Filename: "{app}\LegionUI.exe"; WorkingDir: "{app}"; Tasks: startmenuicon
+
+[InstallDelete]
+Type: files; Name: "{commondesktop}\Legion Rust.lnk"; Tasks: not desktopicon; Check: IsUpgrade
+Type: files; Name: "{group}\Legion Rust.lnk"; Tasks: not startmenuicon; Check: IsUpgrade
+Type: dirifempty; Name: "{group}"; Tasks: not startmenuicon; Check: IsUpgrade
 
 [Registry]
 Root: HKLM64; Subkey: "SOFTWARE\LegionRust\Installation"; ValueType: string; ValueName: "Path"; ValueData: "{app}"; Flags: uninsdeletevalue uninsdeletekeyifempty
@@ -69,6 +80,12 @@ function DefaultInstallDirectory(Param: String): String;
 begin
   if not RegQueryStringValue(HKLM64, 'SOFTWARE\LegionRust\Installation', 'Path', Result) then
     Result := ExpandConstant('{commonpf64}\LegionRust');
+end;
+
+function IsUpgrade(): Boolean;
+begin
+  Result := (WizardForm.PrevAppDir <> '') or
+    RegValueExists(HKLM64, 'SOFTWARE\LegionRust\Installation', 'Path');
 end;
 
 function RunHelper(FileName, Parameters: String; var ExitCode: Integer): Boolean;
@@ -162,7 +179,7 @@ begin
   Installed := True;
   if not WizardSilent then begin
     if not RunHelper(ExpandConstant('{app}\LegionCLI.exe'), 'launch', Code) or (Code <> 0) then
-      MsgBox('Legion Rust 已安装完成。请通过开始菜单中的快捷方式启动应用。', mbInformation, MB_OK);
+      MsgBox('Legion Rust 已安装完成。请打开安装目录中的 LegionUI.exe 启动应用。', mbInformation, MB_OK);
   end;
 end;
 
