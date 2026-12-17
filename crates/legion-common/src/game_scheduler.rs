@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{PowerSetting, validate_fan_table};
 
+pub const MAX_GAME_PROFILES: usize = 64;
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 pub struct GameSchedulerConfig {
@@ -36,7 +38,7 @@ impl Default for GameSchedulerConfig {
 
 impl GameSchedulerConfig {
     pub fn validate(&self) -> Result<(), &'static str> {
-        if self.profiles.len() > 64 || self.excluded_executables.len() > 256 {
+        if self.profiles.len() > MAX_GAME_PROFILES || self.excluded_executables.len() > 256 {
             return Err("too many game profiles or excluded executables");
         }
         if self.restore_delay_seconds > 120
@@ -56,24 +58,12 @@ impl GameSchedulerConfig {
         let mut ids = BTreeSet::new();
         let mut targets = BTreeSet::new();
         for profile in &self.profiles {
-            if profile.id.is_empty()
-                || profile.id.len() > 64
-                || !profile
-                    .id
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-                || !ids.insert(profile.id.to_ascii_lowercase())
-                || profile.name.trim().is_empty()
-                || profile.name.len() > 256
-                || profile.name.chars().any(char::is_control)
-                || !profile.match_target.valid()
+            if !ids.insert(profile.id.to_ascii_lowercase())
                 || !targets.insert(profile.match_target.normalized())
             {
-                return Err("invalid or duplicate game profile id, name, or match target");
+                return Err("duplicate game profile id or match target");
             }
-            self.default_profile
-                .with_override(&profile.overrides)
-                .validate()?;
+            profile.validate(&self.default_profile)?;
         }
         Ok(())
     }
@@ -124,6 +114,30 @@ pub struct GameProfile {
     pub match_target: GameMatchTarget,
     #[serde(flatten)]
     pub overrides: GameProfileOverride,
+}
+
+impl GameProfile {
+    pub fn validate(&self, defaults: &GameProfileSpec) -> Result<(), &'static str> {
+        if self.id.is_empty()
+            || self.id.len() > 64
+            || !self
+                .id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            return Err("invalid game profile id");
+        }
+        if self.name.trim().is_empty()
+            || self.name.len() > 256
+            || self.name.chars().any(char::is_control)
+        {
+            return Err("invalid game profile name");
+        }
+        if !self.match_target.valid() {
+            return Err("invalid game match target");
+        }
+        defaults.with_override(&self.overrides).validate()
+    }
 }
 
 fn enabled() -> bool {
@@ -219,7 +233,7 @@ impl GameProfileSpec {
         }
     }
 
-    fn validate(&self) -> Result<(), &'static str> {
+    pub fn validate(&self) -> Result<(), &'static str> {
         if self.memory_cleanup_min_percent > 100 {
             return Err("memory cleanup threshold must be between 0 and 100 percent");
         }

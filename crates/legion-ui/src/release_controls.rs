@@ -1246,7 +1246,7 @@ fn trust_label(tier: &str) -> &'static str {
 
 fn catalog_slot_hint(kind: &str) -> &'static str {
     match kind {
-        "game_discovery" => "自动化调度 → 游戏自动调度（扫描游戏）",
+        "game_discovery" => "自动化调度 → 游戏自动调度（扫描并保存）",
         "event" => "侧边栏 / 页面扩展或后台规则",
         _ => "",
     }
@@ -1282,14 +1282,14 @@ fn format_slot_hint(kind: &str, slots: &[String]) -> String {
             "gpu" => "显卡与显示",
             "battery" => "电池与电源",
             "keyboard" => "键盘与外设",
-            "game_scheduler.discovery" => "自动化调度 → 游戏自动调度（扫描游戏）",
+            "game_scheduler.discovery" => "自动化调度 → 游戏自动调度（扫描并保存）",
             other => other,
         })
         .collect();
     labels.join("、")
 }
 
-pub(crate) fn show_scan(device: &Device, report: &ScanResult) {
+fn show_scan(device: &Device, report: &ScanResult) {
     let summary = format!(
         "上次扫描找到 {} 项，{} 个目录待确认{}。",
         report.candidates.len(),
@@ -1301,15 +1301,26 @@ pub(crate) fn show_scan(device: &Device, report: &ScanResult) {
         }
     );
     device.set_library_scan_status(summary.into());
-    device.set_library_errors(model(report.errors.iter().map(|issue| {
-        format!(
-            "{} · {}：{}",
-            issue.plugin_id,
-            source_name(issue.source),
-            issue.message
-        )
-        .into()
-    })));
+    show_scan_details(device, report);
+}
+
+pub(crate) fn show_scan_details(device: &Device, report: &ScanResult) {
+    let errors = report
+        .errors
+        .iter()
+        .map(|issue| {
+            format!(
+                "{} · {}：{}",
+                issue.plugin_id,
+                source_name(issue.source),
+                issue.message
+            )
+            .into()
+        })
+        .collect();
+    sync_model(&device.get_library_errors(), errors, |next| {
+        device.set_library_errors(next)
+    });
     let pending = report
         .pending_paths
         .iter()
@@ -1347,7 +1358,7 @@ fn source_name(source: Source) -> &'static str {
     }
 }
 
-pub(crate) fn confirm(window: &AppWindow, message: &str) -> bool {
+fn confirm(window: &AppWindow, message: &str) -> bool {
     let text = message.encode_utf16().chain([0]).collect::<Vec<_>>();
     unsafe {
         MessageBoxW(

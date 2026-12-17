@@ -65,6 +65,7 @@ pub fn adapt_state(
 
 pub const VERSION: u16 = 1;
 pub const MAX_FRAME: usize = 64 * 1024;
+pub const MAX_GAME_CONFIG_BYTES: usize = MAX_FRAME - 512;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Request {

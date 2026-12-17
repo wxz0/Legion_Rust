@@ -18,7 +18,7 @@ use legion_common::{
     },
 };
 use legion_hal::{Hardware, backends::power};
-use legion_protocol::{ApiError, Call, MAX_FRAME, Outcome};
+use legion_protocol::{ApiError, Call, MAX_FRAME, MAX_GAME_CONFIG_BYTES, Outcome};
 use legion_service::{
     AutomationEvent, LegionService,
     game_scheduler::{
@@ -457,7 +457,7 @@ fn backend(error: impl std::fmt::Display) -> ApiError {
 }
 
 fn config_fits_ipc(config: &GameSchedulerConfig) -> bool {
-    serde_json::to_vec(config).is_ok_and(|bytes| bytes.len() <= MAX_FRAME - 512)
+    serde_json::to_vec(config).is_ok_and(|bytes| bytes.len() <= MAX_GAME_CONFIG_BYTES)
 }
 
 fn bounded_discovery(games: Vec<DiscoveredGame>) -> Vec<DiscoveredGame> {

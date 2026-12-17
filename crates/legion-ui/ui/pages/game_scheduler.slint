@@ -229,7 +229,7 @@ component GlobalPolicyCard inherits Panel {
         NumberRow { label: "退出后延迟恢复（秒）"; low: 0; high: 120; value: Device.game-policy.delay; edited(v) => { Device.game-option(GameOption.delay, v); } }
         SwitchRow { label: "电池供电时回退均衡模式"; checked: Device.game-policy.battery-safe; toggled(v) => { Device.game-option(GameOption.battery-safe, v ? 1 : 0); } }
         SwitchRow { label: "手动切换模式后暂停调度"; checked: Device.game-policy.pause-manual; toggled(v) => { Device.game-option(GameOption.pause-manual, v ? 1 : 0); } }
-        SwitchRow { label: "自动识别已安装游戏"; checked: Device.game-policy.game-store; toggled(v) => { Device.game-option(GameOption.game-store, v ? 1 : 0); } }
+        SwitchRow { label: "通过 Windows 自动识别游戏"; checked: Device.game-policy.game-store; toggled(v) => { Device.game-option(GameOption.game-store, v ? 1 : 0); } }
         SwitchRow { label: "通过独显占用辅助识别"; checked: Device.game-policy.gpu-detection; toggled(v) => { Device.game-option(GameOption.gpu-detection, v ? 1 : 0); } }
         Detail { text: "排除进程（逗号分隔）"; }
         LineEdit {
@@ -287,7 +287,7 @@ component DiscoveryPluginSlot inherits Rectangle {
             spacing: 8px;
             Rectangle { height: 1px; background: Theme.border; }
             ToggleRow {
-                title: "打开添加游戏时自动扫描"; checked: Device.library-auto-scan;
+                title: "手动添加游戏时自动扫描并保存"; checked: Device.library-auto-scan;
                 enabled: Device.connected && !Device.registry-busy;
                 toggled(value) => { Device.library-auto(value); }
             }
@@ -326,33 +326,38 @@ component DiscoveryPluginSlot inherits Rectangle {
 component ProfilesCard inherits Panel {
     VerticalLayout {
         padding: 16px; spacing: 9px;
-        Heading { text: "独立游戏配置"; }
+        Heading { text: "游戏清单"; }
         HorizontalLayout {
             spacing: 8px; alignment: start;
-            Action { label: "新建"; enabled: Device.game-editable && Device.game-profiles.length < 64; activated => { Device.game-action(GameAction.create); } }
-            Action { label: "扫描游戏"; enabled: Device.game-editable; activated => { Device.game-action(GameAction.discover); } }
-        }
-        if Device.library-slot-active: DiscoveryPluginSlot {}
-        if Device.game-discovered && Device.game-discoveries.length == 0: Detail { text: "未扫描到游戏"; }
-        if Device.game-discoveries.length > 0: HorizontalLayout {
-            spacing: 8px;
-            discover := ComboBox { accessible-label: "已识别游戏"; model: Device.game-discoveries; current-index: 0; horizontal-stretch: 1; enabled: Device.game-editable; }
+            Action { label: "手动添加"; enabled: Device.game-editable && Device.game-can-create; activated => { Device.game-action(GameAction.create); } }
             Action {
-                label: "导入"; enabled: Device.game-editable && discover.current-index >= 0 && Device.game-profiles.length < 64;
-                activated => { Device.game-import(discover.current-index); }
+                label: Device.game-scanning ? "正在扫描并保存…" : "扫描并保存";
+                enabled: Device.game-editable && !Device.game-stale;
+                activated => { Device.game-action(GameAction.discover); }
             }
         }
-        if Device.game-profiles.length == 0: Detail { text: "暂无独立配置"; wrap: word-wrap; }
+        if Device.library-slot-active: DiscoveryPluginSlot {}
+        if Device.game-scan-message != "": Detail {
+            text: Device.game-scan-message;
+            color: Device.game-scan-warning ? Theme.warning : Theme.muted;
+            wrap: word-wrap;
+        }
+        if Device.game-profiles.length == 0: Detail { text: "清单为空。扫描 Windows 和已启用插件中的游戏，或手动添加。"; wrap: word-wrap; }
         if Device.game-profiles.length > 0: HorizontalLayout {
             spacing: 8px;
             profile := ComboBox {
-                accessible-label: "选择配置"; model: Device.game-profiles; current-index: Device.game-index;
-                enabled: Device.game-editable; horizontal-stretch: 1;
+                accessible-label: "选择游戏"; model: Device.game-profiles; current-index: Device.game-index;
+                enabled: Device.game-browsable; horizontal-stretch: 1;
                 selected => { Device.game-select(profile.current-index); }
+            }
+            Action {
+                label: Device.game-profile-expanded ? "收起配置" : "配置";
+                enabled: Device.game-browsable && Device.game-index >= 0;
+                activated => { Device.game-action(GameAction.toggle-profile); }
             }
             Action { label: "删除"; danger: true; enabled: Device.game-editable && Device.game-index >= 0; activated => { Device.game-action(GameAction.remove); } }
         }
-        if Device.game-index >= 0: VerticalLayout {
+        if Device.game-index >= 0 && Device.game-profile-expanded: VerticalLayout {
             spacing: 8px;
             SwitchRow { label: "启用"; checked: Device.game-profile.enabled; toggled(v) => { Device.game-option(GameOption.profile-enabled, v ? 1 : 0); } }
             Detail { text: "游戏名称"; }
@@ -364,6 +369,7 @@ component ProfilesCard inherits Panel {
                 label: "匹配方式"; choices: ["进程名", "完整路径"]; index: Device.game-profile.path-match ? 1 : 0;
                 selected(i) => { Device.game-option(GameOption.path-match, i); }
             }
+            Detail { text: Device.game-profile.path-match ? "游戏位置" : "游戏进程名"; }
             LineEdit {
                 accessible-label: Device.game-profile.path-match ? "游戏完整路径" : "游戏进程名";
                 placeholder-text: Device.game-profile.path-match ? "C:\\Games\\game.exe" : "game.exe";

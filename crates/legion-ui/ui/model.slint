@@ -104,7 +104,7 @@ export enum GameOption {
     profile-enabled, profile-target, path-match, profile-memory, profile-fn, profile-touchpad, profile-win,
 }
 export enum GameText { excluded, name, executable }
-export enum GameAction { apply, discard, preview, resume, discover, create, remove }
+export enum GameAction { apply, discard, preview, resume, discover, create, remove, toggle-profile }
 
 export struct OverlayLive {
     supported: bool, enabled: bool, visible: bool, drag-unlocked: bool, exclusive-fullscreen: bool,
@@ -187,25 +187,28 @@ export global Device {
     in property <bool> game-dirty;
     in property <bool> game-stale;
     in property <bool> game-busy;
+    in property <bool> game-scanning;
     in property <string> game-message;
     in property <bool> game-error;
     in property <GamePolicyFields> game-policy;
     in property <GameProfileFields> game-profile;
+    in property <bool> game-profile-expanded;
     in property <int> game-index: -1;
     in property <[string]> game-profiles;
-    in property <[string]> game-discoveries;
-    in property <bool> game-discovered;
+    in property <string> game-scan-message;
+    in property <bool> game-scan-warning;
+    in property <bool> game-can-create;
     in property <bool> game-can-copy;
     in property <[GamePowerRow]> game-power;
     in property <[GameFanPoint]> game-fan-points;
     in property <int> game-fan;
     in property <int> game-default-fan;
-    out property <bool> game-editable: connected && game-live.supported && game-loaded && !game-busy;
+    out property <bool> game-browsable: connected && game-live.supported && game-loaded;
+    out property <bool> game-editable: game-browsable && !game-busy;
     callback game-option(GameOption, int);
     callback game-text(GameText, string);
     callback game-action(GameAction);
     callback game-select(int);
-    callback game-import(int);
     callback game-copy-custom(bool);
     callback game-set-power(int, bool, int);
     callback game-set-fan(bool, int);

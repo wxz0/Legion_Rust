@@ -186,7 +186,7 @@ fn discovery_plugin_slot_lives_in_game_scheduler_and_hides_when_disabled() {
         kind: "game_discovery".into(),
         trust: "官方签名".into(),
         permissions: "权限：只读访问已允许的游戏库".into(),
-        slot_hint: "自动化调度 → 游戏自动调度（扫描游戏）".into(),
+        slot_hint: "自动化调度 → 游戏自动调度（扫描并保存）".into(),
         enabled: true,
         has_action: true,
         action_label: "前往游戏调度".into(),
@@ -239,14 +239,14 @@ fn discovery_plugin_slot_lives_in_game_scheduler_and_hides_when_disabled() {
     device.set_overlay_detail(false);
     device.set_page(Page::Automation);
 
-    assert!(find("扫描游戏").is_some());
+    assert!(find("扫描并保存").is_some());
     find("扫描来源设置")
         .unwrap()
         .mock_single_click(PointerEventButton::Left);
     assert!(find("添加目录").is_some());
 
     device.set_library_slot_active(false);
-    assert!(find("扫描游戏").is_some());
+    assert!(find("扫描并保存").is_some());
     assert!(find("扫描来源设置").is_none());
     assert!(find("添加目录").is_none());
 }
