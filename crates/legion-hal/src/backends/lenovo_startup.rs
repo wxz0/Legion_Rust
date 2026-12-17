@@ -1,6 +1,6 @@
-//! Manual, reversible pause of positively identified Lenovo logon entries. Service start
-//! types, Lenovo Hotkeys and entries not matched by this allowlist are never modified.
+//! Reversible pause of identified Lenovo boot and logon entries.
 mod registry;
+mod services;
 mod shortcuts;
 
 use super::{app_data, autostart, conflicts, interactive_user};
@@ -45,12 +45,16 @@ enum Id {
         folder: String,
         name: String,
     },
+    Service {
+        name: String,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 enum State {
     Run(Option<Vec<u8>>),
     Task(bool),
+    Service(services::StartType),
 }
 
 impl State {
@@ -59,6 +63,7 @@ impl State {
             Self::Run(None) | Self::Task(true) => Some(true),
             Self::Task(false) => Some(false),
             Self::Run(Some(value)) => registry::approved(value),
+            Self::Service(start) => Some(*start != services::StartType::Disabled),
         }
     }
 }
@@ -76,6 +81,7 @@ impl Id {
         match self {
             Self::Run { name, .. } => format!("{name}（启动项）"),
             Self::Task { name, .. } => format!("{name}（计划任务）"),
+            Self::Service { name } => format!("{name}（Windows 服务）"),
         }
     }
 }
@@ -85,6 +91,9 @@ impl Entry {
         match (&self.id, &self.task, from, to) {
             (Id::Run { scope, name }, None, State::Run(from), State::Run(to)) => {
                 registry::replace_run(sid, *scope, name, &self.signature, from, to)
+            }
+            (Id::Service { name }, None, State::Service(from), State::Service(to)) => {
+                services::replace(name, &self.signature, *from, *to)
             }
             (Id::Task { .. }, Some(task), State::Task(from), State::Task(to)) => {
                 if task_signature(task)? != self.signature || task_enabled(task)? != *from {
@@ -133,7 +142,7 @@ pub fn status() -> Result<Vec<LenovoStartupItem>, HalError> {
     let sid = interactive_user::sid().map_err(backend)?;
     let _guard = conflicts::lock_journal()?;
     let _apartment = Apartment::open()?;
-    let journal = registry::load(&sid)?;
+    let journal = load_journal(&sid)?;
     let entries = discover(&sid)?;
     let mut rows: Vec<_> = entries
         .iter()
@@ -163,7 +172,7 @@ pub fn manage(pause: bool) -> Result<(), HalError> {
     let sid = interactive_user::sid().map_err(backend)?;
     let _guard = conflicts::lock_journal()?;
     let _apartment = Apartment::open()?;
-    let mut journal = registry::load(&sid)?;
+    let mut journal = load_journal(&sid)?;
     let entries = discover(&sid)?;
     if !pause {
         return restore(&sid, &entries, &mut journal);
@@ -190,21 +199,28 @@ pub fn manage(pause: bool) -> Result<(), HalError> {
             let paused = match &entry.state {
                 State::Run(_) => State::Run(Some(registry::disabled_value())),
                 State::Task(_) => State::Task(false),
+                State::Service(_) => State::Service(services::StartType::Disabled),
             };
-            if journal.len() >= MAX_ENTRIES {
+            if journal
+                .iter()
+                .filter(|record| record.id.journal_key(&sid) == entry.id.journal_key(&sid))
+                .count()
+                >= MAX_ENTRIES
+            {
                 return Err(HalError::Conflict);
             }
             journal.push(Record::capture(entry, paused.clone()));
             // Store the exact before/after states *before* touching Windows. An interrupted
             // operation is distinguishable from a successfully disabled entry on restart.
-            registry::save(&sid, &journal)?;
+            save_journal(&sid, &entry.id, &journal)?;
             entry.replace(&sid, &entry.state, &paused)?;
         }
         targets.push(entry);
     }
-    // Never kill before all matched launch paths have been disabled. SCM remains untouched.
+    // Disable all matched launch paths before stopping their running instances.
     let mut paths = targets
         .iter()
+        .filter(|entry| !matches!(&entry.id, Id::Service { .. }))
         .map(|entry| normalized(&entry.exe))
         .collect::<BTreeSet<_>>();
     for entry in &targets {
@@ -219,6 +235,11 @@ pub fn manage(pause: bool) -> Result<(), HalError> {
     }
     let mut failures = Vec::new();
     for entry in targets {
+        if let Id::Service { name } = &entry.id
+            && let Err(error) = services::stop(name, &entry.signature)
+        {
+            failures.push(format!("{}: {error}", entry.id.label()));
+        }
         if let Some(task) = &entry.task {
             let result = if task_signature(task)? == entry.signature && !task_enabled(task)? {
                 unsafe { stop_task(task) }.map_err(autostart::map)
@@ -262,8 +283,8 @@ fn restore(sid: &str, entries: &[Entry], journal: &mut Vec<Record>) -> Result<()
                 unmatched = true;
                 continue;
             }
-            journal.remove(index);
-            registry::save(sid, journal)?;
+            let restored = journal.remove(index);
+            save_journal(sid, &restored.id, journal)?;
         } else {
             index += 1;
             unmatched = true;
@@ -274,6 +295,40 @@ fn restore(sid: &str, entries: &[Entry], journal: &mut Vec<Record>) -> Result<()
     } else {
         Ok(())
     }
+}
+
+impl Id {
+    fn journal_key<'a>(&self, sid: &'a str) -> &'a str {
+        match self {
+            Self::Service { .. } => services::JOURNAL_KEY,
+            _ => sid,
+        }
+    }
+}
+
+fn load_journal(sid: &str) -> Result<Vec<Record>, HalError> {
+    let mut records = Vec::new();
+    for key in [sid, services::JOURNAL_KEY] {
+        let stored = registry::load(key)?;
+        if stored
+            .iter()
+            .any(|record| record.id.journal_key(sid) != key)
+        {
+            return Err(HalError::Conflict);
+        }
+        records.extend(stored);
+    }
+    Ok(records)
+}
+
+fn save_journal(sid: &str, id: &Id, journal: &[Record]) -> Result<(), HalError> {
+    let key = id.journal_key(sid);
+    registry::save(
+        key,
+        journal
+            .iter()
+            .filter(|record| record.id.journal_key(sid) == key),
+    )
 }
 
 fn discover(sid: &str) -> Result<Vec<Entry>, HalError> {
@@ -313,6 +368,7 @@ fn discover(sid: &str) -> Result<Vec<Entry>, HalError> {
     if result.len() > MAX_ENTRIES {
         return Err(HalError::Conflict);
     }
+    result.extend(services::discover(&roots)?);
     Ok(result)
 }
 
@@ -441,5 +497,32 @@ mod tests {
         assert!(record.matches(&entry));
         entry.signature = "new command under the same display name".into();
         assert!(!record.matches(&entry));
+    }
+
+    #[test]
+    fn service_recovery_preserves_original_start_type_for_all_users() {
+        use services::StartType;
+
+        for original in [StartType::Automatic, StartType::Manual] {
+            let mut entry = Entry {
+                id: Id::Service {
+                    name: "LZService".into(),
+                },
+                signature: "original SCM executable".into(),
+                exe: PathBuf::new(),
+                state: State::Service(original),
+                task: None,
+            };
+            let record = Record::capture(&entry, State::Service(StartType::Disabled));
+            let stored = serde_json::to_vec(&record).unwrap();
+            let record: Record = serde_json::from_slice(&stored).unwrap();
+            assert_eq!(record.before, State::Service(original));
+            assert_eq!(record.id.journal_key("user-1"), services::JOURNAL_KEY);
+            assert_eq!(record.id.journal_key("user-2"), services::JOURNAL_KEY);
+            entry.state = State::Service(StartType::Disabled);
+            assert!(record.matches(&entry) && entry.state == record.paused);
+            entry.signature = "changed SCM executable".into();
+            assert!(!record.matches(&entry));
+        }
     }
 }

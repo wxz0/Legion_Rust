@@ -117,7 +117,7 @@ export component SettingsPage inherits VerticalLayout {
                     activated => { Device.manage-lenovo-startup(false); }
                 }
             }
-            Detail { text: "禁用联想软件开机自启，避免重启后再次冲突。"; }
+            Detail { text: "禁用识别到的开机和登录启动项，停止对应的 Vantage、Legion Zone 后台服务。恢复时会还原原启动类型。"; }
             if !Device.lenovo-startup-known: Detail { text: "暂时无法读取开机自启项。"; }
             if Device.lenovo-startup-known && Device.lenovo-startup-items.length == 0: Detail { text: "未发现联想开机自启项。"; }
             for item in Device.lenovo-startup-items: InfoRow { label: item.label; value: item.value; }

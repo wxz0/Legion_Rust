@@ -237,11 +237,11 @@ pub(super) fn replace_run(
 
 const JOURNAL: &str = r"SOFTWARE\LegionRust\LenovoStartupPauseV1";
 
-pub(super) fn load(sid: &str) -> Result<Vec<Record>, HalError> {
+pub(super) fn load(name: &str) -> Result<Vec<Record>, HalError> {
     let Some(key) = Key::open(HKEY_LOCAL_MACHINE, JOURNAL)? else {
         return Ok(Vec::new());
     };
-    let Some((REG_BINARY, bytes)) = key.get(sid)? else {
+    let Some((REG_BINARY, bytes)) = key.get(name)? else {
         return Ok(Vec::new());
     };
     let journal: Vec<Record> =
@@ -252,16 +252,20 @@ pub(super) fn load(sid: &str) -> Result<Vec<Record>, HalError> {
     Ok(journal)
 }
 
-pub(super) fn save(sid: &str, journal: &[Record]) -> Result<(), HalError> {
+pub(super) fn save<'a>(
+    name: &str,
+    records: impl Iterator<Item = &'a Record>,
+) -> Result<(), HalError> {
     let key = Key::create(HKEY_LOCAL_MACHINE, JOURNAL)?;
+    let journal: Vec<_> = records.collect();
     if journal.is_empty() {
-        return key.delete(sid);
+        return key.delete(name);
     }
-    let bytes = serde_json::to_vec(journal).map_err(|e| HalError::Backend(e.to_string()))?;
+    let bytes = serde_json::to_vec(&journal).map_err(|e| HalError::Backend(e.to_string()))?;
     if bytes.len() > LIMIT as usize {
         return Err(HalError::Conflict);
     }
-    key.set(sid, &bytes)?;
+    key.set(name, &bytes)?;
     // Ensure a recovery record is durable before disabling an item.
     let status = unsafe { RegFlushKey(key.0) };
     if status != ERROR_SUCCESS {

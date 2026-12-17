@@ -38,10 +38,9 @@ async fn replacement_is_revision_checked_and_invalid_updates_do_not_touch_disk()
     let dir = IsolatedFiles::new();
     let settings = InteractiveGameFiles::isolated_mock(dir.0.clone());
     let service = Arc::new(LegionService::new(MockHardware::default()));
-    let (runtime, handle, _menu) =
-        Runtime::initialize(service, settings.clone(), true, MockPower::Ac)
-            .await
-            .unwrap();
+    let (runtime, handle) = Runtime::initialize(service, settings.clone(), true, MockPower::Ac)
+        .await
+        .unwrap();
     let (shutdown, stop) = oneshot::channel();
     let task = tokio::spawn(runtime.run(stop));
     let valid = GameSchedulerConfig {

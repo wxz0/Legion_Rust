@@ -470,7 +470,7 @@ mod windows {
             Some(path) => InteractiveGameFiles::isolated_mock(path.clone()),
             None => InteractiveGameFiles::new(mock),
         };
-        let (runtime, scheduler, scheduler_menu) = match GameRuntime::initialize(
+        let (runtime, scheduler) = match GameRuntime::initialize(
             service.clone(),
             settings,
             mock,
@@ -478,11 +478,11 @@ mod windows {
         )
         .await
         {
-            Ok((runtime, handle, menu)) => (Some(runtime), Some(handle), menu),
+            Ok((runtime, handle)) => (Some(runtime), Some(handle)),
             Err(error) => {
                 // A corrupt session journal is left intact; keep unrelated controls available.
                 tracing::warn!(%error, "game scheduler unavailable; leaving its session journal unchanged");
-                (None, None, watch::channel(None).1)
+                (None, None)
             }
         };
         let (shutdown, stopped) = oneshot::channel();
@@ -494,7 +494,7 @@ mod windows {
                 }
             }
         });
-        let (overlay_runtime, overlay, overlay_menu) =
+        let (overlay_runtime, overlay) =
             OverlayRuntime::initialize(service.clone(), OverlayFiles::new(mock, mock_dir), mock)
                 .await;
         let (stop_overlay, overlay_stopped) = oneshot::channel();
@@ -504,14 +504,9 @@ mod windows {
         let tray = if mock {
             None
         } else {
-            Tray::start(
-                tray_sender,
-                scheduler_menu,
-                overlay_menu,
-                session_stop.clone(),
-            )
-            .inspect_err(|error| tracing::warn!(%error, "tray unavailable"))
-            .ok()
+            Tray::start(tray_sender, session_stop.clone())
+                .inspect_err(|error| tracing::warn!(%error, "tray unavailable"))
+                .ok()
         };
         let host = Host::new(exe.clone(), mock, tray.is_some());
         service.update_host_settings(host.snapshot().await);
@@ -526,7 +521,7 @@ mod windows {
             () = session_stop.notified() => Ok(()),
             () = service.monitor(mock) => Ok(()),
             () = service.listen() => Ok(()),
-            () = handle_tray(&service, scheduler.as_ref(), &overlay, Desktop::next_to(&exe), tray_actions) => Ok(()),
+            () = handle_tray(&service, Desktop::next_to(&exe), tray_actions) => Ok(()),
             () = service.watch_games(watched_games) => Ok(()),
             () = service.expire_leases() => Ok(()),
             () = sync_plugin_ui_on_state_change(&service, plugins.clone(), pipelines.clone()) => Ok(()),
@@ -581,8 +576,6 @@ mod windows {
 
     async fn handle_tray<H: Hardware>(
         service: &LegionService<H>,
-        scheduler: Option<&SchedulerHandle>,
-        overlay: &OverlayHandle,
         desktop: Desktop,
         mut events: mpsc::Receiver<TrayAction>,
     ) {
@@ -590,20 +583,6 @@ mod windows {
         while let Some(action) = events.recv().await {
             let result = match action {
                 TrayAction::Exit => return,
-                TrayAction::ToggleOverlay => {
-                    if let Err(error) = overlay.toggle().await {
-                        tracing::warn!(%error, "tray overlay command rejected");
-                    }
-                    continue;
-                }
-                TrayAction::ToggleGameSchedulerPause => {
-                    if let Some(scheduler) = scheduler
-                        && let Err(error) = scheduler.toggle_pause().await
-                    {
-                        tracing::warn!(%error, "tray game scheduler command rejected");
-                    }
-                    continue;
-                }
                 TrayAction::Open => {
                     let desktop = desktop.clone();
                     match tokio::task::spawn_blocking(move || {
@@ -623,10 +602,6 @@ mod windows {
                     continue;
                 }
                 TrayAction::Mode(mode) => service.set_performance(mode).await,
-                TrayAction::ToggleConservation => match service.snapshot().battery_conservation {
-                    Some(enabled) => service.set_battery_conservation(!enabled).await,
-                    None => Err(legion_common::HalError::Unsupported),
-                },
             };
             if let Err(error) = result {
                 tracing::warn!(%error, "tray command rejected");
@@ -640,19 +615,8 @@ mod windows {
         plugins: Arc<Mutex<Manager>>,
         pipelines: Arc<Mutex<Pipelines>>,
     ) {
-        let (mut receiver, _interest) = service.subscribe(false);
-        let mut last_mode = receiver.borrow().performance_mode;
-        let mut last_conservation = receiver.borrow().battery_conservation;
+        let mut receiver = service.control_state();
         while receiver.changed().await.is_ok() {
-            let (mode, conservation) = {
-                let current = receiver.borrow();
-                (current.performance_mode, current.battery_conservation)
-            };
-            if mode == last_mode && conservation == last_conservation {
-                continue;
-            }
-            last_mode = mode;
-            last_conservation = conservation;
             let mut manager = plugins.lock().await;
             let samples = pipelines.lock().await.samples_temperature();
             refresh_and_publish_plugins(service, &mut manager, samples).await;

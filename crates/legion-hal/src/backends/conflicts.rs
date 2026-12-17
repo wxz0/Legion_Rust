@@ -120,6 +120,16 @@ pub fn fn_configured_disabled() -> Result<bool, HalError> {
     if query(&service)?.dwCurrentState != SERVICE_STOPPED {
         return Ok(false);
     }
+    Ok(service_start_config(&service)?.start_type == SERVICE_DISABLED)
+}
+
+pub(super) struct ServiceStartConfig {
+    pub start_type: u32,
+    pub service_type: u32,
+    pub image: String,
+}
+
+pub(super) fn service_start_config(service: &Sc) -> Result<ServiceStartConfig, HalError> {
     let mut len = 0;
     unsafe {
         QueryServiceConfigW(service.0, null_mut(), 0, &mut len);
@@ -132,7 +142,27 @@ pub fn fn_configured_disabled() -> Result<bool, HalError> {
     if unsafe { QueryServiceConfigW(service.0, config, len, &mut len) } == 0 {
         return Err(last_error());
     }
-    Ok(unsafe { (*config).dwStartType == SERVICE_DISABLED })
+    let config = unsafe { &*config };
+    let base = storage.as_ptr() as usize;
+    let image = config.lpBinaryPathName as usize;
+    let offset = image.checked_sub(base).ok_or(HalError::Conflict)?;
+    if offset < size_of::<QUERY_SERVICE_CONFIGW>()
+        || offset >= storage.len() * size_of::<usize>()
+        || !offset.is_multiple_of(size_of::<u16>())
+    {
+        return Err(HalError::Conflict);
+    }
+    let available = (storage.len() * size_of::<usize>() - offset) / size_of::<u16>();
+    let image = unsafe { std::slice::from_raw_parts(config.lpBinaryPathName, available) };
+    let end = image
+        .iter()
+        .position(|&code| code == 0)
+        .ok_or(HalError::Conflict)?;
+    Ok(ServiceStartConfig {
+        start_type: config.dwStartType,
+        service_type: config.dwServiceType,
+        image: String::from_utf16(&image[..end]).map_err(|_| HalError::Conflict)?,
+    })
 }
 
 pub fn manage(suite: ConflictSuite, stop: bool) -> Result<(), HalError> {
@@ -165,7 +195,11 @@ fn stop_service(scm: &Sc, name: &str) -> Result<(), HalError> {
     let Some(service) = open(scm, name, SERVICE_QUERY_STATUS | SERVICE_STOP)? else {
         return Ok(());
     };
-    let state = query(&service)?;
+    stop_open_service(&service)
+}
+
+pub(super) fn stop_open_service(service: &Sc) -> Result<(), HalError> {
+    let state = query(service)?;
     if state.dwCurrentState == SERVICE_STOPPED {
         return Ok(());
     }
@@ -182,7 +216,7 @@ fn stop_service(scm: &Sc, name: &str) -> Result<(), HalError> {
             return Err(win_error(code));
         }
     }
-    wait(&service, SERVICE_STOPPED)
+    wait(service, SERVICE_STOPPED)
 }
 
 fn wait(service: &Sc, desired: SERVICE_STATUS_CURRENT_STATE) -> Result<(), HalError> {
@@ -207,7 +241,7 @@ fn wait(service: &Sc, desired: SERVICE_STATUS_CURRENT_STATE) -> Result<(), HalEr
     }
 }
 
-struct Sc(SC_HANDLE);
+pub(super) struct Sc(pub(super) SC_HANDLE);
 impl Drop for Sc {
     fn drop(&mut self) {
         unsafe {
@@ -215,7 +249,7 @@ impl Drop for Sc {
         }
     }
 }
-fn connect() -> Result<Sc, HalError> {
+pub(super) fn connect() -> Result<Sc, HalError> {
     let scm = unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT) };
     if scm.is_null() {
         Err(last_error())
@@ -223,7 +257,7 @@ fn connect() -> Result<Sc, HalError> {
         Ok(Sc(scm))
     }
 }
-fn open(scm: &Sc, name: &str, access: u32) -> Result<Option<Sc>, HalError> {
+pub(super) fn open(scm: &Sc, name: &str, access: u32) -> Result<Option<Sc>, HalError> {
     let name = wide(name);
     let service = unsafe { OpenServiceW(scm.0, name.as_ptr(), access) };
     if !service.is_null() {
@@ -286,7 +320,7 @@ fn backend(error: io::Error) -> HalError {
 fn last_code() -> u32 {
     unsafe { windows_sys::Win32::Foundation::GetLastError() }
 }
-fn last_error() -> HalError {
+pub(super) fn last_error() -> HalError {
     win_error(last_code())
 }
 fn win_error(code: u32) -> HalError {

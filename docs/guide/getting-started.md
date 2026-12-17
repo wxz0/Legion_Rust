@@ -61,15 +61,16 @@ cargo run -p legion-cli -- --mock battery-conservation on
 
 ### 托盘交互
 - `LegionAgent.exe` 启动后常驻通知区域。关闭 `LegionUI.exe` 仅退出界面进程，Agent 保持运行。
-- 点击托盘图标或选择「打开 Legion Rust」会拉起或聚焦「性能总览」（以普通权限启动界面）。右键菜单支持切换性能档位、开关电池养护及退出 Agent。
+- 点击托盘图标或选择「打开 Legion Rust」会拉起或聚焦「性能总览」（以普通权限启动界面）。右键菜单支持切换性能档位和退出 Agent。
 
 ### 联想冲突组件管理
 - 在「设置与诊断 → 联想冲突组件」中，可临时暂停正在运行的 Vantage、Legion Zone、Legion Space 白名单服务（包括 `ImControllerService` 和 `LenovoLightingService`），不修改服务启动类型、不强杀进程。
 - 恢复仅作用于本应用在本次 Windows 启动周期内暂停的服务；用户手动停止的服务不会被恢复。
 - `LenovoFnAndFunctionKeys` 仅做状态展示；它运行时 `Fn+R` 交由原厂处理，Legion Rust 只回读。
 
-### 联想启动应用与计划任务
-- 在「设置与诊断 → 联想启动应用与计划任务」中，确认「暂停联想自启」后会禁用可核对的经典启动项（注册表 `Run` / 启动文件夹快捷方式）及已识别的 Lenovo 登录任务（如 `\Lenovo\LenovoNowTask`，同目录更新与诊断任务不在范围内），并结束当前用户的受控实例；不改 Windows 服务启动类型，不影响 Lenovo Hotkeys。
+### 联想开机自启
+- 在「设置与诊断 → 联想开机自启」中，点击「禁用自启」会禁用已识别的注册表 `Run` 项、启动文件夹快捷方式和计划任务（如 `\Lenovo\LenovoNowTask`），还会禁用并停止路径匹配的 `LZService`、`LenovoVantageService` 和 `ImControllerService`。Lenovo Hotkeys 不受影响。
+- 点击「恢复自启」会还原 Legion Rust 记录的原始启动设置。服务恢复原来的启动类型，不会立即启动。
 - 该操作跨重启生效；「恢复联想自启」仅还原本应用修改过且未被替换的项目，不会立即启动它们。
 
 ### 管理员自启与安装路径安全校验
