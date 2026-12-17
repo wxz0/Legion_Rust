@@ -70,13 +70,20 @@ fn update_badge_and_dialog_keep_navigation_and_installation_separate() {
     let badge = "发现新版本 v0.2.0";
 
     assert!(button(badge).is_none());
+    assert!(find("发现更新").next().is_none());
     assert!(find("NEW").next().is_none());
     device.set_release_badge_visible(true);
-    assert!(button(badge).is_some());
-    assert!(find("NEW").next().is_some());
+    let badge_row = button(badge).expect(badge);
+    let settings_row = button("设置").expect("设置");
+    let collapse_row = button("收起侧栏").expect("收起侧栏");
+    assert!(settings_row.absolute_position().y < badge_row.absolute_position().y);
+    assert!(badge_row.absolute_position().y < collapse_row.absolute_position().y);
+    let update_label = find("发现更新").next().expect("发现更新");
+    let new_label = find("NEW").next().expect("NEW");
+    assert!(update_label.absolute_position().x < new_label.absolute_position().x);
     assert_eq!(find(badge).count(), 1);
-    assert!(find("发现更新").next().is_none());
     click("收起侧栏");
+    assert!(find("发现更新").next().is_none());
     assert!(find("NEW").next().is_none());
     click(badge);
 
@@ -152,9 +159,9 @@ fn sidebar_routes_only_supported_hardware_and_keeps_theme_available_when_collaps
             .expect(label);
         control.mock_single_click(PointerEventButton::Left);
     };
-    let settings_btn = ElementHandle::find_by_accessible_label(&window, "设置与诊断")
+    let settings_btn = ElementHandle::find_by_accessible_label(&window, "设置")
         .find(|element| element.size().width > 0.0)
-        .expect("设置与诊断");
+        .expect("设置");
     let collapse_btn = ElementHandle::find_by_accessible_label(&window, "收起侧栏")
         .find(|element| element.size().width > 0.0)
         .expect("收起侧栏");

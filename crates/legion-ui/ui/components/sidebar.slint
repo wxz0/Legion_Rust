@@ -11,7 +11,7 @@ public pure function page-name(page: Page) -> string {
         : page == Page.keyboard ? "键盘与外设"
         : page == Page.automation ? "自动化调度"
         : page == Page.plugins ? "插件与扩展"
-        : page == Page.plugin-view ? "插件扩展" : "设置与诊断";
+        : page == Page.plugin-view ? "插件扩展" : "设置";
 }
 }
 
@@ -104,6 +104,13 @@ export component Sidebar inherits Rectangle {
         Rectangle { vertical-stretch: 1; min-height: 0px; }
         Rectangle { height: 1px; background: Theme.border; }
         Rectangle { height: 5px; }
+        theme := Action {
+            flat: true; icon-only: root.collapsed;
+            label: Theme.is-dark ? "切换白天模式" : "切换夜间模式";
+            symbol: Theme.is-dark ? "\u{E706}" : "\u{E708}";
+            activated => { Device.set-theme(Theme.is-dark ? 1 : 2); }
+        }
+        settings := Nav { page: Page.settings; symbol: "\u{E713}"; icon-only: root.collapsed; }
         if root.update-visible: Rectangle {
             height: 36px; border-radius: 6px;
             background: update-touch.has-hover ? Theme.hover : transparent;
@@ -125,6 +132,10 @@ export component Sidebar inherits Rectangle {
                         width: 7px; height: 7px; border-radius: 4px;
                         background: Theme.accent; border-width: 1px; border-color: Theme.sidebar;
                     }
+                }
+                if !root.collapsed: Text {
+                    text: "发现更新"; color: Theme.primary; font-size: 13px;
+                    font-weight: 450; vertical-alignment: center;
                 }
                 if !root.collapsed: VerticalLayout {
                     alignment: center;
@@ -158,13 +169,6 @@ export component Sidebar inherits Rectangle {
                 clicked => { update-focus.focus(); Device.release-action(ReleaseAction.open-dialog); }
             }
         }
-        theme := Action {
-            flat: true; icon-only: root.collapsed;
-            label: Theme.is-dark ? "切换白天模式" : "切换夜间模式";
-            symbol: Theme.is-dark ? "\u{E706}" : "\u{E708}";
-            activated => { Device.set-theme(Theme.is-dark ? 1 : 2); }
-        }
-        settings := Nav { page: Page.settings; symbol: "\u{E713}"; icon-only: root.collapsed; }
         menu := Action {
             flat: true; icon-only: root.collapsed;
             symbol: root.collapsed ? "\u{E8A0}" : "\u{E89F}";

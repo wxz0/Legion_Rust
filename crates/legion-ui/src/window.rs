@@ -1103,7 +1103,7 @@ pub(crate) fn command_error(error: IpcError) -> String {
         IpcError::Api(ApiError::Unsupported) => "当前设备或模式不支持此操作。",
         IpcError::Api(ApiError::AccessDenied) => "驱动拒绝访问，请检查 Agent 的运行权限。",
         IpcError::Api(ApiError::RequiresAc) => "请接通交流电源后重试。",
-        IpcError::Api(ApiError::Conflict) => "联想官方软件正在运行，请前往「设置与诊断」关闭。",
+        IpcError::Api(ApiError::Conflict) => "联想官方软件正在运行，请前往「设置」关闭。",
         IpcError::Api(ApiError::InvalidValue) => "请求的数值或配置超出设备允许的范围。",
         IpcError::Api(ApiError::ControlLease) => "有更高优先级的操作正在使用此功能。",
         IpcError::Api(ApiError::Backend) => "设备操作失败，请查看 Agent 日志。",

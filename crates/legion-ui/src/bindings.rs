@@ -114,7 +114,7 @@ impl ViewState {
             .filter(|names| !names.is_empty());
         device.set_custom_warning(
             tuning_warning
-                .map(|_| "联想官方软件正在运行，请先前往「设置与诊断」关闭。")
+                .map(|_| "联想官方软件正在运行，请先前往「设置」关闭。")
                 .unwrap_or_default()
                 .into(),
         );
