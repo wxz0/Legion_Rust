@@ -42,6 +42,8 @@ Source: "{#RepoRoot}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Name: "{group}\Legion Rust"; Filename: "{app}\LegionUI.exe"; WorkingDir: "{app}"
 
 [Code]
+const
+  LenovoStartupRecoveryPending = 12;
 var
   StagedCLI: String;
   ExistingTask: Boolean;
@@ -49,6 +51,7 @@ var
   TaskPaused: Boolean;
   Installed: Boolean;
   CleanUser: Boolean;
+  LenovoStartupChoice: Integer;
 
 function RunHelper(FileName, Parameters: String; var ExitCode: Integer): Boolean;
 begin
@@ -133,9 +136,22 @@ var
 begin
   Helper := ExpandConstant('{app}\LegionCLI.exe');
   Result := False;
-  if not RunHelper(Helper, 'check-uninstall', Code) or (Code <> 0) then begin
-    MsgBox('Uninstall from the original desktop account. Restore all Lenovo startup items from Settings before uninstalling.', mbError, MB_OK);
+  if not RunHelper(Helper, 'check-uninstall', Code) or
+     ((Code <> 0) and (Code <> LenovoStartupRecoveryPending)) then begin
+    MsgBox('Could not verify Lenovo startup settings. Uninstall from the original desktop account. See the uninstall log for details.', mbError, MB_OK);
     Exit;
+  end;
+  if Code = LenovoStartupRecoveryPending then begin
+    if UninstallSilent then begin
+      Log('Lenovo startup recovery is pending. Run the interactive uninstaller to choose a recovery action.');
+      Exit;
+    end;
+    LenovoStartupChoice := MsgBox('Legion Rust has saved recovery records for Lenovo startup items.' + #13#10 + #13#10 +
+      'Yes: Restore their original startup settings and uninstall (recommended).' + #13#10 +
+      'No: Keep the current Lenovo startup settings and uninstall. Recovery records will be retained for a future reinstall.' + #13#10 +
+      'Cancel: Cancel uninstallation.', mbConfirmation, MB_YESNOCANCEL);
+    if LenovoStartupChoice = IDCANCEL then
+      Exit;
   end;
   CleanUser := not UninstallSilent and
     (MsgBox('Also remove Legion Rust settings, game profiles and plugins for this user?', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES);
@@ -159,6 +175,13 @@ var
 begin
   if CurUninstallStep <> usUninstall then
     Exit;
+  if LenovoStartupChoice = IDYES then begin
+    if not RunHelper(ExpandConstant('{app}\LegionCLI.exe'), 'restore-lenovo-startup', Code) or (Code <> 0) then
+      RaiseException('Could not restore all Lenovo startup settings. Run the uninstaller again to retry or keep the current settings.');
+  end;
+  if not RunHelper(ExpandConstant('{app}\LegionCLI.exe'), 'check-uninstall', Code) or
+     ((Code <> 0) and ((Code <> LenovoStartupRecoveryPending) or (LenovoStartupChoice <> IDNO))) then
+    RaiseException('Lenovo startup recovery could not be verified. Run the uninstaller again to choose how to proceed.');
   Operation := 'clean-user keep';
   if CleanUser then
     Operation := 'clean-user delete';

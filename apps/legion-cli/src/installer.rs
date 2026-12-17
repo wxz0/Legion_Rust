@@ -47,13 +47,11 @@ pub async fn run(args: &[String]) -> Result<i32, Box<dyn std::error::Error>> {
     match args {
         [command] if command == "check" => {}
         [command] if command == "check-uninstall" => {
-            if lenovo_startup::status()?
-                .iter()
-                .any(|item| item.paused_by_us)
-            {
-                return Err("restore Lenovo startup items before uninstalling".into());
+            if lenovo_startup::has_pending_recovery()? {
+                return Ok(12);
             }
         }
+        [command] if command == "restore-lenovo-startup" => lenovo_startup::manage(false)?,
         [command] if command == "pause-task" => {
             return Ok(match autostart::pause_installed_task()? {
                 None => 0,

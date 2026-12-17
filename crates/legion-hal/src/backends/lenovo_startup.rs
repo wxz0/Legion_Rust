@@ -168,6 +168,12 @@ pub fn status() -> Result<Vec<LenovoStartupItem>, HalError> {
     Ok(rows)
 }
 
+pub fn has_pending_recovery() -> Result<bool, HalError> {
+    let sid = interactive_user::sid().map_err(backend)?;
+    let _guard = conflicts::lock_journal()?;
+    Ok(!load_journal(&sid)?.is_empty())
+}
+
 pub fn manage(pause: bool) -> Result<(), HalError> {
     let sid = interactive_user::sid().map_err(backend)?;
     let _guard = conflicts::lock_journal()?;
