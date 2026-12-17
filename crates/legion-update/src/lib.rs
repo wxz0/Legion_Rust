@@ -48,7 +48,6 @@ struct Asset {
 pub struct Update(UpdateManifest);
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct UpdateManifest {
     schema_version: u32,
     product: String,
@@ -56,16 +55,42 @@ struct UpdateManifest {
     version: String,
     notes_url: String,
     installer: Asset,
+    #[serde(default)]
+    published_at: String,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    highlights: Vec<String>,
 }
 
 impl Update {
     pub fn version(&self) -> &str {
         &self.0.version
     }
+
+    pub fn published_at(&self) -> &str {
+        &self.0.published_at
+    }
+
+    pub fn summary(&self) -> &str {
+        &self.0.summary
+    }
+
+    pub fn highlights(&self) -> &[String] {
+        &self.0.highlights
+    }
+
+    pub fn notes_url(&self) -> &str {
+        &self.0.notes_url
+    }
+
+    pub fn installer_size(&self) -> usize {
+        self.0.installer.size
+    }
 }
 
 impl UpdateManifest {
-    fn validate(&self, current_version: &str) -> Result<bool, Error> {
+    fn validate(&mut self, current_version: &str) -> Result<bool, Error> {
         if self.schema_version != 1 || self.product != "LegionRust" {
             return Err(Error::Metadata("unexpected update product or schema"));
         }
@@ -78,12 +103,44 @@ impl UpdateManifest {
             return Err(TrustError::Url.into());
         }
         check_asset(&self.installer.sha256, self.installer.size, MAX_INSTALLER)?;
+        normalize_text(
+            &mut self.published_at,
+            32,
+            false,
+            "invalid publication date",
+        )?;
+        normalize_text(&mut self.summary, 240, true, "invalid release summary")?;
+        if self.highlights.len() > 24 {
+            return Err(Error::Metadata("too many release highlights"));
+        }
+        for highlight in &mut self.highlights {
+            normalize_text(highlight, 200, false, "invalid release highlight")?;
+        }
+        self.highlights.retain(|highlight| !highlight.is_empty());
         if version == stable_version(current_version)? {
             return Ok(false);
         }
         require_newer(&self.version, current_version)?;
         Ok(true)
     }
+}
+
+fn normalize_text(
+    value: &mut String,
+    limit: usize,
+    multiline: bool,
+    error: &'static str,
+) -> Result<(), Error> {
+    let trimmed = value.trim();
+    if trimmed.chars().count() > limit
+        || value
+            .chars()
+            .any(|ch| ch.is_control() && !(multiline && ch == '\n'))
+    {
+        return Err(Error::Metadata(error));
+    }
+    *value = trimmed.to_owned();
+    Ok(())
 }
 
 pub struct Downloads(Client);
@@ -108,7 +165,7 @@ impl Downloads {
         let (manifest, signature) = self
             .pair(RELEASE_REPO, prefix, "update.json", "update.sig")
             .await?;
-        let update: UpdateManifest = serde_json::from_slice(&manifest)?;
+        let mut update: UpdateManifest = serde_json::from_slice(&manifest)?;
         SigningDomain::Release.verify(&update.key_id, &manifest, &signature)?;
         Ok(update.validate(current)?.then_some(Update(update)))
     }
@@ -118,10 +175,31 @@ impl Downloads {
         update: &Update,
         current: &str,
     ) -> Result<Vec<u8>, Error> {
+        self.download_installer_with_progress(update, current, |_, _| {})
+            .await
+    }
+
+    pub async fn download_installer_with_progress<F>(
+        &self,
+        update: &Update,
+        current: &str,
+        mut on_progress: F,
+    ) -> Result<Vec<u8>, Error>
+    where
+        F: FnMut(usize, usize),
+    {
         require_newer(update.version(), current)?;
         let asset = &update.0.installer;
         let installer = self
-            .fetch(RELEASE_REPO, "releases/download/", &asset.url, asset.size)
+            .fetch_with_progress(
+                RELEASE_REPO,
+                "releases/download/",
+                &asset.url,
+                asset.size,
+                |received| {
+                    on_progress(received, asset.size);
+                },
+            )
             .await?;
         verify_sha256(installer.as_slice(), asset.size as u64, &asset.sha256)?;
         Ok(installer)
@@ -218,6 +296,18 @@ impl Downloads {
         asset: &str,
         max: usize,
     ) -> Result<Vec<u8>, Error> {
+        self.fetch_with_progress(repo, prefix, asset, max, |_| {})
+            .await
+    }
+
+    async fn fetch_with_progress(
+        &self,
+        repo: &str,
+        prefix: &str,
+        asset: &str,
+        max: usize,
+        mut on_progress: impl FnMut(usize),
+    ) -> Result<Vec<u8>, Error> {
         validate_github_url(asset, repo, prefix)?;
         let mut url = Url::parse(asset).map_err(|_| TrustError::Url)?;
         let asset_name = url
@@ -259,6 +349,7 @@ impl Downloads {
                     return Err(TrustError::Limit("download size").into());
                 }
                 body.extend_from_slice(&chunk);
+                on_progress(body.len());
             }
             return Ok(body);
         }
@@ -306,6 +397,71 @@ fn check_redirect(url: &Url, repo: &str, asset_name: &str) -> Result<(), Error> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    fn manifest() -> serde_json::Value {
+        let base = format!("https://github.com/{RELEASE_REPO}/releases");
+        json!({
+            "schema_version": 1,
+            "product": "LegionRust",
+            "key_id": "release-test",
+            "version": "0.2.0",
+            "notes_url": format!("{base}/tag/v0.2.0"),
+            "installer": {
+                "name": INSTALLER_NAME,
+                "url": format!("{base}/download/v0.2.0/{INSTALLER_NAME}"),
+                "size": 42,
+                "sha256": "0".repeat(64),
+            },
+        })
+    }
+
+    #[test]
+    fn accepts_release_preview_and_future_manifest_fields() {
+        let mut value = manifest();
+        value["published_at"] = json!(" 2026-12-17 ");
+        value["summary"] = json!("新增功能\n修复问题");
+        value["highlights"] = json!([" 更快的启动 ", " "]);
+        value["future"] = json!({"enabled": true});
+        let mut manifest: UpdateManifest = serde_json::from_value(value).unwrap();
+        assert!(manifest.validate("0.1.0").unwrap());
+        let update = Update(manifest);
+        assert_eq!(update.published_at(), "2026-12-17");
+        assert_eq!(update.summary(), "新增功能\n修复问题");
+        assert_eq!(update.highlights(), ["更快的启动"]);
+        assert_eq!(update.installer_size(), 42);
+        assert!(update.notes_url().ends_with("/tag/v0.2.0"));
+    }
+
+    #[test]
+    fn defaults_to_an_empty_release_preview() {
+        let mut manifest: UpdateManifest = serde_json::from_value(manifest()).unwrap();
+        assert!(manifest.validate("0.1.0").unwrap());
+        assert!(manifest.published_at.is_empty());
+        assert!(manifest.summary.is_empty());
+        assert!(manifest.highlights.is_empty());
+    }
+
+    #[test]
+    fn rejects_release_preview_outside_text_limits() {
+        for (field, value) in [
+            ("highlights", json!(vec!["项"; 25])),
+            ("highlights", json!(["项".repeat(201)])),
+            ("highlights", json!(["项\n"])),
+            ("published_at", json!("x".repeat(33))),
+            ("published_at", json!("2026-12-17\t")),
+            ("summary", json!("项".repeat(241))),
+            ("summary", json!("项\r\n")),
+        ] {
+            let mut payload = manifest();
+            payload[field] = value;
+            let mut manifest: UpdateManifest = serde_json::from_value(payload).unwrap();
+            assert!(
+                matches!(manifest.validate("0.1.0"), Err(Error::Metadata(_))),
+                "{field}"
+            );
+        }
+    }
 
     #[test]
     fn accepts_github_release_asset_redirects() {
