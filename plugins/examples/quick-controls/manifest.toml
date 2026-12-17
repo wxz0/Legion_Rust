@@ -1,8 +1,0 @@
-id = "quick-controls"
-version = "1.0.0"
-host_version = 2
-kind = "event"
-title = "快捷控制"
-trust_tier = "development"
-ui_slots = ["sidebar", "dashboard"]
-permissions = ["read_state", "set_performance", "set_conservation"]

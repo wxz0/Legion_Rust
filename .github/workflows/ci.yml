@@ -20,6 +20,16 @@ jobs:
       - run: cargo +stable fmt --all -- --check
       - run: cargo +stable clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo +stable test --locked --workspace
+      - uses: actions/checkout@v6.0.3
+        with:
+          repository: wxz0/legion-rust-plugins
+          ref: main
+          path: plugin-fixtures
+          persist-credentials: false
+      - name: Test the official scanner against the host
+        env:
+          LEGION_SCANNER_FIXTURE_DIR: ${{ github.workspace }}/plugin-fixtures/plugins/official/game-library-scanner
+        run: cargo +stable test --locked -p legion-plugin discovery::tests -- --ignored
 
   installer:
     runs-on: windows-2025

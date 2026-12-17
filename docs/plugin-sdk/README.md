@@ -2,8 +2,11 @@
 
 `--plugins DIR` 用于加载本地开发插件。每个事件插件包含同名的 `.toml` 和 `.lua`，文件名、清单 `id` 与 CLI 使用的 ID 相同。SDK v2 继续接收原有的 v1 事件插件。
 
+官方插件、社区插件和开发示例统一维护于 [legion-rust-plugins](https://github.com/wxz0/legion-rust-plugins)。在两个仓库的上级目录克隆插件仓库后，可从 Legion Rust 主仓库运行以下命令。
+
 ```powershell
-cargo run -p legion-agent -- --mock --plugins plugins/examples
+git clone https://github.com/wxz0/legion-rust-plugins.git ../Legion_Rust_plugins
+cargo run -p legion-agent -- --mock --plugins ../Legion_Rust_plugins/plugins/examples
 cargo run -p legion-cli -- --mock status
 cargo run -p legion-cli -- --mock plugin battery-quiet disable
 cargo run -p legion-cli -- --mock plugin battery-quiet enable
@@ -44,11 +47,11 @@ cargo run -p legion-cli -- --mock plugins-reload
 - 支持的控件（`kind`）：`toggle`、`select`、`slider`、`button`、`text`、`badge`（`tone` 支持 `neutral`/`accent`/`positive`/`warning`）。
 - 图标白名单（`icon`）：`extension`、`spark`、`sliders`、`bolt`、`gauge`、`battery`、`keyboard`、`display`、`shield`、`game`。
 - 安全边界：`render_ui` 禁止调用硬件写入函数且不得挂载未在清单声明的槽位；`on_ui_action` 走与事件回调一致的权限、指令预算与硬件安全校验，异常时自动停用插件并从侧边栏/页面即时移除入口（若当前正浏览该插件页则自动回退到首页）。
-- 完整标准包示例见 `plugins/examples/quick-controls/`（含 `manifest.toml` 与 `plugin.lua`，既可作为远程签名包发布，也可直接在「插件与扩展 → 本地插件」中点击「导入本地插件」加载）。
+- 完整标准包示例见独立插件仓库的 [plugins/examples/quick-controls/](https://github.com/wxz0/legion-rust-plugins/tree/main/plugins/examples/quick-controls)（含 `manifest.toml` 与 `plugin.lua`，可直接在「插件与扩展 → 本地插件」中点击「导入本地插件」加载）。
 
 ## 游戏库扫描插件
 
-扫描包使用 `manifest.toml` 和入口 `plugin.lua`，入口返回 `function(source)`。清单声明 `host_version = 2`、`kind = "game_discovery"`、`permissions = ["game_discovery_read"]`、`sources`、`version` 和 `trust_tier`。示例位于 `plugins/game-library-scanner`。
+扫描包使用 `manifest.toml` 和入口 `plugin.lua`，入口返回 `function(source)`。清单声明 `host_version = 2`、`kind = "game_discovery"`、`permissions = ["game_discovery_read"]`、`sources`、`version` 和 `trust_tier`。官方源码位于独立插件仓库的 [plugins/official/game-library-scanner](https://github.com/wxz0/legion-rust-plugins/tree/main/plugins/official/game-library-scanner)。
 
 | 宿主 API | 行为 |
 | --- | --- |
@@ -62,7 +65,7 @@ cargo run -p legion-cli -- --mock plugins-reload
 库访问由 Agent 的同步普通用户线程执行。每个来源使用独立 Lua VM 和扫描预算，授权更改会使进行中的扫描作废。启动、注册或重新加载插件时不调用扫描回调。
 
 ```powershell
-LegionCLI plugin-validate plugins/game-library-scanner
+LegionCLI plugin-validate ../Legion_Rust_plugins/plugins/official/game-library-scanner
 LegionCLI plugin-install-local game-library-scanner 1.0.0
 LegionCLI plugin-discovery-settings game-library-scanner
 LegionCLI plugin-discovery-replace game-library-scanner approved-settings.json
@@ -70,3 +73,10 @@ LegionCLI game-discover-report
 ```
 
 `plugin-install-local` 从用户的 `plugins/installed/<id>/<version>/` 读取包，验证 `package.sig` 及所有登记文件的哈希。首次注册保持停用。修改授权时使用刚读取的 `revision`，并在启用时确认 `game_discovery_read`。新增库路径必须写入对应来源的 `approved_roots` 后才可读取。
+
+在主仓库运行官方扫描器的兼容性回归时，需要指定独立插件仓库中的源码目录：
+
+```powershell
+$env:LEGION_SCANNER_FIXTURE_DIR = (Resolve-Path ../Legion_Rust_plugins/plugins/official/game-library-scanner).Path
+cargo test --locked -p legion-plugin discovery::tests -- --include-ignored
+```

@@ -52,7 +52,7 @@ cargo run -p legion-agent -- --probe
   - [软件架构概览](docs/architecture/overview.md)（Workspace 分层、双进程 IPC 与安全边界）
   - [构建、打包与签名发布](docs/architecture/release-and-signing.md)（Release 脚本、Inno Setup 与 Ed25519 验签）
   - [BIOS 兼容规则（Quirks）](docs/hardware/quirks.md) 与 [82WM 接口清单](docs/hardware/hardware_interfaces_82wm.md)
-  - [Lua 插件 SDK v2](docs/plugin-sdk/README.md) 与 [官方插件仓库](plugin-registry/README.md)
+  - [Lua 插件 SDK v2](docs/plugin-sdk/README.md) 与 [独立插件仓库](https://github.com/wxz0/legion-rust-plugins)
   - [桌面 UI 踩坑与防回归记录](docs/ui/pitfalls.md)
 
 ## 验证

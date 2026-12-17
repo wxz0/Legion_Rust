@@ -1,7 +1,0 @@
-{
-  "name": "Example discovery plugin",
-  "author": "Plugin contributor",
-  "summary": "Scans approved directories for executable candidates.",
-  "min_app_version": "0.1.0",
-  "platforms": ["custom_dir"]
-}

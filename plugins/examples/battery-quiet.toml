@@ -1,5 +1,0 @@
-id = "battery-quiet"
-host_version = 1
-enabled = true
-events = ["on_battery"]
-permissions = ["read_state", "set_performance"]

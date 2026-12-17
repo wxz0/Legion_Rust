@@ -57,7 +57,7 @@ impl Host for Fixture {
     }
 }
 
-fn package() -> Files {
+fn scanner_package() -> Files {
     use std::fs;
     let directory = fixture_dir();
     let mut files = Files::new();
@@ -73,19 +73,33 @@ fn package() -> Files {
 }
 
 fn fixture_dir() -> std::path::PathBuf {
-    use std::path::PathBuf;
-    std::env::var_os("LEGION_SCANNER_FIXTURE_DIR").map_or_else(
-        || {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../plugin-registry/plugins/official/game-library-scanner")
-        },
-        PathBuf::from,
-    )
+    std::env::var_os("LEGION_SCANNER_FIXTURE_DIR")
+        .map(std::path::PathBuf::from)
+        .expect("set LEGION_SCANNER_FIXTURE_DIR to the official scanner directory in legion-rust-plugins")
+}
+
+fn runtime_package() -> Files {
+    Files::from([
+        (
+            "manifest.toml".into(),
+            br#"id = "test-scanner"
+version = "1.0.0"
+host_version = 2
+kind = "game_discovery"
+trust_tier = "official"
+permissions = ["game_discovery_read"]
+sources = ["steam"]
+"#
+            .to_vec(),
+        ),
+        ("plugin.lua".into(), b"return function() end".to_vec()),
+    ])
 }
 
 #[test]
+#[ignore = "requires scanner sources from the independent plugin repository"]
 fn external_steam_library_requires_approval_and_maps_hunt() {
-    let script = Script::from_files(package(), "plugin.lua").unwrap();
+    let script = Script::from_files(scanner_package(), "plugin.lua").unwrap();
     let mut fixture = Fixture::default();
     script.run(Source::Steam, &mut fixture).unwrap();
     assert_eq!(fixture.requested, ["D:/SteamLibrary"]);
@@ -103,7 +117,7 @@ fn external_steam_library_requires_approval_and_maps_hunt() {
 
 #[test]
 fn discovery_vm_has_no_unrestricted_io_and_enforces_instruction_budget() {
-    let mut files = package();
+    let mut files = runtime_package();
     files.insert(
         "plugin.lua".into(),
         br#"return function()
@@ -218,8 +232,9 @@ impl Host for Platforms {
 }
 
 #[test]
+#[ignore = "requires scanner sources from the independent plugin repository"]
 fn launcher_manifests_and_ubisoft_paths_preserve_source_grants() {
-    let scanner = Script::from_files(package(), "plugin.lua").unwrap();
+    let scanner = Script::from_files(scanner_package(), "plugin.lua").unwrap();
     let mut epic = Platforms::new(Source::Epic);
     scanner.run(Source::Epic, &mut epic).unwrap();
     assert_eq!(epic.requests, ["D:/EpicLibrary/Example"]);
@@ -260,7 +275,7 @@ fn launcher_manifests_and_ubisoft_paths_preserve_source_grants() {
 
 #[test]
 fn discovery_runtime_defaults_to_lua_slot_and_reserves_wasm() {
-    let lua_script = Script::from_files_auto(package()).unwrap();
+    let lua_script = Script::from_files_auto(runtime_package()).unwrap();
     let runtime: &dyn DiscoveryRuntime = &lua_script;
     assert_eq!(runtime.manifest().runtime, RuntimeKind::Lua);
     assert_eq!(runtime.manifest().entry_path(), "plugin.lua");

@@ -56,4 +56,4 @@ Legion Rust 强制区分**应用发布签名**与**官方插件签名**两套独
 1. **Rust 质量检查**：`cargo fmt --all -- --check`、`cargo clippy --locked --workspace --all-targets -- -D warnings`、`cargo test --locked --workspace`。
 2. **安装包验证**：执行 `./scripts/build.ps1` 与 `./scripts/package.ps1` 验证安装包可正常构建。
 
-> 官方插件仓库的独立打包与验签流程见 [plugin-registry/README.md](../../plugin-registry/README.md)。
+> 官方插件仓库的独立打包与验签流程见 [legion-rust-plugins](https://github.com/wxz0/legion-rust-plugins)。主仓库仅维护宿主、SDK 和插件安装校验逻辑。

@@ -20,5 +20,5 @@
 ## 其他目录说明
 
 - 仓库根目录 [AGENTS.md](../AGENTS.md) 与 [crates/legion-ui/AGENTS.md](../crates/legion-ui/AGENTS.md)：面向 AI Coding Agent 的构建、安全与 UI 工程规范。
-- [plugin-registry/README.md](../plugin-registry/README.md) 与 [plugin-registry/CONTRIBUTING.md](../plugin-registry/CONTRIBUTING.md)：官方与社区签名插件仓库文档。
+- [独立插件仓库](https://github.com/wxz0/legion-rust-plugins) 与 [插件贡献指南](https://github.com/wxz0/legion-rust-plugins/blob/main/CONTRIBUTING.md)：官方与社区签名插件的源码、模板、打包和发布文档。
 - `docs/plan/`：本地开发规划与交接草稿目录，由 `.gitignore` 排除，不纳入版本控制。

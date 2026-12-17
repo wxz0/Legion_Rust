@@ -1,7 +1,0 @@
-id = "game-library-scanner"
-version = "1.0.0"
-host_version = 2
-kind = "game_discovery"
-trust_tier = "official"
-permissions = ["game_discovery_read"]
-sources = ["steam", "epic", "ea", "ubisoft", "custom_dir"]
