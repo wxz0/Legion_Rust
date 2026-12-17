@@ -20,6 +20,7 @@ const PREFS: &str = r"Software\LegionRust";
 const PERSONALIZE: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const PRESET_BYTES: usize = 32 * 1024;
+pub const AUTO_UPDATE_CHECK_INTERVAL_SECS: u64 = 12 * 3600;
 
 pub fn power_presets() -> io::Result<Vec<PowerPreset>> {
     let mut data = vec![0u8; PRESET_BYTES];
@@ -116,6 +117,56 @@ pub fn system_dark() -> bool {
     dword(PERSONALIZE, "AppsUseLightTheme") == Some(0)
 }
 
+pub fn auto_check_update() -> bool {
+    dword(PREFS, "AutoCheckUpdate").unwrap_or(1) != 0
+}
+
+pub fn set_auto_check_update(enabled: bool) -> io::Result<()> {
+    set_value(
+        PREFS,
+        "AutoCheckUpdate",
+        REG_DWORD,
+        &u32::from(enabled).to_le_bytes(),
+    )
+}
+
+pub fn skipped_update_version() -> Option<String> {
+    prefs_string("SkippedUpdateVersion").filter(|version| !version.is_empty())
+}
+
+pub fn set_skipped_update_version(version: Option<&str>) -> io::Result<()> {
+    match version.map(str::trim).filter(|version| !version.is_empty()) {
+        Some(version) => set_string(PREFS, "SkippedUpdateVersion", version),
+        None => delete_value(PREFS, "SkippedUpdateVersion"),
+    }
+}
+
+pub fn last_update_check_at() -> u64 {
+    prefs_string("LastUpdateCheckAt")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_default()
+}
+
+pub fn set_last_update_check_at(unix_secs: u64) -> io::Result<()> {
+    set_string(PREFS, "LastUpdateCheckAt", &unix_secs.to_string())
+}
+
+pub fn should_auto_check_update(
+    enabled: bool,
+    last_check_secs: u64,
+    now_secs: u64,
+    interval_secs: u64,
+) -> bool {
+    enabled
+        && (last_check_secs == 0
+            || now_secs < last_check_secs
+            || now_secs - last_check_secs >= interval_secs)
+}
+
+pub fn is_update_version_skipped(candidate: &str, skipped: Option<&str>) -> bool {
+    skipped.is_some_and(|version| candidate.trim() == version.trim())
+}
+
 pub fn autostart() -> bool {
     // A size-only query checks whether this application's value exists.
     let mut size = 0;
@@ -147,18 +198,46 @@ pub fn set_autostart(enabled: bool) -> io::Result<()> {
         };
         return set_value(RUN, "LegionRust", REG_SZ, bytes);
     }
-    // This removes only our own per-user startup entry.
-    let status = unsafe {
-        RegDeleteKeyValueW(
-            HKEY_CURRENT_USER,
-            wide(RUN).as_ptr(),
-            wide("LegionRust").as_ptr(),
-        )
-    };
+    delete_value(RUN, "LegionRust")
+}
+
+fn delete_value(key: &str, name: &str) -> io::Result<()> {
+    let status =
+        unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, wide(key).as_ptr(), wide(name).as_ptr()) };
     if status == ERROR_FILE_NOT_FOUND {
         return Ok(());
     }
     check(status)
+}
+
+fn prefs_string(name: &str) -> Option<String> {
+    // Three u64 SemVer components with separators need at most 62 UTF-16 units.
+    let mut data = [0u16; 64];
+    let mut size = size_of_val(&data) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            wide(PREFS).as_ptr(),
+            wide(name).as_ptr(),
+            RRF_RT_REG_SZ,
+            null_mut(),
+            data.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+    let end = data.iter().position(|&unit| unit == 0)?;
+    String::from_utf16(&data[..end]).ok()
+}
+
+fn set_string(key: &str, name: &str, value: &str) -> io::Result<()> {
+    let data = wide(value);
+    // REG_SZ expects a NUL-terminated native-endian UTF-16 buffer.
+    let bytes =
+        unsafe { std::slice::from_raw_parts(data.as_ptr().cast(), size_of_val(data.as_slice())) };
+    set_value(key, name, REG_SZ, bytes)
 }
 
 fn dword(key: &str, name: &str) -> Option<u32> {
@@ -211,4 +290,36 @@ fn check(status: u32) -> io::Result<()> {
 
 fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
     value.as_ref().encode_wide().chain([0]).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_only_when_enabled_and_due() {
+        let interval = AUTO_UPDATE_CHECK_INTERVAL_SECS;
+        assert!(should_auto_check_update(true, 0, 100, interval));
+        assert!(!should_auto_check_update(
+            true,
+            100,
+            99 + interval,
+            interval
+        ));
+        assert!(should_auto_check_update(
+            true,
+            100,
+            100 + interval,
+            interval
+        ));
+        assert!(should_auto_check_update(true, 100, 99, interval));
+        assert!(!should_auto_check_update(false, 0, 100, interval));
+    }
+
+    #[test]
+    fn skip_matches_only_the_saved_version() {
+        assert!(is_update_version_skipped("0.2.0", Some(" 0.2.0 ")));
+        assert!(!is_update_version_skipped("0.2.1", Some("0.2.0")));
+        assert!(!is_update_version_skipped("0.2.0", None));
+    }
 }
