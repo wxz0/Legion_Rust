@@ -330,6 +330,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn upgrades_cannot_move_the_registered_installation() {
+        let installed = Path::new(r"D:\Legion Rust");
+        let error = check_install_path(r"E:\Legion Rust", Some(installed)).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("existing installation directory")
+        );
+    }
+
+    #[test]
+    #[ignore = "read-only preflight against the local Windows volume ACLs"]
+    fn native_install_directory_preflight() -> Result<(), Box<dyn std::error::Error>> {
+        let default = app_data::default_install_dir()?;
+        let probe_name = format!("LegionRust-Verification-{}", std::process::id());
+        let mut paths = vec![default.with_file_name(&probe_name)];
+        if let Some(root) = std::env::var_os("LEGION_INSTALL_TEST_DRIVE") {
+            paths.push(PathBuf::from(root).join(&probe_name));
+        }
+        for selected in paths {
+            // Exercise first-install/reinstall and same-path upgrade selection without creating directories.
+            assert!(!selected.exists(), "probe directory already exists");
+            let name = selected.to_str().unwrap();
+            assert_eq!(check_install_path(name, None)?, (selected.clone(), false));
+            assert_eq!(
+                check_install_path(name, Some(&selected))?,
+                (selected.clone(), false)
+            );
+            assert!(!selected.exists());
+        }
+        let registered = app_data::existing_install_dir()?.unwrap_or(default);
+        assert_eq!(
+            app_data::install_agent()?,
+            registered.join("LegionAgent.exe")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn personal_configuration_can_survive_uninstall_or_be_deleted() -> io::Result<()> {
         let root = std::env::temp_dir().join(format!(
             "legion-install-config-test-{}-{}",
@@ -359,6 +398,9 @@ mod tests {
             fs::create_dir_all(path.parent().unwrap())?;
             fs::write(path, name)?;
         }
+
+        // A populated, ordinary-user-writable directory cannot host the elevated Agent.
+        assert!(check_install_path(root.to_str().unwrap(), None).is_err());
 
         clean_user_files(&root, false)?;
         clean_user_files(&root, false)?;
