@@ -60,7 +60,7 @@ type Result = std::result::Result<Output, String>;
 
 enum Job {
     Check { silent: bool },
-    Download(Update),
+    Download(Box<Update>),
     Launch(Arc<Mutex<PreparedInstaller>>),
     Catalog,
     Install(Arc<Catalog>, String),
@@ -96,7 +96,7 @@ enum Output {
 
 enum WorkerEvent {
     Progress(usize, usize),
-    Finished(usize, Result),
+    Finished(usize, Box<Result>),
 }
 
 impl Job {
@@ -112,7 +112,7 @@ impl Job {
                         .await?;
                     Output::Prepared(legion_update::stage_installer(
                         &app_data::product_data()?,
-                        update,
+                        *update,
                         &bytes,
                     )?)
                 }
@@ -298,7 +298,7 @@ impl Controls {
                             }
                         })
                     });
-                notify_worker_event(&output, WorkerEvent::Finished(slot, result));
+                notify_worker_event(&output, WorkerEvent::Finished(slot, Box::new(result)));
             });
         if let Err(error) = worker {
             if !quiet_check {
@@ -511,7 +511,7 @@ impl Controls {
                     render_download_progress(&device, received, total);
                     continue;
                 }
-                WorkerEvent::Finished(slot, result) => (slot, result),
+                WorkerEvent::Finished(slot, result) => (slot, *result),
             };
             self.working.borrow_mut()[slot] = None;
             let silent = slot == RELEASE && self.quiet_release_check.replace(false);
@@ -789,7 +789,7 @@ pub(crate) fn bind(window: &AppWindow, mock: bool) -> Rc<Controls> {
                     control.start(
                         &device,
                         RELEASE,
-                        Job::Download(update),
+                        Job::Download(Box::new(update)),
                         Feedback::Busy,
                         "正在下载并校验安装包…",
                     );
@@ -1815,9 +1815,10 @@ mod tests {
 
         device.set_local_allowed(true);
         controls.local_allow_rollback.set(Some(false));
-        let _ = controls
-            .output
-            .send(WorkerEvent::Finished(LOCAL, Err("保存失败".into())));
+        let _ = controls.output.send(WorkerEvent::Finished(
+            LOCAL,
+            Box::new(Err("保存失败".into())),
+        ));
         controls.drain(&window);
 
         assert!(!device.get_local_allowed());

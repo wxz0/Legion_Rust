@@ -2,9 +2,141 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
-use slint::{ComponentHandle, Model, PhysicalSize, platform::PointerEventButton};
+use slint::{
+    ComponentHandle, LogicalPosition, Model, PhysicalSize,
+    platform::{Key, PointerEventButton, WindowEvent},
+};
 
-use crate::{AppWindow, Device, Page, Theme, bindings::ViewState};
+use crate::{AppWindow, Device, Page, ReleaseAction, Theme, bindings::ViewState};
+
+#[test]
+fn update_badge_and_dialog_keep_navigation_and_installation_separate() {
+    i_slint_backend_testing::init_no_event_loop();
+    let window = AppWindow::new().unwrap();
+    window.window().set_size(PhysicalSize::new(720, 530));
+    window.show().unwrap();
+    let device = window.global::<Device>();
+    device.set_page(Page::Battery);
+    device.set_app_version("0.1.2".into());
+    device.set_release_version("0.2.0".into());
+    device.set_release_notes_available(true);
+    device.set_release_summary("本次更新摘要".into());
+    device.set_release_highlights(crate::bindings::model(["改进启动速度".into()]));
+
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let recorded = actions.clone();
+    let weak = window.as_weak();
+    device.on_release_action(move |action| {
+        recorded.borrow_mut().push(action);
+        let window = weak.upgrade().unwrap();
+        let device = window.global::<Device>();
+        match action {
+            ReleaseAction::OpenDialog => device.set_release_dialog_open(true),
+            ReleaseAction::CloseDialog | ReleaseAction::Dismiss | ReleaseAction::Skip => {
+                device.set_release_dialog_open(false);
+            }
+            _ => {}
+        }
+    });
+    let find = |label| ElementHandle::find_by_accessible_label(&window, label);
+    let button = |label| {
+        find(label).find(|element| {
+            element.accessible_role() == Some(AccessibleRole::Button) && element.size().width > 0.0
+        })
+    };
+    let click = |label| {
+        button(label)
+            .expect(label)
+            .mock_single_click(PointerEventButton::Left)
+    };
+    let escape = || {
+        window.window().dispatch_event(WindowEvent::KeyPressed {
+            text: Key::Escape.into(),
+        });
+        window.window().dispatch_event(WindowEvent::KeyReleased {
+            text: Key::Escape.into(),
+        });
+    };
+    let click_shade = || {
+        let position = LogicalPosition::new(5.0, 5.0);
+        let button = PointerEventButton::Left;
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+    };
+    let badge = "发现新版本 v0.2.0";
+
+    assert!(button(badge).is_none());
+    assert!(find("NEW").next().is_none());
+    device.set_release_badge_visible(true);
+    assert!(button(badge).is_some());
+    assert!(find("NEW").next().is_some());
+    assert_eq!(find(badge).count(), 1);
+    assert!(find("发现更新").next().is_none());
+    click("收起侧栏");
+    assert!(find("NEW").next().is_none());
+    click(badge);
+
+    assert!(device.get_release_dialog_open());
+    assert_eq!(device.get_page(), Page::Battery);
+    assert!(find("本次更新摘要").next().is_some());
+    assert!(find("改进启动速度").next().is_some());
+    assert!(button("查看完整说明").is_some());
+    assert!(button("暂不更新").is_some());
+    assert!(button("下载更新").is_some());
+    assert!(button("安装更新").is_none());
+    click("下载更新");
+    assert_eq!(
+        actions.borrow().as_slice(),
+        [ReleaseAction::OpenDialog, ReleaseAction::Download]
+    );
+
+    device.set_release_busy(true);
+    device.set_release_downloading(true);
+    assert!(button("取消下载").is_some());
+    assert!(button("下载更新").is_none());
+    assert!(button("安装更新").is_none());
+    click("取消下载");
+    assert_eq!(actions.borrow().last(), Some(&ReleaseAction::Cancel));
+    escape();
+    click_shade();
+    assert!(device.get_release_dialog_open());
+    assert_eq!(actions.borrow().last(), Some(&ReleaseAction::Cancel));
+
+    device.set_release_prepared(true);
+    device.set_release_downloading(false);
+    device.set_release_busy(false);
+    assert!(button("取消下载").is_none());
+    assert!(button("稍后安装").is_some());
+    assert!(button("安装更新").is_some());
+    assert!(!actions.borrow().contains(&ReleaseAction::Install));
+    click("稍后安装");
+    assert!(!device.get_release_dialog_open());
+    assert_eq!(actions.borrow().last(), Some(&ReleaseAction::CloseDialog));
+
+    click(badge);
+    escape();
+    assert!(!device.get_release_dialog_open());
+    click(badge);
+    click_shade();
+    assert!(!device.get_release_dialog_open());
+
+    click(badge);
+    click("安装更新");
+    assert_eq!(actions.borrow().last(), Some(&ReleaseAction::Install));
+    device.set_release_prepared(false);
+    click("暂不更新");
+    assert!(!device.get_release_dialog_open());
+    assert_eq!(actions.borrow().last(), Some(&ReleaseAction::Dismiss));
+    click(badge);
+    click("跳过此版本");
+    assert!(!device.get_release_dialog_open());
+    assert_eq!(actions.borrow().last(), Some(&ReleaseAction::Skip));
+    assert_eq!(device.get_page(), Page::Battery);
+}
 
 #[test]
 fn sidebar_routes_only_supported_hardware_and_keeps_theme_available_when_collapsed() {

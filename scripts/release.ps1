@@ -4,7 +4,11 @@ param(
     [Parameter(Mandatory)][string]$Repository,
     [string]$Directory = 'target/dist',
     [string]$OpenSSL = 'openssl',
-    [switch]$Publish
+    [switch]$Publish,
+    [string]$PublishedAt,
+    [string]$Summary,
+    [string[]]$Highlights,
+    [string]$NotesFile
 )
 
 $ErrorActionPreference = 'Stop'
@@ -25,7 +29,17 @@ try {
     }
     if (!(Test-Path -LiteralPath 'LICENSE' -PathType Leaf)) { throw 'Public release requires LICENSE.' }
 
-    & "$PSScriptRoot/generate-manifest.ps1" -Version $version -Repository $Repository -Directory $Directory
+    $preview = @{}
+    foreach ($name in @('PublishedAt', 'Summary', 'Highlights', 'NotesFile')) {
+        if ($PSBoundParameters.ContainsKey($name)) { $preview[$name] = $PSBoundParameters[$name] }
+    }
+    if (!$preview.ContainsKey('NotesFile')) {
+        $defaultNotes = Join-Path 'release-notes' "$Tag.md"
+        if (Test-Path -LiteralPath $defaultNotes -PathType Leaf) {
+            $preview.NotesFile = $defaultNotes
+        }
+    }
+    & "$PSScriptRoot/generate-manifest.ps1" -Version $version -Repository $Repository -Directory $Directory @preview
     $dist = (Resolve-Path -LiteralPath $Directory).Path
     $manifest = Join-Path $dist 'update.json'
     $signature = Join-Path $dist 'update.sig'
