@@ -167,11 +167,7 @@ pub fn run(mock: bool) -> Result<(), Box<dyn std::error::Error>> {
     run_with_settings(mock, false)
 }
 
-pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let Some(_instance) = acquire_instance()? else {
-        activate_existing();
-        return Ok(());
-    };
+fn new_window() -> Result<AppWindow, Box<dyn std::error::Error>> {
     slint::BackendSelector::new()
         .backend_name("winit".into())
         .renderer_name("software".into())
@@ -179,10 +175,32 @@ pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::
     let window = AppWindow::new()?;
     let device = window.global::<Device>();
     device.set_theme_mode(config::theme());
-    device.set_autostart(config::autostart());
     device.set_app_version(env!("CARGO_PKG_VERSION").into());
-    device.set_auto_check_update(config::auto_check_update());
     show_dashboard(&device, Default::default());
+    Ok(window)
+}
+
+pub fn run_update_preview() -> Result<(), Box<dyn std::error::Error>> {
+    let Some(_instance) = acquire_instance()? else {
+        activate_existing();
+        return Ok(());
+    };
+    let window = new_window()?;
+    crate::release_controls::bind_update_preview(&window)?;
+    refresh_theme(&window, None);
+    window.run()?;
+    Ok(())
+}
+
+pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(_instance) = acquire_instance()? else {
+        activate_existing();
+        return Ok(());
+    };
+    let window = new_window()?;
+    let device = window.global::<Device>();
+    device.set_autostart(config::autostart());
+    device.set_auto_check_update(config::auto_check_update());
     if settings {
         device.set_page(Page::Settings);
     }

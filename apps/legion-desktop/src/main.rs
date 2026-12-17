@@ -6,8 +6,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     match args.as_slice() {
         [] => legion_ui::run(false),
         [flag] if flag == "--mock" => legion_ui::run(true),
+        [flag] if flag == "--mock-update" => legion_ui::run_update_preview(),
         [flag] if flag == "--settings" => legion_ui::run_with_settings(false, true),
-        _ => Err("usage: LegionUI [--mock | --settings]".into()),
+        _ => Err("usage: LegionUI [--mock | --mock-update | --settings]".into()),
     }
 }
 

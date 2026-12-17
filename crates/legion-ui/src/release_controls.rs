@@ -13,6 +13,7 @@ use legion_common::{
     plugin_discovery::{CustomDirectory, LocalPlugins, ScanResult, Settings, Source},
 };
 use legion_hal::backends::app_data;
+use legion_trust::Version;
 use legion_update::{Catalog, Downloads, PreparedInstaller, Update};
 use slint::{ComponentHandle, Model, Weak};
 use tokio::sync::oneshot;
@@ -241,6 +242,100 @@ struct Work {
     cancel: Option<oneshot::Sender<()>>,
 }
 
+struct ReleasePreview<'a> {
+    version: &'a str,
+    published_at: &'a str,
+    installer_size: usize,
+    summary: &'a str,
+    highlights: &'a [String],
+    notes_available: bool,
+}
+
+impl ReleasePreview<'_> {
+    fn render(&self, device: &Device) {
+        device.set_release_version(self.version.into());
+        device.set_release_published_at(self.published_at.into());
+        device.set_release_size_text(format!("{:.1} MB", megabytes(self.installer_size)).into());
+        device.set_release_summary(self.summary.into());
+        device.set_release_notes_available(self.notes_available);
+        sync_model(
+            &device.get_release_highlights(),
+            self.highlights
+                .iter()
+                .map(|item| item.as_str().into())
+                .collect(),
+            |next| device.set_release_highlights(next),
+        );
+    }
+}
+
+pub(crate) fn bind_update_preview(
+    window: &AppWindow,
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let current = Version::parse(APP_VERSION)?;
+    let next_minor = current
+        .minor
+        .checked_add(1)
+        .ok_or_else(|| io::Error::other("无法构造模拟版本号。"))?;
+    let version = Version::new(current.major, next_minor, 0).to_string();
+    let device = window.global::<Device>();
+    device.set_notice("离线更新演示".into());
+    ReleasePreview {
+        version: &version,
+        published_at: "",
+        installer_size: 18_600_000,
+        summary: "这是模拟检测到的新版本，用于检查更新提示和特性预览。",
+        highlights: &[
+            "启动后在侧栏提示发现新版本。".into(),
+            "查看新版本特性，并选择暂不更新或跳过此版本。".into(),
+            "正式更新会在校验安装包后等待用户确认安装。".into(),
+        ],
+        notes_available: false,
+    }
+    .render(&device);
+
+    let handle = window.as_weak();
+    slint::Timer::single_shot(Duration::from_secs(2), move || {
+        if let Some(window) = handle.upgrade() {
+            let device = window.global::<Device>();
+            if !device.get_release_available() {
+                device.set_release_available(true);
+                device.set_release_badge_visible(true);
+            }
+        }
+    });
+    let handle = window.as_weak();
+    device.on_release_action(move |action| {
+        let Some(window) = handle.upgrade() else {
+            return;
+        };
+        let device = window.global::<Device>();
+        match action {
+            ReleaseAction::Check => {
+                device.set_release_available(true);
+                device.set_release_badge_visible(true);
+                device.set_release_error(false);
+                device.set_release_dialog_open(true);
+            }
+            ReleaseAction::OpenDialog if device.get_release_available() => {
+                device.set_release_error(false);
+                device.set_release_dialog_open(true);
+            }
+            ReleaseAction::CloseDialog => device.set_release_dialog_open(false),
+            ReleaseAction::Dismiss | ReleaseAction::Skip => {
+                device.set_release_dialog_open(false);
+                device.set_release_badge_visible(false);
+            }
+            ReleaseAction::Download => {
+                device.set_release_error(true);
+                device.set_release_status("此演示仅提供更新预览。".into());
+            }
+            _ => {}
+        }
+    });
+    Ok(())
+}
+
 fn notify_worker_event(output: &mpsc::Sender<WorkerEvent>, event: WorkerEvent) {
     let _ = output.send(event);
     let _ = slint::invoke_from_event_loop(|| {
@@ -411,22 +506,15 @@ impl Controls {
         device.set_release_available(update.is_some());
         if let Some(update) = &update {
             let version = update.version();
-            device.set_release_version(version.into());
-            device.set_release_published_at(update.published_at().into());
-            device.set_release_size_text(
-                format!("{:.1} MB", megabytes(update.installer_size())).into(),
-            );
-            device.set_release_summary(update.summary().into());
-            device.set_release_notes_available(valid_notes_url(update.notes_url()));
-            sync_model(
-                &device.get_release_highlights(),
-                update
-                    .highlights()
-                    .iter()
-                    .map(|value| value.as_str().into())
-                    .collect(),
-                |next| device.set_release_highlights(next),
-            );
+            ReleasePreview {
+                version,
+                published_at: update.published_at(),
+                installer_size: update.installer_size(),
+                summary: update.summary(),
+                highlights: update.highlights(),
+                notes_available: valid_notes_url(update.notes_url()),
+            }
+            .render(device);
             let show_badge = !silent
                 || (!config::is_update_version_skipped(
                     version,
@@ -1693,6 +1781,31 @@ mod tests {
     use slint::VecModel;
 
     use super::*;
+
+    #[test]
+    fn offline_preview_reveals_a_new_version_after_startup() {
+        i_slint_backend_testing::init_no_event_loop();
+        let window = AppWindow::new().unwrap();
+        let device = window.global::<Device>();
+        bind_update_preview(&window).unwrap();
+
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1_999));
+        assert!(!device.get_release_badge_visible());
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1));
+        assert!(device.get_release_badge_visible());
+        assert!(!device.get_release_dialog_open());
+        assert!(
+            Version::parse(device.get_release_version().as_str()).unwrap()
+                > Version::parse(APP_VERSION).unwrap()
+        );
+
+        device.invoke_release_action(ReleaseAction::OpenDialog);
+        assert!(device.get_release_dialog_open());
+        device.invoke_release_action(ReleaseAction::Download);
+        assert!(device.get_release_error());
+        assert!(!device.get_release_downloading());
+        assert!(!device.get_release_prepared());
+    }
 
     fn test_controls() -> Rc<Controls> {
         let (output, incoming) = mpsc::channel();
