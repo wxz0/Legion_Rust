@@ -73,12 +73,9 @@ CLAUDE.local.md
 diagnose*.json
 
 # ==============================================================================
-# IDE / 编辑器（保留仓库共享的 .vscode/settings.json 与 tasks.json）
+# IDE / 编辑器
 # ==============================================================================
-.vscode/*
-!.vscode/settings.json
-!.vscode/tasks.json
-!.vscode/extensions.json
+.vscode/
 .idea/
 *.iml
 .vs/
