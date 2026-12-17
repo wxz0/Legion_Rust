@@ -137,15 +137,30 @@ pub fn require_protected_install_dir() -> Result<(), HalError> {
     let exe =
         super::app_data::install_agent().map_err(|error| HalError::Backend(error.to_string()))?;
     let product = exe.parent().ok_or(HalError::Unsupported)?;
-    let directory = match product.symlink_metadata() {
-        Ok(metadata) if metadata.is_dir() => product,
-        Ok(_) => return Err(HalError::Conflict),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            product.parent().ok_or(HalError::Unsupported)?
+    require_protected_install_path(product, true).map(|_| ())
+}
+
+/// Validate the selected product directory before Setup creates or writes files.
+/// Its parent must already exist; a missing leaf is created with a protected ACL.
+pub fn require_protected_install_path(path: &Path, allow_missing: bool) -> Result<bool, HalError> {
+    super::app_data::require_fixed_install_volume(path)
+        .map_err(|error| HalError::Backend(error.to_string()))?;
+    match path.symlink_metadata() {
+        Ok(metadata) if metadata.is_dir() => {
+            ensure_protected(path, path)?;
+            Ok(true)
         }
-        Err(error) => return Err(HalError::Backend(error.to_string())),
-    };
-    ensure_protected(directory, directory)
+        Ok(_) => Err(HalError::Conflict),
+        Err(error) if allow_missing && error.kind() == std::io::ErrorKind::NotFound => {
+            let parent = path.parent().ok_or(HalError::Unsupported)?;
+            ensure_protected(parent, path)?;
+            if !parent.is_dir() {
+                return Err(HalError::Unsupported);
+            }
+            Ok(false)
+        }
+        Err(error) => Err(HalError::Backend(error.to_string())),
+    }
 }
 
 fn check_enable(exe: &Path) -> Result<(), (AgentAutostartBlocker, HalError)> {
@@ -168,6 +183,12 @@ fn check_enable(exe: &Path) -> Result<(), (AgentAutostartBlocker, HalError)> {
         AgentAutostartBlocker::InstallPathUnavailable,
         HalError::Unsupported,
     ))?;
+    super::app_data::require_fixed_install_volume(product).map_err(|error| {
+        (
+            AgentAutostartBlocker::UnsafeInstall,
+            HalError::Backend(error.to_string()),
+        )
+    })?;
     ensure_protected(exe, product).map_err(|error| (AgentAutostartBlocker::UnsafeInstall, error))
 }
 
@@ -407,9 +428,12 @@ fn ensure_protected(target: &Path, protected_directory: &Path) -> Result<(), Hal
         fs::OpenOptions,
         os::windows::fs::{MetadataExt, OpenOptionsExt},
     };
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    use windows_sys::Win32::{
+        Foundation::{GENERIC_ALL, GENERIC_WRITE},
+        Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL,
+        },
     };
     const MODIFY_CONTENT: [u32; 2] = [0x0002, 0x0004]; // For directories: FILE_ADD_FILE and FILE_ADD_SUBDIRECTORY.
     const REPLACE: [u32; 3] = [0x0001_0000, 0x0004_0000, 0x0008_0000]; // DELETE, WRITE_DAC, WRITE_OWNER
@@ -423,11 +447,34 @@ fn ensure_protected(target: &Path, protected_directory: &Path) -> Result<(), Hal
                     path.display()
                 )));
             }
+            // Check the ACL for other ordinary accounts too. A writable ancestor
+            // would let another account redirect the elevated task's action.
+            let content = path == protected_directory || (path == target && info.is_file());
+            let mut unsafe_rights = GENERIC_ALL | REPLACE.into_iter().fold(0, |a, b| a | b);
+            if info.is_dir() {
+                unsafe_rights |= DELETE_CHILD;
+            }
+            if content {
+                unsafe_rights |= GENERIC_WRITE | MODIFY_CONTENT.into_iter().fold(0, |a, b| a | b);
+            }
+            let handle = OpenOptions::new()
+                .access_mode(READ_CONTROL)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)?;
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Security::Authorization::SE_FILE_OBJECT;
+            verify_protected_acl(
+                handle.as_raw_handle(),
+                SE_FILE_OBJECT,
+                unsafe_rights,
+                &path.display().to_string(),
+            )?;
             // Creation rights matter inside the directory containing the product or executable.
             // At higher ancestors, only deleting a child or replacing the ancestor affects it.
             for right in MODIFY_CONTENT
                 .into_iter()
-                .filter(|_| path == target || path == protected_directory)
+                .filter(|_| (path == target && info.is_file()) || path == protected_directory)
                 .chain([DELETE_CHILD].into_iter().filter(|_| info.is_dir()))
                 .chain(REPLACE.into_iter().filter(|_| path.parent().is_some()))
             {
@@ -456,6 +503,96 @@ fn ensure_protected(target: &Path, protected_directory: &Path) -> Result<(), Hal
             "administrator startup requires a protected Legion Rust installation: {error}"
         ))
     })
+}
+
+pub(super) fn verify_protected_acl(
+    handle: std::os::windows::io::RawHandle,
+    object_type: windows_sys::Win32::Security::Authorization::SE_OBJECT_TYPE,
+    unsafe_rights: u32,
+    name: &str,
+) -> std::io::Result<()> {
+    use std::ptr::{addr_of, null_mut};
+    use windows_sys::Win32::{
+        Foundation::{ERROR_SUCCESS, LocalFree},
+        Security::{
+            ACCESS_ALLOWED_ACE, ACE_HEADER,
+            Authorization::{ConvertSidToStringSidW, GetSecurityInfo},
+            DACL_SECURITY_INFORMATION, GetAce, INHERIT_ONLY_ACE, IsWellKnownSid,
+            OWNER_SECURITY_INFORMATION, PSID, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+        },
+    };
+    struct Local(*mut core::ffi::c_void);
+    impl Drop for Local {
+        fn drop(&mut self) {
+            unsafe { LocalFree(self.0) };
+        }
+    }
+    fn trusted(sid: PSID) -> bool {
+        if sid.is_null() {
+            return false;
+        }
+        if unsafe {
+            IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
+                || IsWellKnownSid(sid, WinLocalSystemSid) != 0
+        } {
+            return true;
+        }
+        // Windows' TrustedInstaller service owns some protected system folders.
+        let mut text = null_mut();
+        if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
+            return false;
+        }
+        let _memory = Local(text.cast());
+        let length = (0..)
+            .take_while(|index| unsafe { *text.add(*index) != 0 })
+            .count();
+        let value = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, length) });
+        value == "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
+    }
+    let mut owner = null_mut();
+    let mut acl = null_mut();
+    let mut descriptor = null_mut();
+    let invalid = || std::io::Error::other(format!("unprotected owner or ACL: {name}"));
+    unsafe {
+        let result = GetSecurityInfo(
+            handle,
+            object_type,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            &mut acl,
+            null_mut(),
+            &mut descriptor,
+        );
+        if result != ERROR_SUCCESS {
+            return Err(std::io::Error::from_raw_os_error(result as i32));
+        }
+        let _descriptor = Local(descriptor);
+        if !trusted(owner) || acl.is_null() {
+            return Err(invalid());
+        }
+        for index in 0..(*acl).AceCount as u32 {
+            let mut ace = null_mut();
+            if GetAce(acl, index, &mut ace) == 0 {
+                return Err(invalid());
+            }
+            let header = &*ace.cast::<ACE_HEADER>();
+            if header.AceFlags & INHERIT_ONLY_ACE as u8 != 0 || header.AceType == 1 {
+                continue;
+            }
+            // File-system allow ACEs have this layout. Reject unfamiliar ACE types.
+            if header.AceType != 0 {
+                return Err(invalid());
+            }
+            let allowed = &*ace.cast::<ACCESS_ALLOWED_ACE>();
+            if allowed.Mask & unsafe_rights != 0
+                && !trusted(addr_of!(allowed.SidStart).cast_mut().cast())
+            {
+                return Err(invalid());
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
