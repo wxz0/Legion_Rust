@@ -8,15 +8,24 @@ export component SettingsPage inherits VerticalLayout {
         VerticalLayout {
             padding: 16px; spacing: 10px;
             Heading { text: "主程序更新"; }
+            if Device.app-version != "": Detail { text: "当前版本 v" + Device.app-version; }
+            ToggleRow {
+                title: "启动时自动检查更新";
+                checked: Device.auto-check-update;
+                toggled(value) => { Device.set-auto-check-update(value); }
+            }
             if Device.release-status != "": Detail { text: Device.release-status; wrap: word-wrap; }
             HorizontalLayout {
                 alignment: start; spacing: 8px;
                 Action { label: "检查更新"; enabled: !Device.release-busy; activated => { Device.release-action(ReleaseAction.check); } }
+                if Device.release-available: Action {
+                    label: "查看更新内容"; activated => { Device.release-action(ReleaseAction.open-dialog); }
+                }
                 if Device.release-available && !Device.release-prepared: Action {
                     label: "下载安装包"; enabled: !Device.release-busy; activated => { Device.release-action(ReleaseAction.download); }
                 }
                 if Device.release-prepared: Action {
-                    label: "安装更新"; enabled: !Device.release-busy; activated => { Device.release-action(ReleaseAction.install); }
+                    label: "安装更新"; enabled: !Device.release-busy; activated => { Device.release-action(ReleaseAction.open-dialog); }
                 }
                 if Device.release-busy: Action {
                     label: "取消"; activated => { Device.release-action(ReleaseAction.cancel); }

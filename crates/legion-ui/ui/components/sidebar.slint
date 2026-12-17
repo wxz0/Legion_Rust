@@ -1,4 +1,4 @@
-import { Device, Page } from "../model.slint";
+import { Device, Page, ReleaseAction } from "../model.slint";
 import { Theme } from "../theme/tokens.slint";
 import { Action } from "controls.slint";
 
@@ -33,16 +33,23 @@ component Nav inherits Action {
 
 export component Sidebar inherits Rectangle {
     in-out property <bool> collapsed;
+    property <bool> update-hovered;
+    property <length> update-tooltip-y;
+    property <bool> update-visible: Device.release-badge-visible;
+    changed update-visible => { root.update-hovered = false; }
     out property <string> tooltip: !root.collapsed ? "" : menu.hovered ? "展开侧栏" :
         overview.hovered ? overview.label : performance.hovered ? performance.label :
         gpu.hovered ? gpu.label : battery.hovered ? battery.label : keyboard.hovered ? keyboard.label :
         automation.hovered ? automation.label : plugins.hovered ? plugins.label :
+        root.update-visible && root.update-hovered ? "发现新版本 v" + Device.release-version :
         theme.hovered ? theme.label : settings.hovered ? settings.label : "";
     out property <length> tooltip-y: menu.hovered ? menu.absolute-position.y :
         overview.hovered ? overview.absolute-position.y : performance.hovered ? performance.absolute-position.y :
         gpu.hovered ? gpu.absolute-position.y : battery.hovered ? battery.absolute-position.y :
         keyboard.hovered ? keyboard.absolute-position.y : automation.hovered ? automation.absolute-position.y :
-        plugins.hovered ? plugins.absolute-position.y : theme.hovered ? theme.absolute-position.y : settings.absolute-position.y;
+        plugins.hovered ? plugins.absolute-position.y :
+        root.update-visible && root.update-hovered ? root.update-tooltip-y :
+        theme.hovered ? theme.absolute-position.y : settings.absolute-position.y;
     width: root.collapsed ? 56px : 200px;
     background: Theme.sidebar;
     Rectangle { x: parent.width - 1px; width: 1px; background: Theme.border; }
@@ -97,6 +104,60 @@ export component Sidebar inherits Rectangle {
         Rectangle { vertical-stretch: 1; min-height: 0px; }
         Rectangle { height: 1px; background: Theme.border; }
         Rectangle { height: 5px; }
+        if root.update-visible: Rectangle {
+            height: 36px; border-radius: 6px;
+            background: update-touch.has-hover ? Theme.hover : transparent;
+            border-width: update-focus.has-focus ? 1px : 0px; border-color: Theme.accent;
+            accessible-role: button; accessible-label: "发现新版本 v" + Device.release-version;
+            accessible-action-default => { Device.release-action(ReleaseAction.open-dialog); }
+            forward-focus: update-focus;
+            HorizontalLayout {
+                padding-left: root.collapsed ? 0px : 10px;
+                spacing: 9px; alignment: root.collapsed ? center : start;
+                Rectangle {
+                    width: 20px;
+                    Text {
+                        text: "\u{E895}"; font-family: "Segoe Fluent Icons"; font-size: 15px;
+                        color: Theme.accent; horizontal-alignment: center; vertical-alignment: center;
+                    }
+                    if root.collapsed: Rectangle {
+                        x: parent.width - 6px; y: (parent.height - 20px) / 2;
+                        width: 7px; height: 7px; border-radius: 4px;
+                        background: Theme.accent; border-width: 1px; border-color: Theme.sidebar;
+                    }
+                }
+                if !root.collapsed: VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        height: 18px; border-radius: 9px; background: Theme.accent;
+                        HorizontalLayout {
+                            padding-left: 7px; padding-right: 7px;
+                            Text {
+                                text: "NEW"; font-size: 10px; font-weight: 700;
+                                color: Theme.switch-thumb-on; vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+            update-focus := FocusScope {
+                key-pressed(event) => {
+                    if (event.text == Key.Return || event.text == " ") {
+                        Device.release-action(ReleaseAction.open-dialog);
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
+            update-touch := TouchArea {
+                mouse-cursor: pointer;
+                changed has-hover => {
+                    root.update-hovered = self.has-hover;
+                    root.update-tooltip-y = self.absolute-position.y;
+                }
+                clicked => { update-focus.focus(); Device.release-action(ReleaseAction.open-dialog); }
+            }
+        }
         theme := Action {
             flat: true; icon-only: root.collapsed;
             label: Theme.is-dark ? "切换白天模式" : "切换夜间模式";

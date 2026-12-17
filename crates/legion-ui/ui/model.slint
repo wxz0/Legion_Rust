@@ -75,7 +75,10 @@ export struct LocalPluginRow {
     sidebar-view-id: string,
     error: string,
 }
-export enum ReleaseAction { check, download, install, cancel, catalog, library-refresh, add-directory, scan }
+export enum ReleaseAction {
+    check, download, install, cancel, catalog, library-refresh, add-directory, scan,
+    open-dialog, close-dialog, dismiss, skip, open-notes,
+}
 export struct ConflictRow { id: int, name: string, status: string, can-stop: bool }
 export struct RuleRow { label: string, enabled: bool }
 export struct RuleFields { trigger: int, executable: string, celsius: int, cooldown: int }
@@ -124,6 +127,20 @@ export enum OverlayMetric {
 }
 
 export global Device {
+    in property <string> app-version;
+    in property <bool> auto-check-update: true;
+    in property <bool> release-badge-visible;
+    in-out property <bool> release-dialog-open;
+    in property <string> release-version;
+    in property <string> release-published-at;
+    in property <string> release-size-text;
+    in property <string> release-summary;
+    in property <[string]> release-highlights;
+    in property <bool> release-notes-available;
+    in property <bool> release-downloading;
+    in property <float> release-progress;
+    in property <string> release-progress-text;
+    in property <bool> release-error;
     in property <string> release-status;
     in property <bool> release-available;
     in property <bool> release-prepared;
@@ -150,6 +167,7 @@ export global Device {
     in property <bool> library-scan-busy;
     in property <[string]> library-errors;
     callback release-action(ReleaseAction);
+    callback set-auto-check-update(bool);
     callback registry-download(string);
     callback registry-uninstall(string);
     callback installed-plugin-toggle(string, bool);

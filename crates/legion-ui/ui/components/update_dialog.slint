@@ -1,0 +1,119 @@
+import { ScrollView } from "std-widgets.slint";
+import { Device, ReleaseAction } from "../model.slint";
+import { Theme } from "../theme/tokens.slint";
+import { Action, Detail, Heading, Panel } from "controls.slint";
+
+export component UpdateDialog inherits Rectangle {
+    background: #00000070;
+    init => { dialog-focus.focus(); }
+
+    TouchArea {
+        clicked => {
+            if (!Device.release-downloading) {
+                Device.release-action(ReleaseAction.close-dialog);
+            }
+        }
+    }
+
+    dialog-focus := FocusScope {
+        focus-on-tab-navigation: false;
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                if (!Device.release-downloading) {
+                    Device.release-action(ReleaseAction.close-dialog);
+                }
+                return accept;
+            }
+            return reject;
+        }
+
+        Panel {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: min(parent.width - 56px, 500px);
+            height: min(content.preferred-height, parent.height - 56px, 520px);
+            TouchArea {}
+            content := VerticalLayout {
+                padding: 20px;
+                spacing: 10px;
+                VerticalLayout {
+                    spacing: 4px;
+                    Heading { text: "发现新版本 v" + Device.release-version; wrap: word-wrap; }
+                    Detail {
+                        text: "当前版本 v" + Device.app-version
+                            + (Device.release-published-at == "" ? "" : "  ·  " + Device.release-published-at)
+                            + (Device.release-size-text == "" ? "" : "  ·  " + Device.release-size-text);
+                    }
+                }
+                ScrollView {
+                    horizontal-scrollbar-policy: always-off;
+                    preferred-height: min(features.preferred-height, 210px);
+                    max-height: 210px;
+                    vertical-stretch: 1;
+                    features := VerticalLayout {
+                        spacing: 7px; padding-right: 8px;
+                        if Device.release-summary != "": Detail { text: Device.release-summary; color: Theme.primary; }
+                        if Device.release-highlights.length == 0: Detail {
+                            text: Device.release-notes-available
+                                ? "暂无更新摘要，可点击下方查看完整发行说明。" : "暂无更新摘要。";
+                        }
+                        for item in Device.release-highlights: HorizontalLayout {
+                            spacing: 7px;
+                            Detail { text: "•"; color: Theme.accent; }
+                            Detail { text: item; color: Theme.primary; horizontal-stretch: 1; }
+                        }
+                    }
+                }
+                if Device.release-downloading: VerticalLayout {
+                    spacing: 5px;
+                    Rectangle {
+                        height: 5px; border-radius: 3px; background: Theme.border;
+                        Rectangle {
+                            x: 0px; width: parent.width * clamp(Device.release-progress, 0, 1);
+                            border-radius: 3px; background: Theme.accent;
+                        }
+                    }
+                    Detail { text: Device.release-progress-text; }
+                }
+                if Device.release-prepared && !Device.release-downloading: Detail {
+                    text: "安装包已下载并完成 SHA-256 校验。点击「安装更新」将请求管理员权限并关闭当前界面。";
+                }
+                if Device.release-error && Device.release-status != "": Detail {
+                    text: Device.release-status; color: Theme.warning;
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    if Device.release-notes-available: Action {
+                        label: "查看完整说明"; flat: true;
+                        activated => { Device.release-action(ReleaseAction.open-notes); }
+                    }
+                    Action {
+                        label: "跳过此版本"; flat: true; enabled: !Device.release-busy;
+                        activated => { Device.release-action(ReleaseAction.skip); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    if !Device.release-downloading && !Device.release-prepared: Action {
+                        label: "暂不更新"; enabled: !Device.release-busy;
+                        activated => { Device.release-action(ReleaseAction.dismiss); }
+                    }
+                    if !Device.release-downloading && !Device.release-prepared: Action {
+                        label: "下载更新"; selected: true; enabled: !Device.release-busy;
+                        activated => { Device.release-action(ReleaseAction.download); }
+                    }
+                    if Device.release-downloading: Action {
+                        label: "取消下载";
+                        activated => { Device.release-action(ReleaseAction.cancel); }
+                    }
+                    if Device.release-prepared && !Device.release-downloading: Action {
+                        label: "稍后安装";
+                        activated => { Device.release-action(ReleaseAction.close-dialog); }
+                    }
+                    if Device.release-prepared && !Device.release-downloading: Action {
+                        label: "安装更新"; selected: true; enabled: !Device.release-busy;
+                        activated => { Device.release-action(ReleaseAction.install); }
+                    }
+                }
+            }
+        }
+    }
+}
