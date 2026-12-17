@@ -229,7 +229,7 @@ component GlobalPolicyCard inherits Panel {
         NumberRow { label: "退出后延迟恢复（秒）"; low: 0; high: 120; value: Device.game-policy.delay; edited(v) => { Device.game-option(GameOption.delay, v); } }
         SwitchRow { label: "电池供电时回退均衡模式"; checked: Device.game-policy.battery-safe; toggled(v) => { Device.game-option(GameOption.battery-safe, v ? 1 : 0); } }
         SwitchRow { label: "手动切换模式后暂停调度"; checked: Device.game-policy.pause-manual; toggled(v) => { Device.game-option(GameOption.pause-manual, v ? 1 : 0); } }
-        SwitchRow { label: "通过 Windows 自动识别游戏"; checked: Device.game-policy.game-store; toggled(v) => { Device.game-option(GameOption.game-store, v ? 1 : 0); } }
+        SwitchRow { label: "自动添加 Windows 识别的游戏"; checked: Device.game-policy.game-store; toggled(v) => { Device.game-option(GameOption.game-store, v ? 1 : 0); } }
         SwitchRow { label: "通过独显占用辅助识别"; checked: Device.game-policy.gpu-detection; toggled(v) => { Device.game-option(GameOption.gpu-detection, v ? 1 : 0); } }
         Detail { text: "排除进程（逗号分隔）"; }
         LineEdit {
@@ -286,6 +286,7 @@ component DiscoveryPluginSlot inherits Rectangle {
         if root.expanded: VerticalLayout {
             spacing: 8px;
             Rectangle { height: 1px; background: Theme.border; }
+            Detail { text: "扫描时从已启用的平台和已授权的目录补充游戏。"; wrap: word-wrap; }
             ToggleRow {
                 title: "手动添加游戏时自动扫描并保存"; checked: Device.library-auto-scan;
                 enabled: Device.connected && !Device.registry-busy;
@@ -327,6 +328,12 @@ component ProfilesCard inherits Panel {
     VerticalLayout {
         padding: 16px; spacing: 9px;
         Heading { text: "游戏清单"; }
+        Detail {
+            text: Device.game-policy.game-store
+                ? "后台会定期检查 Windows 游戏记录，自动添加新发现的游戏。"
+                : "Windows 自动添加已关闭，可以立即扫描或手动添加。";
+            wrap: word-wrap;
+        }
         HorizontalLayout {
             spacing: 8px; alignment: start;
             Action { label: "手动添加"; enabled: Device.game-editable && Device.game-can-create; activated => { Device.game-action(GameAction.create); } }
@@ -342,7 +349,7 @@ component ProfilesCard inherits Panel {
             color: Device.game-scan-warning ? Theme.warning : Theme.muted;
             wrap: word-wrap;
         }
-        if Device.game-profiles.length == 0: Detail { text: "清单为空。扫描 Windows 和已启用插件中的游戏，或手动添加。"; wrap: word-wrap; }
+        if Device.game-profiles.length == 0: Detail { text: "清单为空"; }
         if Device.game-profiles.length > 0: HorizontalLayout {
             spacing: 8px;
             profile := ComboBox {

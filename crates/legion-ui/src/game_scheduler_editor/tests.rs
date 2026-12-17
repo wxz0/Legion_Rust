@@ -9,6 +9,7 @@ use slint::{ComponentHandle, Model, PhysicalSize, platform::PointerEventButton};
 
 use super::*;
 use crate::{Page, bindings::ViewState};
+use legion_app::MAX_GAME_CONFIG_BYTES;
 
 fn fixture() -> Versioned {
     Versioned {
@@ -104,7 +105,10 @@ fn scanning_saves_both_sources_and_preserves_existing_match_policies() {
         ],
         ..Default::default()
     };
-    assert_eq!(merge_scan(&mut saved, &[], &report), 0);
+    assert_eq!(
+        merge_scan(&mut saved, &GameSchedulerConfig::default(), &report),
+        0
+    );
     assert_eq!(saved.validate(), Ok(()));
     assert_eq!(saved.profiles.len(), 3);
     assert_eq!(saved.profiles[0].name, "Game A");
@@ -117,7 +121,10 @@ fn scanning_saves_both_sources_and_preserves_existing_match_policies() {
     );
     saved.profiles[2].name = "My custom name".into();
     let before = saved.clone();
-    assert_eq!(merge_scan(&mut saved, &[], &report), 0);
+    assert_eq!(
+        merge_scan(&mut saved, &GameSchedulerConfig::default(), &report),
+        0
+    );
     assert_eq!(saved, before);
 }
 
@@ -139,7 +146,7 @@ fn scanning_stays_under_the_serialized_config_limit() {
             .collect(),
         ..Default::default()
     };
-    let skipped = merge_scan(&mut saved, &[], &report);
+    let skipped = merge_scan(&mut saved, &GameSchedulerConfig::default(), &report);
     assert!(skipped > 0 && saved.profiles.len() < MAX_GAME_PROFILES);
     assert_eq!(saved.profiles.len() + skipped, report.candidates.len());
     assert_eq!(saved.validate(), Ok(()));
@@ -280,19 +287,16 @@ fn first_scan_and_rescan_of_thirteen_games_keep_the_profile_editor_and_draft_sta
                 && device.get_game_browsable()
                 && !device.get_game_editable()
         );
-        let Some(Request::Discover {
-            base,
-            draft_profiles,
-        }) = requests.borrow_mut().pop()
-        else {
+        let Some(Request::Discover { base, draft }) = requests.borrow_mut().pop() else {
             panic!("expected a scan request");
         };
         let mut saved = base.config;
         let first_added = saved.profiles.len();
         let merge_started = std::time::Instant::now();
-        assert_eq!(merge_scan(&mut saved, &draft_profiles, &report), 0);
+        assert_eq!(merge_scan(&mut saved, &draft, &report), 0);
         let merge_elapsed = merge_started.elapsed();
-        let added = saved.profiles.split_off(first_added);
+        let added = saved.profiles.len() - first_added;
+        let revision = new_revision.unwrap_or(base.revision);
         let finish_started = std::time::Instant::now();
         state.borrow_mut().game_editor.finish(
             &device,
@@ -301,7 +305,13 @@ fn first_scan_and_rescan_of_thirteen_games_keep_the_profile_editor_and_draft_sta
                 report: report.clone(),
                 added,
                 skipped: 0,
-                latest: new_revision.map(snap),
+                current: Box::new((
+                    Versioned {
+                        revision,
+                        config: saved,
+                    },
+                    snap(revision),
+                )),
             }),
         );
         // Resolve the profile card's conditional layout and accessibility tree after the update.
@@ -376,11 +386,7 @@ fn scanned_game_can_be_edited_with_the_plugin_disabled_and_draft_intact() {
     state.borrow_mut().game_editor.accept(fixture());
     device.invoke_game_action(GameAction::Create);
     device.invoke_game_action(GameAction::Discover);
-    let Some(Request::Discover {
-        base,
-        draft_profiles,
-    }) = requests.borrow_mut().pop()
-    else {
+    let Some(Request::Discover { base, draft }) = requests.borrow_mut().pop() else {
         panic!("expected a background scan request");
     };
     let path = r"D:\Steam\Hunt Showdown\bin\win_x64\HuntGame.exe";
@@ -389,20 +395,25 @@ fn scanned_game_can_be_edited_with_the_plugin_disabled_and_draft_intact() {
         ..Default::default()
     };
     let mut saved = base.config.clone();
-    assert_eq!(merge_scan(&mut saved, &draft_profiles, &report), 0);
-    let added = saved.profiles.split_off(base.config.profiles.len());
-    assert_ne!(added[0].id, draft_profiles[1].id);
+    assert_eq!(merge_scan(&mut saved, &draft, &report), 0);
+    assert_ne!(saved.profiles[1].id, draft.profiles[1].id);
     state.borrow_mut().game_editor.finish(
         &device,
         None,
         Ok(Response::Discover {
             report,
-            added,
+            added: 1,
             skipped: 0,
-            latest: Some(Box::new(snapshot(Some(GameSchedulerStatus {
-                config_revision: 8,
-                ..Default::default()
-            })))),
+            current: Box::new((
+                Versioned {
+                    revision: 8,
+                    config: saved,
+                },
+                Box::new(snapshot(Some(GameSchedulerStatus {
+                    config_revision: 8,
+                    ..Default::default()
+                }))),
+            )),
         }),
     );
     device.set_library_enabled(false);
@@ -503,6 +514,96 @@ fn slint_tabs_live_badge_and_legacy_fallback() {
 }
 
 #[test]
+fn new_windows_entries_refresh_the_list_without_discarding_the_open_draft() {
+    let window = window();
+    let device = window.global::<Device>();
+    let state = Rc::new(RefCell::new(ViewState::default()));
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    let send = |request| {
+        requests.borrow_mut().push(request);
+        true
+    };
+    let queue = requests.clone();
+    bind(&window, &state, move |request| {
+        queue.borrow_mut().push(request);
+        true
+    });
+    let snap = |config_revision| {
+        snapshot(Some(GameSchedulerStatus {
+            config_revision,
+            ..Default::default()
+        }))
+    };
+    let mut value = fixture();
+    state.borrow_mut().update(&window, snap(7));
+    state.borrow_mut().game_editor.finish(
+        &device,
+        None,
+        Ok(Response::Read(value.clone(), Box::new(snap(7)))),
+    );
+    let rows = device.get_game_profiles();
+    device.invoke_game_action(GameAction::ToggleProfile);
+    device.invoke_game_text(GameText::Name, "Unsaved custom name".into());
+    value.revision = 8;
+    let game = candidate(
+        "New Windows game",
+        r"D:\Games\New.exe",
+        GameSource::GameConfigStore,
+    );
+    assert_eq!(
+        merge_discovered_games(&mut value.config, &[], [&game.game]),
+        0
+    );
+    state.borrow_mut().update(&window, snap(8));
+    refresh(&mut state.borrow_mut(), &device, true, send);
+    assert!(matches!(requests.borrow_mut().pop(), Some(Request::Read)));
+    state.borrow_mut().game_editor.finish(
+        &device,
+        None,
+        Ok(Response::Read(value.clone(), Box::new(snap(8)))),
+    );
+    assert!(device.get_game_dirty() && !device.get_game_stale());
+    assert!(device.get_game_profile_expanded());
+    assert_eq!(device.get_game_profile().name, "Unsaved custom name");
+    assert_eq!(device.get_game_index(), 0);
+    assert_eq!(device.get_game_profiles(), rows);
+    assert_eq!(rows.row_count(), 2);
+    device.invoke_game_action(GameAction::Apply);
+    let Some(Request::Apply { base, draft }) = requests.borrow_mut().pop() else {
+        panic!("the reconciled draft must remain writable");
+    };
+    assert_eq!(*base, value);
+    assert_eq!(draft.profiles[1], value.config.profiles[1]);
+}
+
+#[test]
+fn removing_a_saved_game_excludes_it_from_manual_scans_even_before_apply() {
+    let report = ScanResult {
+        candidates: vec![candidate(
+            "Removed game",
+            "d:/GAMES/Removed.EXE",
+            GameSource::Steam,
+        )],
+        ..Default::default()
+    };
+    let mut initial = fixture();
+    initial.config.profiles[0].match_target =
+        GameMatchTarget::FullPath(r"D:\Games\removed.exe".into());
+    let mut editor = Editor::default();
+    editor.accept(initial.clone());
+    editor.remove();
+    assert_eq!(
+        editor.draft.ignored_discoveries,
+        vec![initial.config.profiles[0].match_target.clone()]
+    );
+    for mut saved in [initial.config, editor.draft.clone()] {
+        let original = saved.clone();
+        assert_eq!(merge_scan(&mut saved, &editor.draft, &report), 0);
+        assert_eq!(saved, original);
+    }
+}
+
+#[test]
 fn editor_fetches_on_demand_and_conflict_preserves_draft_until_reload() {
     let window = window();
     let device = window.global::<Device>();
@@ -552,7 +653,7 @@ fn editor_fetches_on_demand_and_conflict_preserves_draft_until_reload() {
     device.invoke_game_action(GameAction::Apply);
     assert!(requests.borrow().is_empty());
     device.invoke_game_action(GameAction::Discard);
-    assert!(matches!(requests.borrow_mut().pop(), Some(Request::Read)));
+    assert!(matches!(requests.borrow_mut().pop(), Some(Request::Reload)));
     assert!(
         device.get_game_policy().enabled,
         "preserve draft until discard read succeeds"
@@ -564,7 +665,7 @@ fn editor_fetches_on_demand_and_conflict_preserves_draft_until_reload() {
     state.borrow_mut().game_editor.finish(
         &device,
         None,
-        Ok(Response::Read(
+        Ok(Response::Reload(
             Versioned {
                 revision: 8,
                 config: fixture().config,
@@ -658,6 +759,34 @@ fn game_editor_mock_ipc() {
     assert!(!device.get_game_dirty());
     let (base, _) = runtime.block_on(read(&second)).unwrap();
     assert_eq!(base.config.profiles[0].name, "WP-G5 scanned game");
+    device.invoke_game_option(GameOption::Delay, 14);
+    let mut discovered = base.config;
+    let extra = candidate(
+        "Another game",
+        r"D:\Games\Extra.exe",
+        GameSource::GameConfigStore,
+    );
+    merge_discovered_games(&mut discovered, &[], [&extra.game]);
+    runtime
+        .block_on(second.replace_game_scheduler_config(base.revision, discovered))
+        .unwrap();
+    device.invoke_game_action(GameAction::Apply);
+    flush();
+    assert!(!device.get_game_dirty() && !device.get_game_stale());
+    assert_eq!(device.get_game_profiles().row_count(), 2);
+    let config = runtime.block_on(client.game_scheduler_config()).unwrap();
+    assert_eq!(config.restore_delay_seconds, 14);
+    assert_eq!(config.profiles[1].name, "Another game");
+    device.invoke_game_select(1);
+    device.invoke_game_action(GameAction::Remove);
+    device.invoke_game_action(GameAction::Apply);
+    flush();
+    let (base, _) = runtime.block_on(read(&second)).unwrap();
+    assert_eq!(base.config.profiles.len(), 1);
+    assert_eq!(
+        base.config.ignored_discoveries,
+        vec![config.profiles[1].match_target.clone()]
+    );
     device.invoke_game_option(GameOption::Delay, 15);
     let mut external = base.config;
     external.restore_delay_seconds = 11;

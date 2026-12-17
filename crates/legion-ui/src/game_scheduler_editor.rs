@@ -1,7 +1,7 @@
 //! The Slint form projects the protocol model; edits mutate only the addressed field.
 use std::{cell::RefCell, rc::Rc};
 
-use legion_app::{ApiError, Client, IpcError, MAX_GAME_CONFIG_BYTES};
+use legion_app::{ApiError, Client, IpcError, game_library::merge_discovered_games};
 use legion_common::{
     CustomPower, DEFAULT_FAN_TABLE, MAX_FAN_LEVEL, MIN_FAN_TABLE, PowerLimit, PowerSetting,
     Snapshot,
@@ -29,13 +29,14 @@ pub(crate) struct Versioned {
 
 pub(crate) enum Request {
     Read,
+    Reload,
     Apply {
         base: Box<Versioned>,
         draft: GameSchedulerConfig,
     },
     Discover {
         base: Box<Versioned>,
-        draft_profiles: Vec<GameProfile>,
+        draft: Box<GameSchedulerConfig>,
     },
     Resume,
     Preview,
@@ -43,12 +44,13 @@ pub(crate) enum Request {
 
 pub(crate) enum Response {
     Read(Versioned, Box<Snapshot>),
+    Reload(Versioned, Box<Snapshot>),
     Applied(Versioned, Box<Snapshot>),
     Discover {
         report: ScanResult,
-        added: Vec<GameProfile>,
+        added: usize,
         skipped: usize,
-        latest: Option<Box<Snapshot>>,
+        current: Box<(Versioned, Box<Snapshot>)>,
     },
     Updated(Box<Snapshot>, &'static str),
 }
@@ -83,141 +85,141 @@ async fn read(client: &Client) -> Result<(Versioned, Box<Snapshot>), IpcError> {
     Err(IpcError::Api(ApiError::AutomationChanged))
 }
 
+fn rebase_draft(
+    base: &Versioned,
+    current: &Versioned,
+    draft: &mut GameSchedulerConfig,
+) -> Result<(), IpcError> {
+    // The Agent only appends discoveries. Any other saved edit requires explicit reload.
+    let changed = || IpcError::Api(ApiError::AutomationChanged);
+    let added = current
+        .config
+        .profiles
+        .strip_prefix(base.config.profiles.as_slice())
+        .ok_or_else(changed)?;
+    let mut expected = base.config.clone();
+    expected.profiles.extend_from_slice(added);
+    if expected != current.config {
+        return Err(changed());
+    }
+    for profile in added {
+        if draft
+            .profiles
+            .iter()
+            .any(|p| p.match_target.same_target(&profile.match_target))
+        {
+            continue;
+        }
+        if draft
+            .profiles
+            .iter()
+            .any(|p| p.id.eq_ignore_ascii_case(&profile.id))
+        {
+            return Err(changed());
+        }
+        draft.profiles.push(profile.clone());
+    }
+    Ok(())
+}
+
+async fn write(
+    client: &Client,
+    revision: u32,
+    config: GameSchedulerConfig,
+) -> Result<(Versioned, Box<Snapshot>), IpcError> {
+    let snapshot = client
+        .replace_game_scheduler_config(revision, config.clone())
+        .await?;
+    let revision = status(&snapshot)
+        .ok_or(IpcError::UnexpectedResponse)?
+        .config_revision;
+    Ok((Versioned { revision, config }, Box::new(snapshot)))
+}
+
 pub(crate) async fn run(client: &Client, request: Request) -> Result<Response, IpcError> {
-    Ok(match request {
-        Request::Read => {
+    match request {
+        Request::Read | Request::Reload => {
             let (value, snapshot) = read(client).await?;
-            Response::Read(value, snapshot)
+            Ok(if matches!(request, Request::Reload) {
+                Response::Reload(value, snapshot)
+            } else {
+                Response::Read(value, snapshot)
+            })
         }
         Request::Apply { base, draft } => {
-            // Revisions are scoped to one Agent instance. Also compare the saved content
-            // so a restart that resets the counter cannot silently replace a different config.
-            if read(client).await?.0 != *base {
-                return Err(IpcError::Api(ApiError::AutomationChanged));
-            }
-            let snapshot = client
-                .replace_game_scheduler_config(base.revision, draft.clone())
-                .await?;
-            let revision = status(&snapshot)
-                .ok_or(IpcError::UnexpectedResponse)?
-                .config_revision;
-            Response::Applied(
-                Versioned {
-                    revision,
-                    config: draft,
-                },
-                Box::new(snapshot),
-            )
-        }
-        Request::Discover {
-            base,
-            draft_profiles,
-        } => {
-            #[cfg(test)]
-            let scan_started = std::time::Instant::now();
-            let report = client.discovery_report().await?;
-            #[cfg(test)]
-            let merge_started = std::time::Instant::now();
-            let mut config = base.config.clone();
-            let first_added = config.profiles.len();
-            let skipped = merge_scan(&mut config, &draft_profiles, &report);
-            let added = config.profiles[first_added..].to_vec();
-            #[cfg(test)]
-            let save_started = std::time::Instant::now();
-            let latest = if added.is_empty() {
-                None
-            } else {
-                if read(client).await?.0 != *base {
-                    return Err(IpcError::Api(ApiError::AutomationChanged));
+            for _ in 0..3 {
+                let (current, _) = read(client).await?;
+                let mut config = draft.clone();
+                rebase_draft(&base, &current, &mut config)?;
+                config.ignored_discoveries.retain(|target| {
+                    !config
+                        .profiles
+                        .iter()
+                        .any(|p| p.match_target.same_target(target))
+                });
+                match write(client, current.revision, config).await {
+                    Err(IpcError::Api(ApiError::AutomationChanged)) => continue,
+                    result => {
+                        return result.map(|(value, snapshot)| Response::Applied(value, snapshot));
+                    }
                 }
-                let snapshot = client
-                    .replace_game_scheduler_config(base.revision, config)
-                    .await?;
-                Some(Box::new(snapshot))
-            };
-            #[cfg(test)]
-            eprintln!(
-                "discovery IPC: {:?}, merge: {:?}, compare and save: {:?}",
-                merge_started - scan_started,
-                save_started - merge_started,
-                save_started.elapsed()
-            );
-            Response::Discover {
-                report,
-                added,
-                skipped,
-                latest,
             }
+            Err(IpcError::Api(ApiError::AutomationChanged))
         }
-        Request::Resume => Response::Updated(
+        Request::Discover { base, draft } => {
+            let report = client.discovery_report().await?;
+            for _ in 0..3 {
+                let (current, snapshot) = read(client).await?;
+                let mut pending = (*draft).clone();
+                rebase_draft(&base, &current, &mut pending)?;
+                let mut config = current.config.clone();
+                let count = config.profiles.len();
+                let skipped = merge_scan(&mut config, &pending, &report);
+                let added = config.profiles.len() - count;
+                let current = if added == 0 {
+                    (current, snapshot)
+                } else {
+                    match write(client, current.revision, config).await {
+                        Err(IpcError::Api(ApiError::AutomationChanged)) => continue,
+                        result => result?,
+                    }
+                };
+                return Ok(Response::Discover {
+                    report,
+                    added,
+                    skipped,
+                    current: Box::new(current),
+                });
+            }
+            Err(IpcError::Api(ApiError::AutomationChanged))
+        }
+        Request::Resume => Ok(Response::Updated(
             Box::new(client.pause_game_scheduler(false).await?),
             "已恢复游戏自动调度。",
-        ),
-        Request::Preview => Response::Updated(
+        )),
+        Request::Preview => Ok(Response::Updated(
             Box::new(client.test_game_popup().await?),
             "已发送弹窗预览。",
-        ),
-    })
+        )),
+    }
 }
 
 fn merge_scan(
     saved: &mut GameSchedulerConfig,
-    draft_profiles: &[GameProfile],
+    draft: &GameSchedulerConfig,
     report: &ScanResult,
 ) -> usize {
-    let mut skipped = 0;
-    let mut added = 0;
-    let mut config_bytes = serde_json::to_vec(saved).map_or(usize::MAX, |bytes| bytes.len());
-    for candidate in &report.candidates {
-        let game = &candidate.game;
-        let target = match &game.full_path {
-            Some(path) => GameMatchTarget::FullPath(path.clone()),
-            None => GameMatchTarget::Executable(game.executable.clone()),
-        };
-        let (full, value) = target_value(&target);
-        if saved.profiles.iter().chain(draft_profiles).any(|profile| {
-            target_value(&profile.match_target).0 == full
-                && profile.match_target.matches(value, full.then_some(value))
-        }) {
-            continue;
-        }
-        if saved.profiles.len() >= MAX_GAME_PROFILES
-            || draft_profiles.len() + added >= MAX_GAME_PROFILES
-        {
-            skipped += 1;
-            continue;
-        }
-        // A full-path match has higher priority. Carry forward any existing process-name policy.
-        let previous = saved
-            .profiles
-            .iter()
-            .find(|profile| profile.match_target.matches(&game.executable, None));
-        let profile = GameProfile {
-            id: next_profile_id(&saved.profiles, draft_profiles),
-            name: game.display_name.clone(),
-            enabled: previous.is_none_or(|profile| profile.enabled),
-            match_target: target,
-            overrides: previous.map_or_else(Default::default, |profile| profile.overrides.clone()),
-        };
-        if profile.validate(&saved.default_profile).is_err() {
-            skipped += 1;
-            continue;
-        }
-        // Appending an entry adds its JSON bytes and, for a nonempty array, one comma.
-        let next_bytes = serde_json::to_vec(&profile).map_or(usize::MAX, |bytes| {
-            config_bytes
-                .saturating_add(bytes.len())
-                .saturating_add(usize::from(!saved.profiles.is_empty()))
+    let games = report
+        .candidates
+        .iter()
+        .map(|candidate| &candidate.game)
+        .filter(|game| {
+            !draft
+                .ignored_discoveries
+                .iter()
+                .any(|target| target.matches(&game.executable, game.full_path.as_deref()))
         });
-        if next_bytes > MAX_GAME_CONFIG_BYTES {
-            skipped += 1;
-            continue;
-        }
-        config_bytes = next_bytes;
-        saved.profiles.push(profile);
-        added += 1;
-    }
-    skipped
+    merge_discovered_games(saved, &draft.profiles, games)
 }
 
 fn next_profile_id(saved: &[GameProfile], draft: &[GameProfile]) -> String {
@@ -257,20 +259,42 @@ impl Editor {
         let base = self.base.as_ref().filter(|_| !self.stale)?;
         Some(Request::Discover {
             base: Box::new(base.clone()),
-            draft_profiles: self.draft.profiles.clone(),
+            draft: Box::new(self.draft.clone()),
         })
     }
 
     fn accept(&mut self, value: Versioned) {
+        self.excluded_text = value.config.excluded_executables.join(", ");
+        self.set_draft(value.config.clone());
+        self.set_base(value);
+    }
+
+    fn set_draft(&mut self, draft: GameSchedulerConfig) {
         let id = self.profile().map(|profile| profile.id.clone());
-        self.draft = value.config.clone();
-        self.excluded_text = self.draft.excluded_executables.join(", ");
+        self.draft = draft;
         let retained = id.and_then(|id| self.draft.profiles.iter().position(|p| p.id == id));
         self.selected = retained.or_else(|| (!self.draft.profiles.is_empty()).then_some(0));
         self.profile_expanded &= retained.is_some();
+    }
+
+    fn set_base(&mut self, value: Versioned) {
         self.attempted = Some(value.revision);
         self.base = Some(value);
         self.stale = false;
+    }
+
+    fn reconcile(&mut self, value: Versioned) -> Result<(), IpcError> {
+        if let Some(base) = &self.base
+            && self.dirty()
+        {
+            let mut draft = self.draft.clone();
+            rebase_draft(base, &value, &mut draft)?;
+            self.set_draft(draft);
+            self.set_base(value);
+        } else {
+            self.accept(value);
+        }
+        Ok(())
     }
 
     pub(crate) fn disconnect(&mut self) {
@@ -292,18 +316,10 @@ impl Editor {
         else {
             return false;
         };
-        let revision = live.config_revision;
-        if self
-            .base
-            .as_ref()
-            .is_some_and(|base| base.revision != revision)
-        {
-            self.stale = true;
-            device.set_game_stale(true);
-        }
-        if device.get_game_busy() || self.dirty() {
+        if device.get_game_busy() {
             return false;
         }
+        let revision = live.config_revision;
         let needs_retry = entered && (self.base.is_none() || self.stale);
         if needs_retry || self.attempted != Some(revision) {
             self.attempted = Some(revision);
@@ -323,16 +339,29 @@ impl Editor {
         let mut snapshot = None;
         match result {
             Ok(Response::Read(value, latest)) => {
+                self.attempted = Some(value.revision);
+                snapshot = Some(latest);
+                let result = self.reconcile(value);
+                self.show_sync_result(device, result);
+            }
+            Ok(Response::Reload(value, latest)) => {
                 self.accept(value);
                 snapshot = Some(latest);
-                message(device, "", false);
+                message(device, "已撤销修改。", false);
             }
             Ok(Response::Applied(value, latest)) => {
-                let pending_profile = self.draft.profiles.len() != value.config.profiles.len();
-                self.excluded_text = self.draft.excluded_executables.join(", ");
-                self.attempted = Some(value.revision);
-                self.base = Some(value);
-                self.stale = false;
+                let mut draft = value.config.clone();
+                for (i, profile) in self.draft.profiles.iter().enumerate() {
+                    if untouched_new_profile(profile) {
+                        draft
+                            .profiles
+                            .insert(i.min(draft.profiles.len()), profile.clone());
+                    }
+                }
+                let pending_profile = draft.profiles.len() != value.config.profiles.len();
+                self.excluded_text = draft.excluded_executables.join(", ");
+                self.set_draft(draft);
+                self.set_base(value);
                 let notice = if pending_profile {
                     "配置已应用。新游戏填写可执行文件后可单独保存。"
                 } else {
@@ -345,31 +374,16 @@ impl Editor {
                 report,
                 added,
                 skipped,
-                latest,
+                current,
             }) => {
                 crate::release_controls::show_scan_details(device, &report);
                 device.set_library_scan_status("".into());
-                let count = added.len();
-                if let Some(latest) = latest
-                    && let Some(live) = status(&latest)
-                    && let Some(base) = &mut self.base
-                {
-                    base.revision = live.config_revision;
-                    base.config.profiles.extend(added.iter().cloned());
-                    self.attempted = Some(base.revision);
-                    self.stale = false;
-                    let new_selection = self.selected.is_none();
-                    self.selected.get_or_insert(self.draft.profiles.len());
-                    self.draft.profiles.extend(added);
-                    self.render_flags(device);
-                    self.render_list(device);
-                    if new_selection {
-                        self.render_profile(device, custom);
-                    }
-                    snapshot = Some(latest);
-                }
+                let (value, latest) = *current;
+                let result = self.reconcile(value);
+                self.show_sync_result(device, result);
+                snapshot = Some(latest);
                 let mut summary = format!(
-                    "扫描到 {} 项，已新增并保存 {count} 项。",
+                    "扫描到 {} 项，已新增并保存 {added} 项。",
                     report.candidates.len()
                 );
                 if !report.pending_paths.is_empty() {
@@ -383,20 +397,27 @@ impl Editor {
                 }
                 device.set_game_scan_message(summary.into());
                 device.set_game_scan_warning(skipped > 0 || report.truncated);
-                return snapshot;
             }
             Ok(Response::Updated(latest, notice)) => {
                 snapshot = Some(latest);
                 message(device, notice, false);
             }
-            Err(IpcError::Api(ApiError::AutomationChanged)) => {
-                self.stale = true;
-                message(device, "配置已在其他窗口更改，当前修改已保留。", true);
+            Err(error @ IpcError::Api(ApiError::AutomationChanged)) => {
+                self.show_sync_result(device, Err(error))
             }
             Err(error) => message(device, &crate::window::command_error(error), true),
         }
         self.render(device, custom);
         snapshot
+    }
+
+    fn show_sync_result(&mut self, device: &Device, result: Result<(), IpcError>) {
+        if result.is_err() {
+            self.stale = true;
+            message(device, "已保存的配置有其他改动，当前修改已保留。", true);
+        } else {
+            message(device, "", false);
+        }
     }
 
     pub(crate) fn render(&self, device: &Device, custom: Option<&CustomPower>) {
@@ -537,7 +558,12 @@ impl Editor {
         self.selected = Some(profiles.len());
         self.profile_expanded = true;
         profiles.push(GameProfile {
-            id: next_profile_id(profiles, &[]),
+            id: next_profile_id(
+                profiles,
+                self.base
+                    .as_ref()
+                    .map_or(&[], |base| base.config.profiles.as_slice()),
+            ),
             name: NEW_GAME_NAME.into(),
             enabled: true,
             match_target: GameMatchTarget::Executable(String::new()),
@@ -552,7 +578,21 @@ impl Editor {
             .take()
             .filter(|&i| i < self.draft.profiles.len())
         {
-            self.draft.profiles.remove(i);
+            let removed = self.draft.profiles.remove(i);
+            if let Some(saved) = self
+                .base
+                .as_ref()
+                .and_then(|base| base.config.profiles.iter().find(|p| p.id == removed.id))
+                && !self
+                    .draft
+                    .ignored_discoveries
+                    .iter()
+                    .any(|target| target.same_target(&saved.match_target))
+            {
+                self.draft
+                    .ignored_discoveries
+                    .push(saved.match_target.clone());
+            }
             self.profile_expanded = false;
             self.selected = self
                 .draft
@@ -982,7 +1022,7 @@ pub(crate) fn bind(
                     draft,
                 }
             }
-            GameAction::Discard if editor.stale || editor.base.is_none() => Request::Read,
+            GameAction::Discard if editor.stale || editor.base.is_none() => Request::Reload,
             GameAction::Discard => {
                 if let Some(base) = editor.base.clone() {
                     editor.accept(base);
