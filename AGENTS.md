@@ -58,7 +58,7 @@ cargo test --workspace
   - `apps/legion-cli` → `LegionCLI.exe`（命令行客户端）
 - **核心分层库（`crates/`）**：`legion-common`、`legion-protocol`、`legion-ipc`、`legion-hal`、`legion-device`、`legion-service`、`legion-app`、`legion-ui`、`legion-plugin`、`legion-plugin-sdk`、`legion-trust`、`legion-update`。
 - **发版与辅助脚本（`scripts/`）**：`build.ps1`、`package.ps1`、`release.ps1`、`collect-notices.ps1`、`generate-manifest.ps1`。
-- **按需查阅文档**：硬件兼容与 quirk 见 `docs/hardware/quirks.md`；Lua 插件 SDK 见 `docs/plugin-sdk/README.md`；桌面 UI 专项规范与踩坑记录见 `crates/legion-ui/AGENTS.md` 与 `docs/ui/pitfalls.md`。
+- **按需查阅文档**：完整索引见 `docs/README.md`；架构与发版见 `docs/architecture/`；硬件兼容与 quirk 见 `docs/hardware/quirks.md`；Lua 插件 SDK 见 `docs/plugin-sdk/README.md`；桌面 UI 专项规范与踩坑记录见 `crates/legion-ui/AGENTS.md` 与 `docs/ui/pitfalls.md`。
 
 ## 5. 核心架构与合规红线
 
