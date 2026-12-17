@@ -133,13 +133,6 @@ pub fn enable_blocker(exe: &Path) -> Option<AgentAutostartBlocker> {
     check_enable(exe).err().map(|(blocker, _)| blocker)
 }
 
-pub fn require_protected_install_dir() -> Result<(), HalError> {
-    let exe =
-        super::app_data::install_agent().map_err(|error| HalError::Backend(error.to_string()))?;
-    let product = exe.parent().ok_or(HalError::Unsupported)?;
-    require_protected_install_path(product, true).map(|_| ())
-}
-
 /// Validate the selected product directory before Setup creates or writes files.
 /// Its parent must already exist; a missing leaf is created with a protected ACL.
 pub fn require_protected_install_path(path: &Path, allow_missing: bool) -> Result<bool, HalError> {
@@ -148,6 +141,7 @@ pub fn require_protected_install_path(path: &Path, allow_missing: bool) -> Resul
     match path.symlink_metadata() {
         Ok(metadata) if metadata.is_dir() => {
             ensure_protected(path, path)?;
+            require_long_install_path(path)?;
             Ok(true)
         }
         Ok(_) => Err(HalError::Conflict),
@@ -157,10 +151,47 @@ pub fn require_protected_install_path(path: &Path, allow_missing: bool) -> Resul
             if !parent.is_dir() {
                 return Err(HalError::Unsupported);
             }
+            require_long_install_path(parent)?;
             Ok(false)
         }
         Err(error) => Err(HalError::Backend(error.to_string())),
     }
+}
+
+fn require_long_install_path(path: &Path) -> Result<(), HalError> {
+    let canonical = path
+        .canonicalize()
+        .map_err(|error| HalError::Backend(error.to_string()))?;
+    let matches = canonical
+        .to_str()
+        .and_then(|value| value.strip_prefix(r"\\?\"))
+        .is_some_and(|value| super::app_data::same_install_dir(Path::new(value), path));
+    if !matches {
+        return Err(HalError::Backend(
+            "installation path must use the physical long directory name".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// An upgrade must not write through a redirected or ordinary-user-writable file
+/// left inside the previously installed product directory.
+pub fn require_protected_install_contents(directory: &Path) -> Result<(), HalError> {
+    use std::os::windows::fs::MetadataExt;
+    let map_io = |error: std::io::Error| HalError::Backend(error.to_string());
+    for entry in directory.read_dir().map_err(map_io)? {
+        let entry = entry.map_err(map_io)?;
+        let info = entry.path().symlink_metadata().map_err(map_io)?;
+        if info.file_attributes() & 0x400 != 0 {
+            return Err(HalError::Conflict);
+        }
+        let path = entry.path();
+        ensure_protected(&path, if info.is_dir() { &path } else { directory })?;
+        if info.is_dir() {
+            require_protected_install_contents(&path)?;
+        }
+    }
+    Ok(())
 }
 
 fn check_enable(exe: &Path) -> Result<(), (AgentAutostartBlocker, HalError)> {
@@ -450,7 +481,12 @@ fn ensure_protected(target: &Path, protected_directory: &Path) -> Result<(), Hal
             // Check the ACL for other ordinary accounts too. A writable ancestor
             // would let another account redirect the elevated task's action.
             let content = path == protected_directory || (path == target && info.is_file());
-            let mut unsafe_rights = GENERIC_ALL | REPLACE.into_iter().fold(0, |a, b| a | b);
+            // The root of a fixed volume cannot itself be renamed or deleted.
+            // Its ACL must still deny changes of ownership and permissions.
+            let mut unsafe_rights = GENERIC_ALL | REPLACE[1] | REPLACE[2];
+            if path.parent().is_some() {
+                unsafe_rights |= REPLACE[0];
+            }
             if info.is_dir() {
                 unsafe_rights |= DELETE_CHILD;
             }

@@ -5,7 +5,7 @@ use std::{
         fs::{MetadataExt, OpenOptionsExt},
         io::AsRawHandle,
     },
-    path::Path,
+    path::{Path, PathBuf},
     ptr::null_mut,
     time::Duration,
 };
@@ -42,10 +42,42 @@ use windows_sys::{
 
 pub async fn run(args: &[String]) -> Result<i32, Box<dyn std::error::Error>> {
     require_same_account_elevation()?;
-    autostart::require_protected_install_dir()?;
+    let existing = app_data::existing_install_dir()?;
+    match args {
+        [command] if command == "check" => {
+            if let Some(path) = &existing {
+                autostart::require_protected_install_path(path, true)?;
+            }
+            return Ok(0);
+        }
+        [command, directory] if matches!(command.as_str(), "check-path" | "prepare-path") => {
+            let (path, present) = check_install_path(directory, existing.as_deref())?;
+            if command == "prepare-path" {
+                if !present {
+                    create_install_directory(&path)?;
+                    return Ok(13);
+                }
+                autostart::require_protected_install_contents(&path)?;
+            }
+            return Ok(0);
+        }
+        _ => {}
+    }
+    // Setup pauses the old task before publishing the selected path. All post-install
+    // and uninstall operations require the registered, protected product directory.
+    let before_install = matches!(
+        args.first().map(String::as_str),
+        Some("pause-task" | "resume-task" | "stop-agent" | "prepare-storage")
+    );
+    match &existing {
+        Some(path) => {
+            autostart::require_protected_install_path(path, before_install)?;
+        }
+        None if !before_install => return Err("no registered Legion Rust installation".into()),
+        None => {}
+    }
     let agent = app_data::install_agent()?;
     match args {
-        [command] if command == "check" => {}
         [command] if command == "check-uninstall" => {
             if lenovo_startup::has_pending_recovery()? {
                 return Ok(12);
@@ -84,6 +116,34 @@ pub async fn run(args: &[String]) -> Result<i32, Box<dyn std::error::Error>> {
         _ => return Err("unknown setup operation".into()),
     }
     Ok(0)
+}
+
+fn check_install_path(
+    directory: &str,
+    existing: Option<&Path>,
+) -> Result<(PathBuf, bool), Box<dyn std::error::Error>> {
+    let path = app_data::parse_install_dir(directory)?;
+    if existing.is_some_and(|registered| !app_data::same_install_dir(&path, registered)) {
+        return Err("upgrades must use the existing installation directory".into());
+    }
+    let present = autostart::require_protected_install_path(&path, true)?;
+    if present && existing.is_none() && fs::read_dir(&path)?.next().transpose()?.is_some() {
+        return Err("a new installation requires an empty product directory".into());
+    }
+    Ok((path, present))
+}
+
+fn create_install_directory(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    // SYSTEM and Administrators may modify Setup's files. Ordinary users can launch them.
+    let descriptor = SecurityDescriptor::new(w!(
+        "O:BAG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)"
+    ))?;
+    descriptor.create_directory(path)?;
+    if let Err(error) = autostart::require_protected_install_path(path, false) {
+        let _ = fs::remove_dir(path);
+        return Err(error.into());
+    }
+    Ok(())
 }
 
 fn installed_agent_pid(path: &Path) -> io::Result<Option<u32>> {
@@ -172,40 +232,55 @@ fn remove_plain_directory(path: &Path) -> io::Result<()> {
     fs::remove_dir_all(path)
 }
 
+struct SecurityDescriptor(*mut core::ffi::c_void);
+
+impl Drop for SecurityDescriptor {
+    fn drop(&mut self) {
+        unsafe { LocalFree(self.0) };
+    }
+}
+
+impl SecurityDescriptor {
+    fn new(sddl: *const u16) -> io::Result<Self> {
+        let mut descriptor = null_mut();
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl,
+                SDDL_REVISION_1,
+                &mut descriptor,
+                null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(descriptor))
+    }
+
+    fn create_directory(&self, path: &Path) -> io::Result<()> {
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.0,
+            bInheritHandle: 0,
+        };
+        if unsafe { CreateDirectoryW(wide(path.as_os_str()).as_ptr(), &attributes) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
 fn prepare_storage(path: &Path) -> io::Result<()> {
     for ancestor in path.ancestors().skip(1).filter(|path| path.has_root()) {
         if ancestor.symlink_metadata()?.file_attributes() & 0x400 != 0 {
             return Err(io::Error::other("redirected ProgramData directory"));
         }
     }
-    let mut descriptor = null_mut();
-    let converted = unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            w!("O:BAG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"),
-            SDDL_REVISION_1,
-            &mut descriptor,
-            null_mut(),
-        )
+    let descriptor = SecurityDescriptor::new(w!("O:BAG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"))?;
+    let error = match descriptor.create_directory(path) {
+        Ok(()) => return Ok(()),
+        Err(error) => error,
     };
-    if converted == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    struct Descriptor(*mut core::ffi::c_void);
-    impl Drop for Descriptor {
-        fn drop(&mut self) {
-            unsafe { LocalFree(self.0) };
-        }
-    }
-    let descriptor = Descriptor(descriptor);
-    let attributes = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: descriptor.0,
-        bInheritHandle: 0,
-    };
-    if unsafe { CreateDirectoryW(wide(path.as_os_str()).as_ptr(), &attributes) } != 0 {
-        return Ok(());
-    }
-    let error = io::Error::last_os_error();
     if error.kind() != io::ErrorKind::AlreadyExists {
         return Err(error);
     }

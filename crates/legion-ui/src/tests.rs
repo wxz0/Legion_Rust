@@ -793,7 +793,7 @@ fn agent_autostart_blocker_disables_only_enabling_autostart() {
     assert!(
         device
             .get_agent_autostart_blocker()
-            .contains("Program Files")
+            .contains("已安装的 Legion Rust")
     );
     settings.agent_autostart = Some(true);
     update(&settings);

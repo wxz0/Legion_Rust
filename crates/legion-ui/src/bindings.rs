@@ -390,7 +390,7 @@ impl ViewState {
             device.set_agent_autostart_blocker(
                 match host.and_then(|settings| settings.agent_autostart_blocker) {
                     Some(AgentAutostartBlocker::NotInstalled) => {
-                        "仅安装版支持开机自启，请运行 Program Files 下的安装程序。"
+                        "仅安装版支持开机自启，请从已安装的 Legion Rust 启动。"
                     }
                     Some(AgentAutostartBlocker::UnsafeInstall) => {
                         "安装目录权限异常，无法开启开机自启。"

@@ -6,14 +6,14 @@ AppId={{9a594707-a53b-4cf9-8f8d-e76e5d018ccc}
 AppName=Legion Rust
 AppVersion={#ProductVersion}
 AppPublisher=Legion Rust
-DefaultDirName={commonpf64}\LegionRust
+DefaultDirName={code:DefaultInstallDirectory}
 DefaultGroupName=Legion Rust
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
-DisableDirPage=yes
+DisableDirPage=auto
 DisableProgramGroupPage=yes
-UsePreviousAppDir=no
+UsePreviousAppDir=yes
 UninstallDisplayIcon={app}\LegionUI.exe
 OutputBaseFilename=Legion-Setup
 CloseApplications=yes
@@ -45,17 +45,31 @@ Source: "{#RepoRoot}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 [Icons]
 Name: "{group}\Legion Rust"; Filename: "{app}\LegionUI.exe"; WorkingDir: "{app}"
 
+[Registry]
+Root: HKLM64; Subkey: "SOFTWARE\LegionRust\Installation"; ValueType: string; ValueName: "Path"; ValueData: "{app}"; Flags: uninsdeletevalue uninsdeletekeyifempty
+
+[UninstallDelete]
+Type: dirifempty; Name: "{app}"
+
 [Code]
 const
   LenovoStartupRecoveryPending = 12;
+  InstallDirectoryCreated = 13;
 var
   StagedCLI: String;
+  CreatedDirectory: String;
   ExistingTask: Boolean;
   LogonEnabled: Boolean;
   TaskPaused: Boolean;
   Installed: Boolean;
   CleanUser: Boolean;
   LenovoStartupChoice: Integer;
+
+function DefaultInstallDirectory(Param: String): String;
+begin
+  if not RegQueryStringValue(HKLM64, 'SOFTWARE\LegionRust\Installation', 'Path', Result) then
+    Result := ExpandConstant('{commonpf64}\LegionRust');
+end;
 
 function RunHelper(FileName, Parameters: String; var ExitCode: Integer): Boolean;
 begin
@@ -80,13 +94,31 @@ begin
            '详情请查看安装日志：' + ExpandConstant('{log}'), mbError, MB_OK);
 end;
 
+function InstallPathError(): String;
+begin
+  Result := '首次安装请选择独立、空白且受保护的本地安装目录，父目录必须已存在。' + #13#10 +
+    '升级时需使用原安装位置。详情请查看安装日志：' + ExpandConstant('{log}');
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+var
+  Code: Integer;
+begin
+  Result := True;
+  if CurPageID = wpSelectDir then begin
+    Result := RunHelper(StagedCLI, 'check-path ' + AddQuotes(WizardDirValue), Code) and (Code = 0);
+    if not Result then
+      MsgBox(InstallPathError(), mbError, MB_OK);
+  end;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Code: Integer;
 begin
   Result := '';
-  if CompareText(WizardDirValue, ExpandConstant('{commonpf64}\LegionRust')) <> 0 then begin
-    Result := '请将 Legion Rust 安装到 Program Files 下的固定目录。';
+  if not RunHelper(StagedCLI, 'check-path ' + AddQuotes(WizardDirValue), Code) or (Code <> 0) then begin
+    Result := InstallPathError();
     Exit;
   end;
   if not TaskPaused then begin
@@ -102,8 +134,17 @@ begin
     Result := 'LegionAgent 仍在运行。请从系统托盘退出，或使用 LegionCLI shutdown 命令关闭后重试。';
     Exit;
   end;
-  if not RunHelper(StagedCLI, 'prepare-storage', Code) or (Code <> 0) then
+  if not RunHelper(StagedCLI, 'prepare-storage', Code) or (Code <> 0) then begin
     Result := '无法准备 Legion Rust 受保护的数据存储目录。';
+    Exit;
+  end;
+  if not RunHelper(StagedCLI, 'prepare-path ' + AddQuotes(WizardDirValue), Code) or
+     ((Code <> 0) and (Code <> InstallDirectoryCreated)) then begin
+    Result := InstallPathError();
+    Exit;
+  end;
+  if Code = InstallDirectoryCreated then
+    CreatedDirectory := WizardDirValue;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
@@ -131,6 +172,8 @@ var
 begin
   if TaskPaused and not Installed then
     RunHelper(StagedCLI, 'resume-task', Code);
+  if not Installed and (CreatedDirectory <> '') then
+    RemoveDir(CreatedDirectory);
 end;
 
 function InitializeUninstall(): Boolean;
