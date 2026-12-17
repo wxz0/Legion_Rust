@@ -176,10 +176,86 @@ begin
     RemoveDir(CreatedDirectory);
 end;
 
+function SelectUninstallOptions(RecoveryPending: Boolean): Boolean;
+var
+  Options: TSetupForm;
+  Intro, DataHint, RecoveryHint: TNewStaticText;
+  KeepData, RestoreStartup: TNewCheckBox;
+  ConfirmButton, CancelButton: TNewButton;
+begin
+  Options := CreateCustomForm(440, 244, False, False);
+  try
+    Options.Caption := '卸载 Legion Rust';
+    Options.BorderStyle := bsDialog;
+    Options.Position := poScreenCenter;
+
+    Intro := TNewStaticText.Create(Options);
+    Intro.Parent := Options;
+    Intro.SetBounds(ScaleX(16), ScaleY(16), ScaleX(408), ScaleY(24));
+    Intro.Caption := '请选择卸载时需要保留或恢复的内容。';
+
+    KeepData := TNewCheckBox.Create(Options);
+    KeepData.Parent := Options;
+    KeepData.SetBounds(ScaleX(16), ScaleY(49), ScaleX(408), ScaleY(22));
+    KeepData.Caption := '保留个人配置（推荐）';
+    KeepData.Checked := True;
+
+    DataHint := TNewStaticText.Create(Options);
+    DataHint.Parent := Options;
+    DataHint.AutoSize := False;
+    DataHint.WordWrap := True;
+    DataHint.SetBounds(ScaleX(36), ScaleY(76), ScaleX(388), ScaleY(52));
+    DataHint.Caption := '保留当前账户的设置、自动化、游戏调度和插件，重新安装后自动读取。取消勾选将删除这些数据。插件安全审批需要重新授权。';
+
+    RestoreStartup := TNewCheckBox.Create(Options);
+    RestoreStartup.Parent := Options;
+    RestoreStartup.SetBounds(ScaleX(16), ScaleY(132), ScaleX(408), ScaleY(22));
+    RestoreStartup.Caption := '恢复已禁用的联想启动项（推荐）';
+    RestoreStartup.Checked := RecoveryPending;
+    RestoreStartup.Enabled := RecoveryPending;
+
+    RecoveryHint := TNewStaticText.Create(Options);
+    RecoveryHint.Parent := Options;
+    RecoveryHint.AutoSize := False;
+    RecoveryHint.WordWrap := True;
+    RecoveryHint.SetBounds(ScaleX(36), ScaleY(159), ScaleX(388), ScaleY(42));
+    if RecoveryPending then
+      RecoveryHint.Caption := '恢复联想启动项原始状态。取消勾选将维持当前状态，并保留恢复记录。'
+    else
+      RecoveryHint.Caption := '当前没有需要恢复的联想启动项。';
+
+    ConfirmButton := TNewButton.Create(Options);
+    ConfirmButton.Parent := Options;
+    ConfirmButton.SetBounds(ScaleX(248), ScaleY(207), ScaleX(84), ScaleY(27));
+    ConfirmButton.Caption := '卸载';
+    ConfirmButton.ModalResult := mrOk;
+    ConfirmButton.Default := True;
+
+    CancelButton := TNewButton.Create(Options);
+    CancelButton.Parent := Options;
+    CancelButton.SetBounds(ScaleX(340), ScaleY(207), ScaleX(84), ScaleY(27));
+    CancelButton.Caption := '取消';
+    CancelButton.ModalResult := mrCancel;
+    CancelButton.Cancel := True;
+
+    Result := Options.ShowModal() = mrOk;
+    if Result then begin
+      CleanUser := not KeepData.Checked;
+      if RecoveryPending then begin
+        if RestoreStartup.Checked then
+          LenovoStartupChoice := IDYES
+        else
+          LenovoStartupChoice := IDNO;
+      end;
+    end;
+  finally
+    Options.Free();
+  end;
+end;
+
 function InitializeUninstall(): Boolean;
 var
   Code: Integer;
-  DataChoice: Integer;
   Helper: String;
 begin
   Helper := ExpandConstant('{app}\LegionCLI.exe');
@@ -189,27 +265,13 @@ begin
     MsgBox('无法验证联想开机自启设置。请使用原安装账户卸载，详情请查看卸载日志。', mbError, MB_OK);
     Exit;
   end;
-  if Code = LenovoStartupRecoveryPending then begin
-    if UninstallSilent then begin
-      Log('Lenovo startup recovery is pending. Run the interactive uninstaller to choose a recovery action.');
-      Exit;
-    end;
-    LenovoStartupChoice := TaskDialogMsgBox('联想开机自启设置',
-      'Legion Rust 保存了联想启动项的恢复记录。请选择卸载时如何处理这些设置。',
-      mbConfirmation, MB_YESNOCANCEL, ['恢复原始状态并卸载（推荐）',
-       '保持当前状态并卸载' + #10 + '保留恢复记录，重新安装后仍可恢复。',
-       '取消卸载'], 0);
-    if (LenovoStartupChoice <> IDYES) and (LenovoStartupChoice <> IDNO) then
-      Exit;
+  if UninstallSilent and (Code = LenovoStartupRecoveryPending) then begin
+    Log('Lenovo startup recovery is pending. Run the interactive uninstaller to choose a recovery action.');
+    Exit;
   end;
-  if not UninstallSilent then begin
-    DataChoice := TaskDialogMsgBox('个人配置',
-      '请选择是否保留当前用户的 Legion Rust 设置、游戏配置和插件。',
-      mbConfirmation, MB_YESNOCANCEL, ['保留个人配置（推荐）', '删除个人配置', '取消卸载'], 0);
-    if (DataChoice <> IDYES) and (DataChoice <> IDNO) then
+  if not UninstallSilent then
+    if not SelectUninstallOptions(Code = LenovoStartupRecoveryPending) then
       Exit;
-    CleanUser := DataChoice = IDNO;
-  end;
   if not RunHelper(Helper, 'pause-task', Code) or ((Code <> 0) and (Code <> 10) and (Code <> 11)) then begin
     MsgBox('无法禁用 Legion Rust 启动任务。', mbError, MB_OK);
     Exit;

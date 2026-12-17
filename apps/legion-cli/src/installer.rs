@@ -201,9 +201,12 @@ fn clean_user(delete: bool) -> io::Result<()> {
             return Err(io::Error::from_raw_os_error(result as i32));
         }
     }
-    let root = app_data::product_data()?;
+    clean_user_files(&app_data::product_data()?, delete)
+}
+
+fn clean_user_files(root: &Path, delete: bool) -> io::Result<()> {
     if delete {
-        remove_plain_directory(&root)?;
+        remove_plain_directory(root)?;
     } else {
         remove_plain_directory(&root.join("updates"))?;
         remove_plain_directory(&root.join("plugins").join("tmp"))?;
@@ -320,4 +323,55 @@ fn prepare_storage(path: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn personal_configuration_can_survive_uninstall_or_be_deleted() -> io::Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "legion-install-config-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        fs::create_dir(&root)?;
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let personal = [
+            "automation.toml",
+            "game_scheduler.toml",
+            "plugins/settings/demo.toml",
+            "plugins/installed/demo/manifest.json",
+        ];
+        let temporary = ["updates/staged.exe", "plugins/tmp/download"];
+        for name in personal.into_iter().chain(temporary) {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, name)?;
+        }
+
+        clean_user_files(&root, false)?;
+        clean_user_files(&root, false)?;
+        for name in personal {
+            assert_eq!(fs::read_to_string(root.join(name))?, name);
+        }
+        for name in temporary {
+            assert!(!root.join(name).exists());
+        }
+
+        clean_user_files(&root, true)?;
+        clean_user_files(&root, true)?;
+        assert!(!root.exists());
+        Ok(())
+    }
 }

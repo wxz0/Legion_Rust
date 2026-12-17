@@ -75,5 +75,10 @@ cargo run -p legion-cli -- --mock battery-conservation on
 
 ### 管理员自启与安装路径安全校验
 - 「后台 Agent 管理员自启」管理计划任务 `\LegionRust\LegionAgent`，与「登录时打开控制界面」相互独立。
-- 为防止以最高权限运行可被普通用户替换的开发构建，仅当 `LegionAgent.exe` 安装在 `%ProgramFiles%\LegionRust\` 且目录 ACL 权限检查通过时才允许启用自启；开发目录运行会提示原因并禁用按钮。
-- 如需手工安装验证：在管理员 PowerShell 中创建 `%ProgramFiles%\LegionRust`（保留默认系统目录权限），从同一构建复制 `LegionAgent.exe` 与 `LegionUI.exe`，先退出开发版 Agent，再以管理员身份启动安装版 Agent，最后普通权限打开安装版 `LegionUI.exe --settings` 启用自启。
+- 安装向导默认使用 `%ProgramFiles%\LegionRust\`，首次安装也可以选择固定本地磁盘上的独立安全目录，例如 `D:\LegionRust`。自定义目录的父目录必须已存在，所有路径都需要通过权限、所有者和重解析点校验。
+- 安装路径写入 `HKLM\SOFTWARE\LegionRust\Installation`。后台 Agent、自启任务、自动更新和卸载均使用该路径；升级沿用已安装位置。开发目录运行会提示原因并禁用管理员自启按钮。
+
+### 个人配置与卸载
+- 主题、预设和更新偏好等保存在 `HKCU\Software\LegionRust`，自动化、游戏调度、插件与其他文件数据位于 `%LOCALAPPDATA%\LegionRust`。
+- 卸载向导默认保留当前账户的个人配置，重新安装时自动读取；取消勾选对应选项会删除该账户的注册表配置和个人文件。两种模式均清理更新缓存、插件临时目录和管理员保护的本地插件审批记录，插件需重新授权。
+- 如有联想启动项恢复记录，卸载时默认恢复原始启动状态；取消勾选恢复选项会保留当前状态及恢复记录，重新安装后仍可处理。
