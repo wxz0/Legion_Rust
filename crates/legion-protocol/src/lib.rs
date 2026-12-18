@@ -28,7 +28,41 @@ pub fn supports_rule(
     })
 }
 
-pub fn adapt_state(
+pub fn supports_rule_with_overclock(
+    rule: &AutomationRule,
+    godmode_v2: bool,
+    power_settings: bool,
+    display_controls: bool,
+    peripheral_locks: bool,
+    overclock_controls: bool,
+) -> bool {
+    rule.actions.iter().all(|action| match action {
+        legion_common::ControlAction::Device {
+            command:
+                AdvancedAction::SetCpuOverclock { .. }
+                | AdvancedAction::SetCpuOcParam { .. }
+                | AdvancedAction::ApplyCpuOcDefaults
+                | AdvancedAction::ResetCpuOverclock
+                | AdvancedAction::SetGpuOverclock { .. }
+                | AdvancedAction::SetGpuOcOffsets { .. }
+                | AdvancedAction::ApplyGpuOcDefaults
+                | AdvancedAction::ResetGpuOverclock,
+        } => overclock_controls,
+        legion_common::ControlAction::Device { command } if command.is_peripheral_lock() => {
+            peripheral_locks
+        }
+        legion_common::ControlAction::Device { command } if command.is_display_extension() => {
+            display_controls
+        }
+        legion_common::ControlAction::Device { command } if command.is_power_setting() => {
+            power_settings
+        }
+        legion_common::ControlAction::Device { command } => godmode_v2 || command.is_legacy(),
+        _ => true,
+    })
+}
+
+pub fn adapt_state_legacy(
     mut state: Snapshot,
     godmode_v2: bool,
     power_settings: bool,
@@ -53,16 +87,70 @@ pub fn adapt_state(
     }
     if let Some(extensions) = &mut state.extensions {
         extensions.automation.retain(|rule| {
-            supports_rule(
+            supports_rule_with_overclock(
                 rule,
                 godmode_v2,
                 power_settings,
                 display_controls,
                 peripheral_locks,
+                true,
             )
         });
     }
     state
+}
+
+/// Adapts a snapshot to the capabilities advertised by a client.
+pub fn adapt_state(
+    mut state: Snapshot,
+    godmode_v2: bool,
+    power_settings: bool,
+    display_controls: bool,
+    peripheral_locks: bool,
+    overclock_controls: bool,
+) -> Snapshot {
+    state = adapt_state_legacy(
+        state,
+        godmode_v2,
+        power_settings,
+        display_controls,
+        peripheral_locks,
+    );
+    if let Some(extensions) = &mut state.extensions {
+        extensions.automation.retain(|rule| {
+            supports_rule_with_overclock(
+                rule,
+                godmode_v2,
+                power_settings,
+                display_controls,
+                peripheral_locks,
+                overclock_controls,
+            )
+        });
+    }
+    if !overclock_controls {
+        state.advanced.cpu_oc = None;
+        state.advanced.gpu_oc = None;
+    }
+    state
+}
+
+pub fn adapt_state_with_overclock(
+    state: Snapshot,
+    godmode_v2: bool,
+    power_settings: bool,
+    display_controls: bool,
+    peripheral_locks: bool,
+    overclock_controls: bool,
+) -> Snapshot {
+    adapt_state(
+        state,
+        godmode_v2,
+        power_settings,
+        display_controls,
+        peripheral_locks,
+        overclock_controls,
+    )
 }
 
 pub const VERSION: u16 = 1;
@@ -83,6 +171,9 @@ pub struct Request {
     pub display_controls: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub peripheral_locks: bool,
+    /// Opt in to CPU/GPU overclock controls and their optional state blocks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overclock_controls: bool,
     /// Opt in to Steam candidates in game scheduler discovery replies.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub include_steam: bool,
@@ -375,17 +466,37 @@ mod tests {
             extensions: None,
         };
         assert_eq!(
-            adapt_state(state.clone(), true, true, false, false)
+            adapt_state(state.clone(), true, true, false, false, true)
                 .advanced
                 .graphics,
             Some(legion_common::GraphicsMode::Hybrid)
         );
         assert_eq!(
-            adapt_state(state, true, true, true, false)
+            adapt_state(state, true, true, true, false, true)
                 .advanced
                 .graphics,
             Some(legion_common::GraphicsMode::HybridAuto)
         );
+    }
+
+    #[test]
+    fn overclock_state_requires_an_explicit_client_opt_in() {
+        let mut state = Snapshot {
+            mock: true,
+            advanced: Default::default(),
+            ..serde_json::from_value(serde_json::json!({"mock":true})).unwrap()
+        };
+        state.advanced.cpu_oc = Some(Default::default());
+        state.advanced.gpu_oc = Some(Default::default());
+        assert!(
+            adapt_state_with_overclock(state.clone(), true, true, true, true, false)
+                .advanced
+                .cpu_oc
+                .is_none()
+        );
+        let adapted = adapt_state_with_overclock(state, true, true, true, true, true);
+        assert!(adapted.advanced.cpu_oc.is_some());
+        assert!(adapted.advanced.gpu_oc.is_some());
     }
 
     #[test]
@@ -420,18 +531,18 @@ mod tests {
             }),
         };
         state.advanced.always_on_usb = Some(AlwaysOnUsbMode::Off);
-        let wp1 = adapt_state(state.clone(), true, false, false, false);
+        let wp1 = adapt_state(state.clone(), true, false, false, false, true);
         assert_eq!(wp1.advanced.always_on_usb, Some(AlwaysOnUsbMode::Off));
         assert_eq!(wp1.extensions.unwrap().automation.len(), 1);
         assert!(
-            adapt_state(state.clone(), false, false, false, false)
+            adapt_state(state.clone(), false, false, false, false, true)
                 .extensions
                 .unwrap()
                 .automation
                 .is_empty()
         );
         assert_eq!(
-            adapt_state(state, true, true, false, false)
+            adapt_state(state, true, true, false, false, true)
                 .extensions
                 .unwrap()
                 .automation
@@ -576,6 +687,7 @@ mod game_scheduler_compatibility {
                 power_settings: true,
                 display_controls: true,
                 peripheral_locks: true,
+                overclock_controls: true,
                 include_steam: false,
                 lifecycle: false,
                 plugin_game_discovery: false,
@@ -665,7 +777,7 @@ mod game_scheduler_compatibility {
                 enabled: true, paused: true, ..Default::default()
             }), ..Default::default() },
         })).unwrap();
-        let snapshot = adapt_state(snapshot, false, false, false, false);
+        let snapshot = adapt_state(snapshot, false, false, false, false, false);
         let wire = serde_json::to_value(Response {
             version: VERSION,
             id: 5,
@@ -727,6 +839,7 @@ fn overlay_methods_round_trip_in_v1_and_old_extensions_ignore_overlay() {
             power_settings: false,
             display_controls: false,
             peripheral_locks: false,
+            overclock_controls: false,
             include_steam: false,
             lifecycle: false,
             plugin_game_discovery: false,
@@ -781,6 +894,7 @@ fn plugin_ui_action_and_snapshot_extensions_round_trip_in_v1() {
         power_settings: true,
         display_controls: true,
         peripheral_locks: true,
+        overclock_controls: true,
         include_steam: false,
         lifecycle: true,
         plugin_game_discovery: false,

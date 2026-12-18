@@ -5,7 +5,7 @@ import { Action } from "controls.slint";
 export global Navigation {
 public pure function page-name(page: Page) -> string {
     return page == Page.dashboard ? "性能总览"
-        : page == Page.performance ? "自定义模式"
+        : page == Page.performance ? "性能调优"
         : page == Page.gpu ? "显卡与显示"
         : page == Page.battery ? "电池与电源"
         : page == Page.keyboard ? "键盘与外设"
@@ -75,7 +75,7 @@ export component Sidebar inherits Rectangle {
         Rectangle { height: 1px; background: Theme.border; }
         Rectangle { height: 8px; }
         overview := Nav { page: Page.dashboard; symbol: "\u{E9D9}"; icon-only: root.collapsed; }
-        performance := Nav { page: Page.performance; symbol: "\u{E9E9}"; icon-only: root.collapsed; visible: Device.custom-mode; }
+        performance := Nav { page: Page.performance; symbol: "\u{E9E9}"; icon-only: root.collapsed; visible: Device.performance-visible; }
         gpu := Nav { page: Page.gpu; symbol: "\u{E7F4}"; icon-only: root.collapsed; visible: Device.display-visible; }
         battery := Nav { page: Page.battery; symbol: "\u{E8BE}"; icon-only: root.collapsed; visible: Device.battery-visible; }
         keyboard := Nav { page: Page.keyboard; symbol: "\u{E765}"; icon-only: root.collapsed; visible: Device.keyboard-visible; }

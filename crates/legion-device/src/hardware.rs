@@ -544,6 +544,14 @@ impl Hardware for WindowsHardware {
             AdvancedAction::ActivateCustomMode | AdvancedAction::PowerLimit { .. } => {
                 Feature::CustomPower
             }
+            AdvancedAction::SetCpuOverclock { .. }
+            | AdvancedAction::SetCpuOcParam { .. }
+            | AdvancedAction::ApplyCpuOcDefaults
+            | AdvancedAction::ResetCpuOverclock
+            | AdvancedAction::SetGpuOverclock { .. }
+            | AdvancedAction::SetGpuOcOffsets { .. }
+            | AdvancedAction::ApplyGpuOcDefaults
+            | AdvancedAction::ResetGpuOverclock => Feature::CustomPower,
             AdvancedAction::FanFullSpeed { .. }
             | AdvancedAction::FanTable { .. }
             | AdvancedAction::ResetFanTable => Feature::CustomFanCurve,
@@ -731,6 +739,14 @@ impl Hardware for WindowsHardware {
                 self.snapshot.performance_mode = self.wmi.performance().await.ok().flatten();
                 result
             }
+            AdvancedAction::SetCpuOverclock { .. }
+            | AdvancedAction::SetCpuOcParam { .. }
+            | AdvancedAction::ApplyCpuOcDefaults
+            | AdvancedAction::ResetCpuOverclock
+            | AdvancedAction::SetGpuOverclock { .. }
+            | AdvancedAction::SetGpuOcOffsets { .. }
+            | AdvancedAction::ApplyGpuOcDefaults
+            | AdvancedAction::ResetGpuOverclock => Err(HalError::Unsupported),
             action @ (AdvancedAction::KeyboardColor { .. }
             | AdvancedAction::KeyboardZones { .. }) => {
                 if self.snapshot.advanced.keyboard != Some(KeyboardKind::FourZone) {

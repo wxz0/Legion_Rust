@@ -55,7 +55,15 @@ impl ManualOverrideEvent {
                     | AdvancedAction::PowerLimit { .. }
                     | AdvancedAction::FanTable { .. }
                     | AdvancedAction::FanFullSpeed { .. }
-                    | AdvancedAction::ResetFanTable,
+                    | AdvancedAction::ResetFanTable
+                    | AdvancedAction::SetCpuOverclock { .. }
+                    | AdvancedAction::SetCpuOcParam { .. }
+                    | AdvancedAction::ApplyCpuOcDefaults
+                    | AdvancedAction::ResetCpuOverclock
+                    | AdvancedAction::SetGpuOverclock { .. }
+                    | AdvancedAction::SetGpuOcOffsets { .. }
+                    | AdvancedAction::ApplyGpuOcDefaults
+                    | AdvancedAction::ResetGpuOverclock,
             } => Some(Self::ThermalMode),
             ControlAction::Device { command, .. } => match command {
                 AdvancedAction::FnLock { .. } => Some(Self::PeripheralLock(PeripheralLock::Fn)),

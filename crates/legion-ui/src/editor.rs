@@ -375,6 +375,20 @@ fn action_label(action: &ControlAction) -> SharedString {
             AdvancedAction::FanFullSpeed { enabled: false } => "关闭风扇全速".into(),
             AdvancedAction::FanTable { .. } => "应用风扇曲线".into(),
             AdvancedAction::ResetFanTable => "恢复默认风扇曲线".into(),
+            AdvancedAction::SetCpuOverclock { enabled: true } => "开启 CPU 超频".into(),
+            AdvancedAction::SetCpuOverclock { enabled: false } => "关闭 CPU 超频".into(),
+            AdvancedAction::SetCpuOcParam { tune_id, value } => {
+                format!("CPU 超频参数 {tune_id:#X} = {value}").into()
+            }
+            AdvancedAction::ApplyCpuOcDefaults => "应用 CPU 官方默认".into(),
+            AdvancedAction::ResetCpuOverclock => "恢复 CPU 出厂默认".into(),
+            AdvancedAction::SetGpuOverclock { enabled: true } => "开启 GPU 超频".into(),
+            AdvancedAction::SetGpuOverclock { enabled: false } => "关闭 GPU 超频".into(),
+            AdvancedAction::SetGpuOcOffsets { core_mhz, mem_mhz } => {
+                format!("应用 GPU 偏移 {core_mhz:+} / {mem_mhz:+} MHz").into()
+            }
+            AdvancedAction::ApplyGpuOcDefaults => "应用 GPU 官方默认".into(),
+            AdvancedAction::ResetGpuOverclock => "归零 GPU 超频".into(),
             AdvancedAction::KeyboardColor { color } => format!(
                 "键盘颜色 #{:02X}{:02X}{:02X}",
                 color.red, color.green, color.blue

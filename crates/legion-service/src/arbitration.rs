@@ -72,7 +72,15 @@ impl From<&ControlAction> for Resource {
                 | AdvancedAction::PowerLimit { .. }
                 | AdvancedAction::FanFullSpeed { .. }
                 | AdvancedAction::FanTable { .. }
-                | AdvancedAction::ResetFanTable => Self::Performance,
+                | AdvancedAction::ResetFanTable
+                | AdvancedAction::SetCpuOverclock { .. }
+                | AdvancedAction::SetCpuOcParam { .. }
+                | AdvancedAction::ApplyCpuOcDefaults
+                | AdvancedAction::ResetCpuOverclock
+                | AdvancedAction::SetGpuOverclock { .. }
+                | AdvancedAction::SetGpuOcOffsets { .. }
+                | AdvancedAction::ApplyGpuOcDefaults
+                | AdvancedAction::ResetGpuOverclock => Self::Performance,
                 AdvancedAction::KeyboardColor { .. }
                 | AdvancedAction::KeyboardZones { .. }
                 | AdvancedAction::KeyboardBrightness { .. } => Self::Keyboard,

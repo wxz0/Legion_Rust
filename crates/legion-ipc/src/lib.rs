@@ -113,6 +113,7 @@ async fn serve_connection(pipe: NamedPipeServer, handler: &impl Handler) -> Resu
     let power_settings = request.power_settings;
     let display_controls = request.display_controls;
     let peripheral_locks = request.peripheral_locks;
+    let overclock_controls = request.overclock_controls;
     let result =
         if request.version == VERSION && matches!(request.call, Call::GameSchedulerDiscoverGames) {
             handler
@@ -146,6 +147,7 @@ async fn serve_connection(pipe: NamedPipeServer, handler: &impl Handler) -> Resu
             power_settings,
             display_controls,
             peripheral_locks,
+            overclock_controls,
         ))),
         Ok(outcome) => outcome,
         Err(error) => Outcome::Error(error),
@@ -179,7 +181,7 @@ async fn serve_connection(pipe: NamedPipeServer, handler: &impl Handler) -> Resu
                 changed = stream.changed() => {
                     if changed.is_err() { break; }
                     let snapshot = stream.borrow_and_update().clone();
-                    let snapshot = legion_protocol::adapt_state(snapshot, godmode_v2, power_settings, display_controls, peripheral_locks);
+                    let snapshot = legion_protocol::adapt_state(snapshot, godmode_v2, power_settings, display_controls, peripheral_locks, overclock_controls);
                     let event = Message::Event(Event { version: VERSION, update: Update::StateChanged(Box::new(snapshot)) });
                     send(&mut pipe, &event).await?;
                 }
@@ -206,12 +208,13 @@ async fn dispatch_snapshot(handler: &impl Handler, request: Request) -> Result<S
         let state = handler.dispatch(Call::GetState).await?;
         if state.extensions.as_ref().is_some_and(|ext| {
             ext.automation.iter().any(|rule| {
-                !legion_protocol::supports_rule(
+                !legion_protocol::supports_rule_with_overclock(
                     rule,
                     request.godmode_v2,
                     request.power_settings,
                     request.display_controls,
                     request.peripheral_locks,
+                    request.overclock_controls,
                 )
             })
         }) {
@@ -322,6 +325,7 @@ async fn connect(
             power_settings: true,
             display_controls: true,
             peripheral_locks: true,
+            overclock_controls: true,
             include_steam: matches!(call, Call::GameSchedulerDiscoverGames),
             lifecycle: true,
             plugin_game_discovery: discovery || call.is_plugin_registry(),
@@ -496,13 +500,13 @@ mod godmode_compatibility {
                 ]
             } }
         })).unwrap();
-        let old = legion_protocol::adapt_state(state.clone(), false, false, false, false)
+        let old = legion_protocol::adapt_state(state.clone(), false, false, false, false, false)
             .advanced
             .custom_power
             .unwrap();
         assert_eq!(old.limits.len(), 1);
         assert_eq!(old.fan_full_speed, None);
-        let new = legion_protocol::adapt_state(state, true, false, false, false)
+        let new = legion_protocol::adapt_state(state, true, false, false, false, true)
             .advanced
             .custom_power
             .unwrap();

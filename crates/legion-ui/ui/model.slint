@@ -3,6 +3,7 @@ export struct Info { label: string, value: string }
 export struct Metric { name: string, value: string, detail: string, fill: float, rows: [Info] }
 export struct Choice { label: string, value: int }
 export struct PowerControl { name: string, id: int, watts: int, low: int, high: int, step: int, unit: string, thermal: bool, choices: [int], choice-index: int }
+export struct CpuOcControl { tune-id: int, name: string, unit: string, value: int, low: int, high: int, step: int, default-value: int, oc-default: int, negative-display: bool, editable: bool }
 export struct Curve { label: string, plot: string, points: string }
 export struct PluginRow { id: string, enabled: bool, can-enable: bool, permissions: string, trust: string, has-sidebar-view: bool, sidebar-view-id: string }
 export struct PluginNavItem { plugin-id: string, view-id: string, title: string, symbol: string }
@@ -265,6 +266,32 @@ export global Device {
     in property <int> mode: -1;
     in property <[int]> modes;
     in property <bool> custom-mode;
+    in-out property <int> performance-tab: 0;
+    in property <bool> cpu-oc-supported;
+    in property <bool> cpu-oc-bios-enabled;
+    in property <bool> cpu-oc-mode-allowed;
+    in property <bool> cpu-oc-enabled;
+    in property <bool> cpu-oc-reboot-required;
+    in property <string> cpu-oc-warning;
+    in property <[CpuOcControl]> cpu-oc-items;
+    in property <bool> gpu-oc-supported;
+    in property <bool> gpu-oc-mode-allowed;
+    in property <bool> gpu-oc-enabled;
+    in property <bool> gpu-oc-active;
+    in property <bool> gpu-oc-paused;
+    in property <bool> gpu-oc-asleep;
+    in property <string> gpu-oc-warning;
+    in property <int> gpu-core-offset;
+    in property <int> gpu-core-offset-min: -200;
+    in property <int> gpu-core-offset-max: 200;
+    in property <int> gpu-core-offset-step: 5;
+    in property <int> gpu-core-default-oc: 100;
+    in property <int> gpu-mem-offset;
+    in property <int> gpu-mem-offset-min: -500;
+    in property <int> gpu-mem-offset-max: 400;
+    in property <int> gpu-mem-offset-step: 10;
+    in property <int> gpu-mem-default-oc: 200;
+    out property <bool> performance-visible: custom-mode || cpu-oc-supported || gpu-oc-supported;
     in property <[PowerControl]> limits;
     in property <[Curve]> fans;
     in property <string> custom-warning;
@@ -363,6 +390,14 @@ export global Device {
     in property <[string]> rule-actions;
     in property <[string]> action-options;
     callback set-mode(int);
+    callback set-cpu-oc(bool);
+    callback apply-cpu-oc-param(int, int);
+    callback apply-cpu-oc-defaults();
+    callback reset-cpu-oc();
+    callback set-gpu-oc(bool);
+    callback apply-gpu-oc(int, int);
+    callback apply-gpu-oc-defaults();
+    callback reset-gpu-oc();
     callback set-conservation(bool);
     callback set-rapid(bool);
     callback set-always-on-usb(int);

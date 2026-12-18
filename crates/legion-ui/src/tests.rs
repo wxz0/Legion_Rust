@@ -2,6 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+use legion_hal::{Hardware, MockHardware};
 use slint::{
     ComponentHandle, LogicalPosition, Model, PhysicalSize,
     platform::{Key, PointerEventButton, WindowEvent},
@@ -143,6 +144,38 @@ fn update_badge_and_dialog_keep_navigation_and_installation_separate() {
     assert!(!device.get_release_dialog_open());
     assert_eq!(actions.borrow().last(), Some(&ReleaseAction::Skip));
     assert_eq!(device.get_page(), Page::Battery);
+}
+
+#[test]
+fn performance_page_exposes_mock_overclock_tabs_and_renamed_sidebar() {
+    i_slint_backend_testing::init_no_event_loop();
+    let window = AppWindow::new().unwrap();
+    window.window().set_size(PhysicalSize::new(1020, 900));
+    window.show().unwrap();
+    let device = window.global::<Device>();
+    let mut state = ViewState::default();
+    state.update(&window, MockHardware::default().snapshot());
+    assert!(device.get_performance_visible());
+    assert_eq!(device.get_cpu_oc_items().row_count(), 3);
+    assert_eq!(device.get_gpu_core_offset_min(), -200);
+    assert!(
+        ElementHandle::find_by_accessible_label(&window, "性能调优")
+            .next()
+            .is_some()
+    );
+    device.set_page(Page::Performance);
+    device.set_performance_tab(1);
+    assert!(
+        ElementHandle::find_by_accessible_label(&window, "CPU 超频")
+            .next()
+            .is_some()
+    );
+    device.set_performance_tab(2);
+    assert!(
+        ElementHandle::find_by_accessible_label(&window, "GPU 超频")
+            .next()
+            .is_some()
+    );
 }
 
 #[test]

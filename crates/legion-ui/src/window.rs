@@ -554,6 +554,46 @@ fn bind_commands(
         _ => {}
     });
     let send = submitter(window, queue.clone());
+    device.on_set_cpu_oc(move |enabled| {
+        send(Command::Advanced(AdvancedAction::SetCpuOverclock {
+            enabled,
+        }))
+    });
+    let send = submitter(window, queue.clone());
+    device.on_apply_cpu_oc_param(move |tune_id, value| {
+        if let (Ok(tune_id), Ok(value)) = (u32::try_from(tune_id), u32::try_from(value)) {
+            send(Command::Advanced(AdvancedAction::SetCpuOcParam {
+                tune_id,
+                value,
+            }));
+        }
+    });
+    let send = submitter(window, queue.clone());
+    device.on_apply_cpu_oc_defaults(move || {
+        send(Command::Advanced(AdvancedAction::ApplyCpuOcDefaults))
+    });
+    let send = submitter(window, queue.clone());
+    device.on_reset_cpu_oc(move || send(Command::Advanced(AdvancedAction::ResetCpuOverclock)));
+    let send = submitter(window, queue.clone());
+    device.on_set_gpu_oc(move |enabled| {
+        send(Command::Advanced(AdvancedAction::SetGpuOverclock {
+            enabled,
+        }))
+    });
+    let send = submitter(window, queue.clone());
+    device.on_apply_gpu_oc(move |core_mhz, mem_mhz| {
+        send(Command::Advanced(AdvancedAction::SetGpuOcOffsets {
+            core_mhz,
+            mem_mhz,
+        }))
+    });
+    let send = submitter(window, queue.clone());
+    device.on_apply_gpu_oc_defaults(move || {
+        send(Command::Advanced(AdvancedAction::ApplyGpuOcDefaults))
+    });
+    let send = submitter(window, queue.clone());
+    device.on_reset_gpu_oc(move || send(Command::Advanced(AdvancedAction::ResetGpuOverclock)));
+    let send = submitter(window, queue.clone());
     device.on_set_conservation(move |value| send(Command::Conservation(value)));
     let send = submitter(window, queue.clone());
     device.on_set_rapid(move |enabled| {

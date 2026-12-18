@@ -1,9 +1,10 @@
 use std::future::Future;
 
 use legion_common::{
-    AdvancedAction, AdvancedState, AlwaysOnUsbMode, BatteryHealth, ControllerVersion, CustomPower,
-    DEFAULT_FAN_TABLE, DisplayState, GraphicsMode, HalError, InstantBootMode, KeyboardKind,
-    LimitState, PerformanceMode, PowerLimit, ScreenBrightness, Snapshot, validate_fan_table,
+    AdvancedAction, AdvancedState, AlwaysOnUsbMode, BatteryHealth, ControllerVersion, CpuOcParam,
+    CpuOverclockState, CustomPower, DEFAULT_FAN_TABLE, DisplayState, GpuOcBoundsSource,
+    GpuOverclockState, GraphicsMode, HalError, InstantBootMode, KeyboardKind, LimitState,
+    PerformanceMode, PowerLimit, ScreenBrightness, Snapshot, validate_fan_table,
 };
 
 #[cfg(windows)]
@@ -14,6 +15,208 @@ pub const BASIC_MODES: [PerformanceMode; 3] = [
     PerformanceMode::Balanced,
     PerformanceMode::Performance,
 ];
+
+pub trait CpuOverclockBackend: Send {
+    fn state(&self) -> CpuOverclockState;
+    fn set_enabled(&mut self, enabled: bool) -> Result<(), HalError>;
+    fn set_param(&mut self, tune_id: u32, value: u32) -> Result<(), HalError>;
+    fn apply_defaults(&mut self) -> Result<(), HalError>;
+    fn reset(&mut self) -> Result<(), HalError>;
+}
+
+pub trait GpuOverclockBackend: Send {
+    fn state(&self) -> GpuOverclockState;
+    fn set_enabled(&mut self, enabled: bool) -> Result<(), HalError>;
+    fn set_offsets(&mut self, core_mhz: i32, mem_mhz: i32) -> Result<(), HalError>;
+    fn apply_defaults(&mut self) -> Result<(), HalError>;
+    fn reset(&mut self) -> Result<(), HalError>;
+}
+
+#[derive(Clone, Debug)]
+pub struct MockOverclock {
+    pub cpu: CpuOverclockState,
+    pub gpu: GpuOverclockState,
+}
+
+impl Default for MockOverclock {
+    fn default() -> Self {
+        Self {
+            cpu: CpuOverclockState {
+                supported: true,
+                bios_oc_enabled: true,
+                mode_allowed: true,
+                enabled: false,
+                ac_fit: true,
+                reboot_required: false,
+                warning: None,
+                params: vec![
+                    CpuOcParam {
+                        tune_id: 0x414D4401,
+                        mode: 17,
+                        name: "PBO 倍率".into(),
+                        unit: "x".into(),
+                        value: 1,
+                        min: 1,
+                        max: 10,
+                        step: 1,
+                        default_value: 1,
+                        oc_default: 1,
+                        scale: 1,
+                        oc_order: 1,
+                        noc_order: 1,
+                        negative_display: false,
+                    },
+                    CpuOcParam {
+                        tune_id: 0x414D4402,
+                        mode: 17,
+                        name: "PBO 加速频率上限".into(),
+                        unit: "MHz".into(),
+                        value: 0,
+                        min: 0,
+                        max: 200,
+                        step: 25,
+                        default_value: 0,
+                        oc_default: 50,
+                        scale: 1,
+                        oc_order: 2,
+                        noc_order: 2,
+                        negative_display: false,
+                    },
+                    CpuOcParam {
+                        tune_id: 0x414D4403,
+                        mode: 17,
+                        name: "全核 Curve Optimizer 负压".into(),
+                        unit: "档".into(),
+                        value: 0,
+                        min: 0,
+                        max: 20,
+                        step: 1,
+                        default_value: 0,
+                        oc_default: 5,
+                        scale: 1,
+                        oc_order: 3,
+                        noc_order: 3,
+                        negative_display: true,
+                    },
+                ],
+            },
+            gpu: GpuOverclockState {
+                supported: true,
+                mode_allowed: true,
+                enabled: false,
+                active: false,
+                paused: false,
+                ac_fit: true,
+                asleep: false,
+                source: GpuOcBoundsSource::NvApiClamped,
+                warning: None,
+                core_offset_mhz: 0,
+                core_min_mhz: -200,
+                core_max_mhz: 200,
+                core_step_mhz: 5,
+                core_default_oc_mhz: 100,
+                mem_offset_mhz: 0,
+                mem_min_mhz: -500,
+                mem_max_mhz: 400,
+                mem_step_mhz: 10,
+                mem_default_oc_mhz: 200,
+            },
+        }
+    }
+}
+
+impl CpuOverclockBackend for MockOverclock {
+    fn state(&self) -> CpuOverclockState {
+        self.cpu.clone()
+    }
+    fn set_enabled(&mut self, enabled: bool) -> Result<(), HalError> {
+        if enabled && (!self.cpu.bios_oc_enabled || !self.cpu.mode_allowed || !self.cpu.ac_fit) {
+            return Err(HalError::Unsupported);
+        }
+        self.cpu.enabled = enabled;
+        self.cpu.reboot_required = true;
+        Ok(())
+    }
+    fn set_param(&mut self, tune_id: u32, value: u32) -> Result<(), HalError> {
+        let row = self
+            .cpu
+            .params
+            .iter_mut()
+            .find(|row| row.tune_id == tune_id)
+            .ok_or(HalError::Unsupported)?;
+        if !(row.min..=row.max).contains(&value)
+            || row.step == 0
+            || !(value - row.min).is_multiple_of(row.step)
+        {
+            return Err(HalError::InvalidValue);
+        }
+        row.value = value;
+        self.cpu.reboot_required = true;
+        Ok(())
+    }
+    fn apply_defaults(&mut self) -> Result<(), HalError> {
+        for row in &mut self.cpu.params {
+            row.value = row.oc_default;
+        }
+        self.cpu.reboot_required = true;
+        Ok(())
+    }
+    fn reset(&mut self) -> Result<(), HalError> {
+        for row in &mut self.cpu.params {
+            row.value = row.default_value;
+        }
+        self.cpu.enabled = false;
+        self.cpu.reboot_required = true;
+        Ok(())
+    }
+}
+
+impl GpuOverclockBackend for MockOverclock {
+    fn state(&self) -> GpuOverclockState {
+        self.gpu.clone()
+    }
+    fn set_enabled(&mut self, enabled: bool) -> Result<(), HalError> {
+        if enabled && (!self.gpu.mode_allowed || !self.gpu.ac_fit || self.gpu.asleep) {
+            return Err(HalError::Unsupported);
+        }
+        self.gpu.enabled = enabled;
+        self.gpu.active = enabled && !self.gpu.paused;
+        if !enabled {
+            self.gpu.core_offset_mhz = 0;
+            self.gpu.mem_offset_mhz = 0;
+            self.gpu.active = false;
+        }
+        Ok(())
+    }
+    fn set_offsets(&mut self, core_mhz: i32, mem_mhz: i32) -> Result<(), HalError> {
+        if !self.gpu.mode_allowed || !self.gpu.ac_fit || self.gpu.asleep {
+            return Err(HalError::Unsupported);
+        }
+        if !(self.gpu.core_min_mhz..=self.gpu.core_max_mhz).contains(&core_mhz)
+            || !(self.gpu.mem_min_mhz..=self.gpu.mem_max_mhz).contains(&mem_mhz)
+        {
+            return Err(HalError::InvalidValue);
+        }
+        if (core_mhz - self.gpu.core_min_mhz) % self.gpu.core_step_mhz as i32 != 0
+            || (mem_mhz - self.gpu.mem_min_mhz) % self.gpu.mem_step_mhz as i32 != 0
+        {
+            return Err(HalError::InvalidValue);
+        }
+        self.gpu.core_offset_mhz = core_mhz;
+        self.gpu.mem_offset_mhz = mem_mhz;
+        self.gpu.active = self.gpu.enabled && (core_mhz != 0 || mem_mhz != 0);
+        Ok(())
+    }
+    fn apply_defaults(&mut self) -> Result<(), HalError> {
+        self.set_offsets(self.gpu.core_default_oc_mhz, self.gpu.mem_default_oc_mhz)
+    }
+    fn reset(&mut self) -> Result<(), HalError> {
+        self.gpu.core_offset_mhz = 0;
+        self.gpu.mem_offset_mhz = 0;
+        self.gpu.active = false;
+        Ok(())
+    }
+}
 
 pub trait Hardware: Send + 'static {
     fn snapshot(&self) -> Snapshot;
@@ -64,6 +267,7 @@ pub struct MockHardware {
     mode: PerformanceMode,
     conservation: bool,
     advanced: AdvancedState,
+    overclock: MockOverclock,
 }
 
 impl Default for MockHardware {
@@ -108,6 +312,7 @@ impl Default for MockHardware {
                 steps,
             });
         }
+        let overclock = MockOverclock::default();
         Self {
             mode: PerformanceMode::Balanced,
             conservation: false,
@@ -138,6 +343,8 @@ impl Default for MockHardware {
                     fan_full_speed: Some(false),
                     fan_table: Some(DEFAULT_FAN_TABLE),
                 }),
+                cpu_oc: Some(overclock.cpu.clone()),
+                gpu_oc: Some(overclock.gpu.clone()),
                 keyboard: Some(KeyboardKind::FourZone),
                 keyboard_color: None,
                 keyboard_brightness: Some(1),
@@ -167,6 +374,7 @@ impl Default for MockHardware {
                     levels: vec![10, 25, 50, 75, 100],
                 }),
             },
+            overclock,
         }
     }
 }
@@ -183,6 +391,19 @@ impl MockHardware {
 
 impl Hardware for MockHardware {
     fn snapshot(&self) -> Snapshot {
+        let mut advanced = self.advanced.clone();
+        if let Some(cpu) = advanced.cpu_oc.as_mut() {
+            cpu.mode_allowed = matches!(self.mode, PerformanceMode::Performance)
+                || advanced
+                    .custom_power
+                    .as_ref()
+                    .is_some_and(|power| power.active);
+        }
+        if let Some(gpu) = advanced.gpu_oc.as_mut() {
+            gpu.mode_allowed = !matches!(self.mode, PerformanceMode::Quiet);
+            gpu.paused = matches!(self.mode, PerformanceMode::Quiet) && gpu.enabled;
+            gpu.active = gpu.enabled && !gpu.paused;
+        }
         Snapshot {
             mock: true,
             agent_version: None,
@@ -197,7 +418,7 @@ impl Hardware for MockHardware {
             machine: None,
             conflicts: Some(Vec::new()),
             telemetry: Default::default(),
-            advanced: self.advanced.clone(),
+            advanced,
             active_plugins: Vec::new(),
             extensions: None,
         }
@@ -329,7 +550,65 @@ impl Hardware for MockHardware {
                     self.conservation = false;
                 }
             }
+            AdvancedAction::SetCpuOverclock { enabled } => {
+                if !matches!(self.mode, PerformanceMode::Performance)
+                    && !self
+                        .advanced
+                        .custom_power
+                        .as_ref()
+                        .is_some_and(|power| power.active)
+                {
+                    return Err(HalError::Unsupported);
+                }
+                CpuOverclockBackend::set_enabled(&mut self.overclock, enabled)?
+            }
+            AdvancedAction::SetCpuOcParam { tune_id, value } => {
+                if !matches!(self.mode, PerformanceMode::Performance)
+                    && !self
+                        .advanced
+                        .custom_power
+                        .as_ref()
+                        .is_some_and(|power| power.active)
+                {
+                    return Err(HalError::Unsupported);
+                }
+                CpuOverclockBackend::set_param(&mut self.overclock, tune_id, value)?
+            }
+            AdvancedAction::ApplyCpuOcDefaults => {
+                if !matches!(self.mode, PerformanceMode::Performance)
+                    && !self
+                        .advanced
+                        .custom_power
+                        .as_ref()
+                        .is_some_and(|power| power.active)
+                {
+                    return Err(HalError::Unsupported);
+                }
+                CpuOverclockBackend::apply_defaults(&mut self.overclock)?
+            }
+            AdvancedAction::ResetCpuOverclock => CpuOverclockBackend::reset(&mut self.overclock)?,
+            AdvancedAction::SetGpuOverclock { enabled } => {
+                if matches!(self.mode, PerformanceMode::Quiet) {
+                    return Err(HalError::Unsupported);
+                }
+                GpuOverclockBackend::set_enabled(&mut self.overclock, enabled)?
+            }
+            AdvancedAction::SetGpuOcOffsets { core_mhz, mem_mhz } => {
+                if matches!(self.mode, PerformanceMode::Quiet) {
+                    return Err(HalError::Unsupported);
+                }
+                GpuOverclockBackend::set_offsets(&mut self.overclock, core_mhz, mem_mhz)?
+            }
+            AdvancedAction::ApplyGpuOcDefaults => {
+                if matches!(self.mode, PerformanceMode::Quiet) {
+                    return Err(HalError::Unsupported);
+                }
+                GpuOverclockBackend::apply_defaults(&mut self.overclock)?
+            }
+            AdvancedAction::ResetGpuOverclock => GpuOverclockBackend::reset(&mut self.overclock)?,
         }
+        self.advanced.cpu_oc = Some(self.overclock.cpu.clone());
+        self.advanced.gpu_oc = Some(self.overclock.gpu.clone());
         Ok(())
     }
 }
@@ -389,5 +668,53 @@ mod tests {
             validate_power_limit(limits, PowerLimit::GpuTgp, 50),
             Err(HalError::InvalidValue)
         ));
+    }
+
+    #[tokio::test]
+    async fn mock_overclock_validates_mode_ranges_and_defaults() {
+        let mut hardware = MockHardware::default();
+        assert!(
+            hardware
+                .apply_advanced(AdvancedAction::SetGpuOverclock { enabled: true })
+                .await
+                .is_ok()
+        );
+        assert!(
+            hardware
+                .apply_advanced(AdvancedAction::SetGpuOcOffsets {
+                    core_mhz: 205,
+                    mem_mhz: 200,
+                })
+                .await
+                .is_err()
+        );
+        hardware
+            .set_performance(PerformanceMode::Performance)
+            .await
+            .unwrap();
+        assert!(
+            hardware
+                .apply_advanced(AdvancedAction::SetCpuOcParam {
+                    tune_id: 0x414D4402,
+                    value: 50,
+                })
+                .await
+                .is_ok()
+        );
+        assert!(
+            hardware
+                .apply_advanced(AdvancedAction::SetCpuOcParam {
+                    tune_id: 0x414D4402,
+                    value: 55,
+                })
+                .await
+                .is_err()
+        );
+        hardware
+            .apply_advanced(AdvancedAction::ApplyGpuOcDefaults)
+            .await
+            .unwrap();
+        let gpu = hardware.snapshot().advanced.gpu_oc.unwrap();
+        assert_eq!((gpu.core_offset_mhz, gpu.mem_offset_mhz), (100, 200));
     }
 }

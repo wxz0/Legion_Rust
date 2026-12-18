@@ -126,6 +126,10 @@ pub struct AdvancedState {
     pub graphics: Option<GraphicsMode>,
     pub custom_power: Option<CustomPower>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_oc: Option<CpuOverclockState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_oc: Option<GpuOverclockState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_power_conflicts: Option<Vec<String>>,
     pub keyboard: Option<KeyboardKind>,
     pub keyboard_color: Option<Color>,
@@ -373,6 +377,70 @@ pub struct CustomPower {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CpuOcParam {
+    pub tune_id: u32,
+    pub mode: u8,
+    pub name: String,
+    pub unit: String,
+    pub value: u32,
+    pub min: u32,
+    pub max: u32,
+    pub step: u32,
+    pub default_value: u32,
+    pub oc_default: u32,
+    pub scale: u32,
+    pub oc_order: u32,
+    pub noc_order: u32,
+    pub negative_display: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CpuOverclockState {
+    pub supported: bool,
+    pub bios_oc_enabled: bool,
+    pub mode_allowed: bool,
+    pub enabled: bool,
+    pub ac_fit: bool,
+    pub reboot_required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+    #[serde(default)]
+    pub params: Vec<CpuOcParam>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GpuOcBoundsSource {
+    #[default]
+    FirmwareTable,
+    NvApiClamped,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct GpuOverclockState {
+    pub supported: bool,
+    pub mode_allowed: bool,
+    pub enabled: bool,
+    pub active: bool,
+    pub paused: bool,
+    pub ac_fit: bool,
+    pub asleep: bool,
+    pub source: GpuOcBoundsSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+    pub core_offset_mhz: i32,
+    pub core_min_mhz: i32,
+    pub core_max_mhz: i32,
+    pub core_step_mhz: u32,
+    pub core_default_oc_mhz: i32,
+    pub mem_offset_mhz: i32,
+    pub mem_min_mhz: i32,
+    pub mem_max_mhz: i32,
+    pub mem_step_mhz: u32,
+    pub mem_default_oc_mhz: i32,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct LimitState {
     pub limit: PowerLimit,
     pub watts: u32,
@@ -438,6 +506,14 @@ pub enum AdvancedAction {
     Hdr { enabled: bool },
     Overdrive { enabled: bool },
     RestartDiscreteGpu,
+    SetCpuOverclock { enabled: bool },
+    SetCpuOcParam { tune_id: u32, value: u32 },
+    ApplyCpuOcDefaults,
+    ResetCpuOverclock,
+    SetGpuOverclock { enabled: bool },
+    SetGpuOcOffsets { core_mhz: i32, mem_mhz: i32 },
+    ApplyGpuOcDefaults,
+    ResetGpuOverclock,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

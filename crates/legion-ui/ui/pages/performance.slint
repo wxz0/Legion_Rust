@@ -1,7 +1,7 @@
 import { ComboBox, LineEdit, Slider } from "std-widgets.slint";
 import { Device, PowerControl } from "../model.slint";
 import { Theme } from "../theme/tokens.slint";
-import { Action, Detail, Heading, Panel } from "../components/controls.slint";
+import { Action, Badge, Detail, Heading, Panel, SegmentedControl, ToggleRow } from "../components/controls.slint";
 import { FanCurve, FanEditor } from "../components/fan_curve.slint";
 import { PluginSlotHost } from "../components/plugin_ui.slint";
 
@@ -33,9 +33,105 @@ component LimitControl inherits VerticalLayout {
     }
 }
 
+component OcSlider inherits VerticalLayout {
+    in property <string> title;
+    in property <string> unit;
+    in property <int> value;
+    in property <int> low;
+    in property <int> high;
+    in property <int> step: 1;
+    in property <bool> enabled: true;
+    in property <bool> negative-display: false;
+    callback apply(int);
+    in-out property <int> draft: root.value;
+    spacing: 4px;
+    HorizontalLayout {
+        Text { text: root.title; color: Theme.primary; font-size: 14px; horizontal-stretch: 1; vertical-alignment: center; }
+        Heading { text: (root.negative-display ? "-" : (root.draft >= 0 ? "+" : "")) + root.draft + " " + root.unit; }
+    }
+    slider := Slider {
+        minimum: root.low; maximum: root.high; step: max(1, root.step); value: root.draft;
+        enabled: root.enabled && Device.connected && Device.writable && !Device.busy;
+        changed value => { root.draft = round(self.value); }
+    }
+    HorizontalLayout {
+        Detail { text: root.low + "–" + root.high + " " + root.unit; horizontal-stretch: 1; vertical-alignment: center; }
+        Action { label: "应用"; enabled: slider.enabled && root.draft != root.value; activated => { root.apply(root.draft); } }
+    }
+}
+
+component CpuOcSection inherits Panel {
+    VerticalLayout {
+        padding: 16px; spacing: 10px;
+        HorizontalLayout {
+            Heading { text: "CPU 超频"; horizontal-stretch: 1; }
+            Badge { label: Device.cpu-oc-reboot-required ? "需重启生效" : Device.cpu-oc-enabled ? "已启用" : "已关闭"; }
+        }
+        if Device.cpu-oc-warning != "": Detail { text: Device.cpu-oc-warning; }
+        if !Device.cpu-oc-bios-enabled: Detail { text: "BIOS 尚未开启 CPU 超频。"; }
+        ToggleRow {
+            title: "启用 CPU 超频"; checked: Device.cpu-oc-enabled;
+            enabled: Device.cpu-oc-supported && Device.cpu-oc-mode-allowed && Device.cpu-oc-bios-enabled && !Device.busy;
+            toggled(value) => { Device.set-cpu-oc(value); }
+        }
+        for item in Device.cpu-oc-items: OcSlider {
+            title: item.name; unit: item.unit; value: item.value; low: item.low; high: item.high;
+            step: item.step; enabled: item.editable && Device.cpu-oc-enabled; negative-display: item.negative-display;
+            apply(value) => { Device.apply-cpu-oc-param(item.tune-id, value); }
+        }
+        HorizontalLayout {
+            Action { label: "应用官方默认"; enabled: Device.cpu-oc-enabled && Device.cpu-oc-mode-allowed && !Device.busy; activated => { Device.apply-cpu-oc-defaults(); } }
+            Action { label: "恢复出厂默认"; danger: true; enabled: Device.cpu-oc-supported && !Device.busy; activated => { Device.reset-cpu-oc(); } }
+        }
+    }
+}
+
+component GpuOcSection inherits Panel {
+    VerticalLayout {
+        padding: 16px; spacing: 10px;
+        HorizontalLayout {
+            Heading { text: "GPU 超频"; horizontal-stretch: 1; }
+            Badge { label: Device.gpu-oc-paused ? "已暂停" : Device.gpu-oc-active ? "已启用" : "已关闭"; }
+        }
+        if Device.gpu-oc-warning != "": Detail { text: Device.gpu-oc-warning; }
+        if Device.gpu-oc-asleep: Detail { text: "独显当前处于休眠，暂不写入偏移。"; }
+        ToggleRow {
+            title: "启用 GPU 超频"; checked: Device.gpu-oc-enabled;
+            enabled: Device.gpu-oc-supported && Device.gpu-oc-mode-allowed && !Device.gpu-oc-asleep && !Device.busy;
+            toggled(value) => { Device.set-gpu-oc(value); }
+        }
+        core := OcSlider {
+            title: "核心频率偏移"; unit: "MHz"; value: Device.gpu-core-offset; low: Device.gpu-core-offset-min;
+            high: Device.gpu-core-offset-max; step: Device.gpu-core-offset-step; enabled: Device.gpu-oc-enabled && Device.gpu-oc-mode-allowed;
+            apply(value) => { Device.apply-gpu-oc(value, Device.gpu-mem-offset); }
+        }
+        mem := OcSlider {
+            title: "显存频率偏移"; unit: "MHz"; value: Device.gpu-mem-offset; low: Device.gpu-mem-offset-min;
+            high: Device.gpu-mem-offset-max; step: Device.gpu-mem-offset-step; enabled: Device.gpu-oc-enabled && Device.gpu-oc-mode-allowed;
+            apply(value) => { Device.apply-gpu-oc(Device.gpu-core-offset, value); }
+        }
+        HorizontalLayout {
+            Action { label: "应用偏移"; enabled: Device.gpu-oc-enabled && !Device.busy; activated => { Device.apply-gpu-oc(core.draft, mem.draft); } }
+            Action { label: "恢复官方默认"; enabled: Device.gpu-oc-supported && !Device.busy; activated => { Device.apply-gpu-oc-defaults(); } }
+            Action { label: "归零重置"; danger: true; enabled: Device.gpu-oc-supported && !Device.busy; activated => { Device.reset-gpu-oc(); } }
+        }
+    }
+}
+
 export component PerformancePage inherits VerticalLayout {
     spacing: Theme.gap;
-    if Device.limits.length > 0 || Device.fan-full-speed >= 0: Panel {
+    property <[string]> tab-options: Device.cpu-oc-supported && Device.gpu-oc-supported ? ["自定义模式", "CPU 超频", "GPU 超频"]
+        : Device.cpu-oc-supported ? ["自定义模式", "CPU 超频"]
+        : Device.gpu-oc-supported ? ["自定义模式", "GPU 超频"] : ["自定义模式"];
+    property <int> tab-index: Device.custom-mode ? Device.performance-tab
+        : Device.cpu-oc-supported ? Device.performance-tab - 1 : Device.performance-tab - 2;
+    property <int> logical-tab: Device.custom-mode ? Device.performance-tab
+        : Device.cpu-oc-supported ? Device.performance-tab + 1 : 2;
+    if tab-options.length > 1: SegmentedControl {
+        options: root.tab-options; value: root.tab-index; enabled: !Device.busy;
+        selected(index) => { Device.performance-tab = Device.custom-mode ? index : Device.cpu-oc-supported ? index + 1 : index + 2; }
+    }
+    if root.logical-tab == 0 && (Device.limits.length > 0 || Device.fan-full-speed >= 0): Panel {
         VerticalLayout {
             padding: 16px; spacing: 11px;
             HorizontalLayout {
@@ -57,8 +153,8 @@ export component PerformancePage inherits VerticalLayout {
             }
         }
     }
-    if Device.fan-draft.length == 10 || Device.fan-full-speed >= 0: Panel { FanEditor {} }
-    if Device.presets-supported: Panel {
+    if root.logical-tab == 0 && (Device.fan-draft.length == 10 || Device.fan-full-speed >= 0): Panel { FanEditor {} }
+    if root.logical-tab == 0 && Device.presets-supported: Panel {
         VerticalLayout {
             padding: 16px; spacing: 10px;
             Heading { text: "功耗预设"; }
@@ -82,14 +178,16 @@ export component PerformancePage inherits VerticalLayout {
             }
         }
     }
-    if Device.fans.length > 0: Panel {
+    if root.logical-tab == 0 && Device.fans.length > 0: Panel {
         VerticalLayout {
             padding: 16px; spacing: 12px;
             Heading { text: "固件风扇曲线"; }
             for curve in Device.fans: FanCurve { curve: curve; }
         }
     }
-    if Device.slot-performance-sections.length > 0: PluginSlotHost {
+    if root.logical-tab == 0 && Device.slot-performance-sections.length > 0: PluginSlotHost {
         sections: Device.slot-performance-sections;
     }
+    if root.logical-tab == 1 && Device.cpu-oc-supported: CpuOcSection {}
+    if root.logical-tab == 2 && Device.gpu-oc-supported: GpuOcSection {}
 }

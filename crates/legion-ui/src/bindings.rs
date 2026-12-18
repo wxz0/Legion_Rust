@@ -9,8 +9,8 @@ use legion_common::{
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use crate::{
-    AppWindow, Choice, Curve, Device, GameLive, Info, Metric, Page, PluginControlItem,
-    PluginNavItem, PluginRow, PluginSectionItem, PowerControl,
+    AppWindow, Choice, CpuOcControl, Curve, Device, GameLive, Info, Metric, Page,
+    PluginControlItem, PluginNavItem, PluginRow, PluginSectionItem, PowerControl,
 };
 
 #[derive(Default)]
@@ -144,6 +144,70 @@ impl ViewState {
             ));
         }
         device.set_custom_mode(custom.is_some());
+        let cpu_oc = snapshot.advanced.cpu_oc.as_ref();
+        device.set_cpu_oc_supported(cpu_oc.is_some_and(|state| state.supported));
+        device.set_cpu_oc_bios_enabled(cpu_oc.is_some_and(|state| state.bios_oc_enabled));
+        device.set_cpu_oc_mode_allowed(
+            cpu_oc.is_some_and(|state| state.mode_allowed) && matches!(active, Some(2 | 3)),
+        );
+        device.set_cpu_oc_enabled(cpu_oc.is_some_and(|state| state.enabled));
+        device.set_cpu_oc_reboot_required(cpu_oc.is_some_and(|state| state.reboot_required));
+        device.set_cpu_oc_warning(
+            cpu_oc
+                .and_then(|state| state.warning.as_deref())
+                .unwrap_or_default()
+                .into(),
+        );
+        if previous.is_none_or(|old| old.advanced.cpu_oc != snapshot.advanced.cpu_oc) {
+            let rows = cpu_oc
+                .into_iter()
+                .flat_map(|state| {
+                    state.params.iter().map(|param| CpuOcControl {
+                        tune_id: param.tune_id as i32,
+                        name: param.name.as_str().into(),
+                        unit: param.unit.as_str().into(),
+                        value: param.value as i32,
+                        low: param.min as i32,
+                        high: param.max as i32,
+                        step: param.step as i32,
+                        default_value: param.default_value as i32,
+                        oc_default: param.oc_default as i32,
+                        negative_display: param.negative_display,
+                        editable: state.mode_allowed && state.bios_oc_enabled && state.ac_fit,
+                    })
+                })
+                .collect::<Vec<_>>();
+            sync_model(&device.get_cpu_oc_items(), rows, |next| {
+                device.set_cpu_oc_items(next)
+            });
+        }
+        let gpu_oc = snapshot.advanced.gpu_oc.as_ref();
+        device.set_gpu_oc_supported(gpu_oc.is_some_and(|state| state.supported));
+        device.set_gpu_oc_mode_allowed(
+            gpu_oc.is_some_and(|state| state.mode_allowed) && matches!(active, Some(1..=3)),
+        );
+        device.set_gpu_oc_enabled(gpu_oc.is_some_and(|state| state.enabled));
+        device.set_gpu_oc_active(gpu_oc.is_some_and(|state| state.active));
+        device.set_gpu_oc_paused(gpu_oc.is_some_and(|state| state.paused));
+        device.set_gpu_oc_asleep(gpu_oc.is_some_and(|state| state.asleep));
+        device.set_gpu_oc_warning(
+            gpu_oc
+                .and_then(|state| state.warning.as_deref())
+                .unwrap_or_default()
+                .into(),
+        );
+        if let Some(state) = gpu_oc {
+            device.set_gpu_core_offset(state.core_offset_mhz);
+            device.set_gpu_core_offset_min(state.core_min_mhz);
+            device.set_gpu_core_offset_max(state.core_max_mhz);
+            device.set_gpu_core_offset_step(state.core_step_mhz as i32);
+            device.set_gpu_core_default_oc(state.core_default_oc_mhz);
+            device.set_gpu_mem_offset(state.mem_offset_mhz);
+            device.set_gpu_mem_offset_min(state.mem_min_mhz);
+            device.set_gpu_mem_offset_max(state.mem_max_mhz);
+            device.set_gpu_mem_offset_step(state.mem_step_mhz as i32);
+            device.set_gpu_mem_default_oc(state.mem_default_oc_mhz);
+        }
         if previous.is_none_or(|old| old.advanced.custom_power != snapshot.advanced.custom_power) {
             device.set_limits(model(custom.into_iter().flat_map(|power| {
                 power.limits.iter().map(|value| {
