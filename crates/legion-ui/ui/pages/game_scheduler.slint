@@ -23,7 +23,7 @@ component OptionRow inherits HorizontalLayout {
     Detail { text: root.label; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
     picker := ComboBox {
         accessible-label: root.label; model: root.choices; current-index: root.index;
-        enabled: Device.game-editable; preferred-width: 168px;
+        enabled: Device.game-editable; width: 220px; horizontal-stretch: 0;
         selected => { root.selected(picker.current-index); }
     }
 }
@@ -38,7 +38,7 @@ component NumberRow inherits HorizontalLayout {
     Detail { text: root.label; vertical-alignment: center; horizontal-stretch: 1; }
     SpinBox {
         accessible-label: root.label; enabled: Device.game-editable;
-        minimum: root.low; maximum: root.high; value: root.value; preferred-width: 100px;
+        minimum: root.low; maximum: root.high; value: root.value; width: 220px; horizontal-stretch: 0;
         edited(value) => { root.edited(value); }
     }
 }
@@ -164,13 +164,13 @@ component ThermalSettings inherits VerticalLayout {
             spacing: 8px;
             Detail { text: row.label; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; }
             if row.editable && row.choices.length == 0: SpinBox {
-                accessible-label: row.label; preferred-width: 100px;
+                accessible-label: row.label; width: 220px; horizontal-stretch: 0;
                 minimum: row.low; maximum: row.high; step-size: row.step; value: row.value;
                 enabled: row.included && Device.game-editable;
                 edited(v) => { Device.game-set-power(row.id, true, v); }
             }
             if row.editable && row.choices.length > 0: ComboBox {
-                accessible-label: row.label; preferred-width: 100px;
+                accessible-label: row.label; width: 220px; horizontal-stretch: 0;
                 model: row.choices; current-index: row.choice-index;
                 enabled: row.included && Device.game-editable;
                 selected => { Device.game-set-power(row.id, true, -1 - self.current-index); }

@@ -62,19 +62,37 @@ component GeneralRules inherits VerticalLayout {
             }
             HorizontalLayout {
                 spacing: 8px;
+                Detail { text: "触发条件"; width: 84px; vertical-alignment: center; }
                 trigger := ComboBox {
                     accessible-label: "触发条件";
                     model: ["Agent 启动", "进入休眠", "休眠唤醒", "接通电源", "使用电池", "性能模式变化", "显示配置变化", "GPU 温度阈值", "进程启动", "进程退出"];
                     current-index: Device.rule-fields.trigger;
+                    width: 220px; horizontal-stretch: 0;
                 }
-                Detail { text: "冷却秒数"; vertical-alignment: center; }
-                cooldown := SpinBox { minimum: 1; maximum: 3600; value: Device.rule-fields.cooldown; accessible-label: "冷却秒数"; }
+                Detail { text: "冷却秒数"; width: 70px; vertical-alignment: center; }
+                cooldown := SpinBox {
+                    minimum: 1; maximum: 3600; value: Device.rule-fields.cooldown;
+                    accessible-label: "冷却秒数"; width: 220px; horizontal-stretch: 0;
+                }
+                Rectangle { horizontal-stretch: 1; }
             }
             HorizontalLayout {
                 spacing: 8px;
-                Detail { text: trigger.current-index >= 8 ? "进程文件名" : "GPU 温度 °C"; visible: trigger.current-index >= 7; vertical-alignment: center; }
-                executable := LineEdit { placeholder-text: "game.exe"; text: Device.rule-fields.executable; visible: trigger.current-index >= 8; accessible-label: "进程文件名"; }
-                temperature := SpinBox { minimum: 30; maximum: 110; value: Device.rule-fields.celsius; visible: trigger.current-index == 7; accessible-label: "GPU 温度阈值"; }
+                Detail {
+                    text: trigger.current-index >= 8 ? "进程文件名" : "GPU 温度 °C";
+                    visible: trigger.current-index >= 7;
+                    width: 84px; vertical-alignment: center;
+                }
+                executable := LineEdit {
+                    placeholder-text: "game.exe"; text: Device.rule-fields.executable;
+                    visible: trigger.current-index >= 8; accessible-label: "进程文件名";
+                    width: 220px; horizontal-stretch: 0;
+                }
+                temperature := SpinBox {
+                    minimum: 30; maximum: 110; value: Device.rule-fields.celsius;
+                    visible: trigger.current-index == 7; accessible-label: "GPU 温度阈值";
+                    width: 220px; horizontal-stretch: 0;
+                }
                 Rectangle { horizontal-stretch: 1; }
                 Action {
                     label: "保存条件"; enabled: !Device.busy;
@@ -92,7 +110,12 @@ component GeneralRules inherits VerticalLayout {
             }
             if Device.action-options.length > 0: HorizontalLayout {
                 spacing: 8px;
-                option := ComboBox { model: Device.action-options; current-index: 0; accessible-label: "可添加的动作"; }
+                Detail { text: "动作"; width: 84px; vertical-alignment: center; }
+                option := ComboBox {
+                    model: Device.action-options; current-index: 0; accessible-label: "可添加的动作";
+                    width: 220px; horizontal-stretch: 0;
+                }
+                Rectangle { horizontal-stretch: 1; }
                 Action {
                     label: "添加动作"; enabled: Device.rule-actions.length < 8 && option.current-index >= 0 && !Device.busy;
                     activated => { Device.add-rule-action(option.current-index); }
