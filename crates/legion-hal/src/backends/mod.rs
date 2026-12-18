@@ -13,6 +13,7 @@ pub mod lenovo_startup;
 pub mod memory;
 pub mod notifications;
 mod nvapi;
+mod nvml;
 pub mod power;
 mod power_setting;
 pub mod processes;

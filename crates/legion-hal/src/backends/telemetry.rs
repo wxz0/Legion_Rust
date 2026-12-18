@@ -8,11 +8,11 @@ use windows_sys::Win32::{
     },
 };
 
-use super::{gpu, nvapi::NvApi, power::power_status};
+use super::{gpu, power::power_status};
 
 pub struct SystemTelemetry {
     previous_cpu: Option<(u64, u64)>,
-    gpu: Option<Option<NvApi>>,
+    gpu: gpu::Sampler,
     processor_info: Vec<PROCESSOR_POWER_INFORMATION>,
     memory_mhz: Option<u32>,
 }
@@ -21,7 +21,7 @@ impl SystemTelemetry {
     pub fn open() -> Self {
         Self {
             previous_cpu: cpu_times(),
-            gpu: None,
+            gpu: gpu::Sampler::default(),
             // The size is fixed for ordinary laptop topologies. A failed query leaves the reading absent.
             processor_info: vec![
                 PROCESSOR_POWER_INFORMATION::default();
@@ -40,10 +40,10 @@ impl SystemTelemetry {
             Some((busy.saturating_mul(100).checked_div(total)?) as u8)
         });
         let (discrete, gpu) = if poll_gpu {
-            let (discrete, gpu) = gpu::sample(&mut self.gpu);
+            let (discrete, gpu) = self.gpu.sample();
             (Some(discrete), gpu)
         } else {
-            self.gpu = None;
+            self.gpu = gpu::Sampler::default();
             (None, Default::default())
         };
         let (memory_percent, memory_used_mb, memory_total_mb) = memory_usage();

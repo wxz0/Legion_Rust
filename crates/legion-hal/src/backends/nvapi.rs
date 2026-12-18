@@ -1,11 +1,9 @@
+use super::gpu::{GpuReadings, SystemLibrary, vram};
 use legion_common::GpuProcess;
 pub(super) mod oc;
 use std::ffi::c_void;
 
-use windows_sys::Win32::{
-    Foundation::{FreeLibrary, HMODULE},
-    System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
-};
+use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
 
 type Query = unsafe extern "C" fn(u32) -> *const c_void;
 type StatusFn = unsafe extern "C" fn() -> i32;
@@ -117,17 +115,6 @@ struct Clocks {
     domains: [Domain; 32],
 }
 
-#[derive(Default)]
-pub struct GpuReadings {
-    pub celsius: Option<i32>,
-    pub percent: Option<u8>,
-    pub mhz: Option<u32>,
-    pub power_mw: Option<u32>,
-    pub vram_percent: Option<u8>,
-    pub vram_used_mb: Option<u32>,
-    pub vram_total_mb: Option<u32>,
-}
-
 #[repr(C)]
 #[derive(Default)]
 struct ThermalSettings {
@@ -165,24 +152,11 @@ pub struct NvApi {
 impl NvApi {
     pub fn open() -> Option<Self> {
         tracing::debug!("opening NVAPI for GPU telemetry");
-        let filename = if cfg!(target_pointer_width = "64") {
-            "nvapi64.dll"
+        let library = if cfg!(target_pointer_width = "64") {
+            SystemLibrary::load("nvapi64.dll")
         } else {
-            "nvapi.dll"
-        };
-        let wide = filename.encode_utf16().chain([0]).collect::<Vec<_>>();
-        // Load only the installed NVIDIA driver DLL from Windows' system directory.
-        let library = unsafe {
-            LoadLibraryExW(
-                wide.as_ptr(),
-                std::ptr::null_mut(),
-                LOAD_LIBRARY_SEARCH_SYSTEM32,
-            )
-        };
-        if library.is_null() {
-            return None;
-        }
-        let library = SystemLibrary(library);
+            SystemLibrary::load("nvapi.dll")
+        }?;
         // The export and interface IDs come from the NVIDIA NVAPI SDK.
         let symbol = unsafe { GetProcAddress(library.0, c"nvapi_QueryInterface".as_ptr().cast()) }?;
         let query: Query = unsafe { std::mem::transmute(symbol) };
@@ -304,16 +278,11 @@ impl NvApi {
         }
     }
 
-    pub(super) fn read_power_and_memory(&self, gpu: Gpu, readings: &mut GpuReadings) {
-        readings.power_mw = self.power_mw(gpu);
-        if let Some((percent, used, total)) = self.memory_ex(gpu).or_else(|| self.memory(gpu)) {
-            readings.vram_percent = Some(percent);
-            readings.vram_used_mb = Some(used);
-            readings.vram_total_mb = Some(total);
-        }
+    pub(super) fn memory_reading(&self, gpu: Gpu) -> Option<(u8, u32, u32)> {
+        self.memory_ex(gpu).or_else(|| self.memory(gpu))
     }
 
-    fn power_mw(&self, gpu: Gpu) -> Option<u32> {
+    pub(super) fn power_mw(&self, gpu: Gpu) -> Option<u32> {
         let read = self.get_power?;
         let mut output = PowerTopology {
             version: (1 << 16) | size_of::<PowerTopology>() as u32,
@@ -340,7 +309,10 @@ impl NvApi {
         if unsafe { read(gpu, &mut output) } != 0 {
             return None;
         }
-        vram(output.dedicated, output.current_available)
+        vram(
+            output.dedicated,
+            output.dedicated.checked_sub(output.current_available)?,
+        )
     }
 
     fn memory(&self, gpu: Gpu) -> Option<(u8, u32, u32)> {
@@ -354,7 +326,7 @@ impl NvApi {
         }
         vram(
             u64::from(output.dedicated) * 1024,
-            u64::from(output.current_available) * 1024,
+            u64::from(output.dedicated.checked_sub(output.current_available)?) * 1024,
         )
     }
 
@@ -399,20 +371,9 @@ impl NvApi {
         // Clock type zero requests current clocks. Domain zero is the graphics clock in kHz.
         (unsafe { read(gpu, &mut output) } == 0
             && output.domains[0].flags & 1 != 0
-            && output.domains[0].value > 0)
+            && output.domains[0].value >= 1000)
             .then(|| output.domains[0].value / 1000)
     }
-}
-
-fn vram(total_bytes: u64, free_bytes: u64) -> Option<(u8, u32, u32)> {
-    const MIB: u64 = 1024 * 1024;
-    let total_mb = u32::try_from(total_bytes / MIB).ok()?;
-    if total_mb == 0 {
-        return None;
-    }
-    let used_bytes = total_bytes.saturating_sub(free_bytes);
-    let percent = (used_bytes * 100 / total_bytes) as u8;
-    Some((percent, (used_bytes / MIB) as u32, total_mb))
 }
 
 impl Drop for NvApi {
@@ -427,26 +388,4 @@ unsafe fn function<T: Copy>(query: Query, id: u32) -> Option<T> {
     let address = unsafe { query(id) };
     assert_eq!(size_of::<T>(), size_of::<*const c_void>());
     (!address.is_null()).then(|| unsafe { std::mem::transmute_copy(&address) })
-}
-
-struct SystemLibrary(HMODULE);
-
-impl Drop for SystemLibrary {
-    fn drop(&mut self) {
-        // This handle owns one successful LoadLibraryExW reference.
-        unsafe { FreeLibrary(self.0) };
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn detects_vram_use_above_four_gib_and_handles_invalid_driver_values() {
-        let gib = 1024 * 1024 * 1024;
-        assert_eq!(vram(8 * gib, 3 * gib), Some((62, 5120, 8192)));
-        assert_eq!(vram(8 * gib, 9 * gib), Some((0, 0, 8192)));
-        assert_eq!(vram(0, 0), None);
-    }
 }

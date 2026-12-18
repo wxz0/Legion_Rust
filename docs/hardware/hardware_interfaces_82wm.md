@@ -82,7 +82,7 @@
 | **ThermalService** | 风扇全速（Fan Full Speed） | **接口存在（需管理员实测）** | WMI `LENOVO_OTHER_METHOD.Get/SetFeatureValue(0x04020000)` | `LENOVO_FAN_METHOD.Fan_Get/Set_FullSpeed`（82WM 无此方法） | 未实现 |
 | **MonitorService** | CPU 温度 / 双风扇转速 / 主板温度 | **可用** | WMI `LENOVO_OTHER_METHOD.GetFeatureValue`（CPU `0x05040000` / Fan1 `0x04030001` / Fan2 `0x04030002` / MB `0x05010000`） | `LENOVO_GAMEZONE_DATA.GetCPUTemp/GetFan1Speed` | CPU 温度与双风扇已实现 |
 | **MonitorService** | CPU 利用率 / 频率 | **可用** | Win32 `GetSystemTimes` + `CallNtPowerInformation(ProcessorInformation)` | — | 已实现 |
-| **MonitorService** | NVIDIA 独显温度 / 利用率 / 频率 / 功耗 / 进程 | **可用** | `nvapi64.dll`（直读不走 WMI） | WMI `0x05050000`（GPU 温度备选） | 温度/利用率/频率已实现；活跃进程与重置待做 |
+| **MonitorService** | NVIDIA 独显温度 / 利用率 / 频率 / 显存 / 功耗 / 进程 | **可用** | 功耗优先 NVML，其他项目优先 NVAPI | 温度、利用率、频率、显存和功耗逐项回退 | 进程列表仍由 NVAPI 提供 |
 | **BatteryService** | 电池养护 / 快充 | **可用（已实机验证）** | `\\.\EnergyDrv` IOCTL `0x831020F8` | — | 已实现 |
 | **BatteryService** | 电池健康 / 容量 / 循环 / 功率 | **可用（已实机验证）** | Windows Battery Class IOCTL（`GUID_DEVICE_BATTERY`） | — | 已实现 |
 | **BatteryService** | 电池温度 / 出厂日期 / 首用日期 | **可用（已实测 `23.8 °C`）** | `\\.\EnergyDrv` IOCTL `0x83102138`（`idx=0..2`） | — | **待接入（直接可用）** |
@@ -465,16 +465,26 @@ GetDataByPackage(Input: UInt8Array) -> (Data: UInt8Array, DataSize: UInt32) [ret
   - `root\WMI\WmiMonitorBrightness`：`Active=True`，`CurrentBrightness=100`，`Levels=101`（`0..=100`）
   - `root\WMI\WmiMonitorBrightnessMethods`：`WmiSetBrightness(Timeout=0, Brightness=percent)`
 
-### 7.2 NVIDIA NVAPI 与独显管理（本机实测）
+### 7.2 NVIDIA NVAPI、NVML 与独显管理（本机实测）
 
 - **DLL**：`C:\Windows\System32\nvapi64.dll`（已存在，通过 `nvapi_QueryInterface` 按 ID 动态解析）
 - **本机独显规格**：`NVIDIA GeForce RTX 4060 Laptop GPU`，`PCI\VEN_10DE&DEV_28E0&SUBSYS_3C5117AA&REV_A1\4&1C4856D7&0&0009`，默认 TGP `55 W`，范围 `5 W – 140 W`，当前 `P3` / `Display Active = Enabled`。
 - **关键 NVAPI 接口 ID（已用 + 待扩展）**：
   - 已接入：`Initialize (0x0150E828)`、`Unload (0xD22BDD7E)`、`EnumPhysicalGPUs (0xE5AC921F)`、`GetThermalSettings (0xE3640A56)`、`GetDynamicPstatesInfoEx (0x60DED2ED)`、`GetAllClockFrequencies (0xDCB616C3)`
-  - 待扩展（参考 LLT `GPUController.cs`）：
-    - 独显活跃进程枚举（`NvAPI_GPU_QueryActiveApps` / 监控阻止 GC6 睡眠的进程）
-    - 独显功耗 / P-State 读取与 GC6 睡眠阻塞诊断（在混合模式下避免唤醒已休眠的 dGPU）
-    - 独显驱动重置：`pnputil /restart-device "<PNPDeviceID>"`（需管理员权限）
+  - 活跃进程枚举使用 `NvAPI_GPU_QueryActiveApps`。超频偏移仍走独立的 NVAPI 接口。
+  - 独显驱动重置使用 `pnputil /restart-device "<PNPDeviceID>"`（需管理员权限）。
+
+#### 悬浮窗与系统监控采样
+
+82WM 的 RTX 4060 Laptop 在驱动 621.24 下调用 NVAPI `0xEDCF624E` 成功，但连续四次返回零条记录。同期 `nvmlDeviceGetPowerUsage` 读到 13,996 至 14,135 mW。改动后 HAL 在独显直连、D0 状态下首次读到 13,868 mW，按悬浮窗的取整规则应显示 14 W。再次实测时，双通道采样与单独查询 NVML 均读到 12,396 mW。独显休眠和电源状态未知的场景仅做了模拟测试。
+
+| 指标 | 优先读取 | 失败时 |
+| --- | --- | --- |
+| 功耗 | NVML `nvmlDeviceGetPowerUsage`，单位 mW | NVAPI 功耗表 |
+| 温度、利用率、核心频率 | NVAPI 对应指标 | NVML `nvmlDeviceGetTemperature`、`nvmlDeviceGetUtilizationRates`、`nvmlDeviceGetClockInfo` |
+| 显存已用量、总量、占比 | NVAPI 扩展显存接口，再尝试旧接口 | NVML `nvmlDeviceGetMemoryInfo`，三项使用同一来源 |
+
+仅在已有独显采样请求且 Windows 检测到唯一、处于 D0 的 NVIDIA 显卡时尝试加载驱动库。NVAPI 报告休眠时停止采样。没有活动显示输出时还需确认独显清醒。优先从 System32 加载 `nvml.dll`，再尝试系统 Program Files 下的 `NVIDIA Corporation\NVSMI`。缺少库或单项查询失败时按上表回退，两边都无法读取的指标在悬浮窗显示 `--`。最后一个独显订阅结束后释放两套库，不启动外部采样进程。
 
 ### 7.3 Windows 电池类驱动（本机实测）
 
