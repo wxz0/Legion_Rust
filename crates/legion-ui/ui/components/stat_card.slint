@@ -11,12 +11,12 @@ export component StatCard inherits Panel {
     VerticalLayout {
         padding: 15px; spacing: 7px;
         Detail { text: root.metric.name; }
-        Text { text: root.metric.value; color: Theme.primary; font-size: 25px; font-weight: 650; }
+        Text { text: root.metric.value; color: Theme.primary; font-size: Theme.font-stat; font-weight: 650; }
         if root.metric.fill >= 0: Rectangle {
             height: 3px; border-radius: 1px; background: Theme.border;
             Rectangle { x: 0; width: parent.width * root.metric.fill; height: 3px; border-radius: 1px; background: root.tint; }
         }
-        if root.metric.detail != "": Detail { text: root.metric.detail; font-size: 11px; }
+        if root.metric.detail != "": Detail { text: root.metric.detail; font-size: Theme.font-caption; }
         for row in root.metric.rows: InfoRow {
             label: row.label; value: row.value;
         }

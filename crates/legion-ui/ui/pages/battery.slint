@@ -1,6 +1,6 @@
 import { Device } from "../model.slint";
 import { Theme } from "../theme/tokens.slint";
-import { Action, Divider, Heading, InfoRow, Panel, SettingRow, ToggleRow } from "../components/controls.slint";
+import { Action, Divider, Heading, InfoRow, Panel, SegmentedControl, SettingRow, ToggleRow } from "../components/controls.slint";
 import { PluginSlotHost } from "../components/plugin_ui.slint";
 
 export component BatteryPage inherits VerticalLayout {
@@ -44,11 +44,11 @@ export component BatteryPage inherits VerticalLayout {
             Heading { text: "电源选项"; }
             if Device.always-on-usb >= 0: SettingRow {
                 title: "关机 USB 供电";
-                for label[index] in ["关闭", "仅睡眠", "睡眠与关机"]: Action {
-                    label: label;
-                    selected: Device.always-on-usb == index;
-                    enabled: Device.writable && !Device.busy && !self.selected;
-                    activated => { Device.set-always-on-usb(index); }
+                SegmentedControl {
+                    options: ["关闭", "仅睡眠", "睡眠与关机"];
+                    value: Device.always-on-usb;
+                    enabled: Device.writable && !Device.busy;
+                    selected(i) => { if (Device.always-on-usb != i) { Device.set-always-on-usb(i); } }
                 }
             }
             if Device.always-on-usb >= 0 && Device.flip-to-start-supported: Divider {}
@@ -61,11 +61,11 @@ export component BatteryPage inherits VerticalLayout {
             if (Device.always-on-usb >= 0 || Device.flip-to-start-supported) && Device.instant-boot >= 0: Divider {}
             if Device.instant-boot >= 0: SettingRow {
                 title: "通电自启";
-                for label[index] in ["关闭", "仅适配器", "仅 USB-PD", "全部"]: Action {
-                    label: label;
-                    selected: Device.instant-boot == index;
-                    enabled: Device.writable && !Device.busy && !self.selected;
-                    activated => { Device.set-instant-boot(index); }
+                SegmentedControl {
+                    options: ["关闭", "仅适配器", "仅 USB-PD", "全部"];
+                    value: Device.instant-boot;
+                    enabled: Device.writable && !Device.busy;
+                    selected(i) => { if (Device.instant-boot != i) { Device.set-instant-boot(i); } }
                 }
             }
         }

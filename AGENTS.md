@@ -8,8 +8,9 @@
 - **开发与调试构建**：统一使用默认 debug profile，产物与缓存复用 `target/debug/`。
 - **发布前测试与 Release 验证**：统一使用 `--release`，产物与缓存复用 `target/release/`。
 - **官方发版脚本例外**：仅在执行 `scripts/build.ps1`、`scripts/package.ps1`、`scripts/release.ps1` 时，允许使用 `target/x86_64-pc-windows-msvc/release/` 与 `target/dist/`。
+- **发布 GitHub 仓库前的测试安装包**：统一输出/存放在 `target/githurb_realease_test/`（`E:\Project\Legion_Rust\target\githurb_realease_test`，执行打包脚本时可通过 `.\scripts\package.ps1 -Output target/githurb_realease_test` 指定）；保留该目录供发布前安装验证，不按临时产物清理。
 - **严禁**通过 `--target-dir`、`CARGO_TARGET_DIR` 或临时自定义 Cargo profile 创建按任务命名的目录（如 `target/dev-*`、`target/verify-*`、`target/r5-*` 等），避免重复编译依赖导致磁盘空间暴涨。
-- 仅允许保留上述标准构建目录及 IDE 缓存（如 `target/rust-analyzer`、`target/flycheck0`）。
+- 仅允许保留上述标准构建目录、发布前测试安装包目录及 IDE 缓存（如 `target/rust-analyzer`、`target/flycheck0`）。
 
 ### 编译前检测运行中进程（Windows 文件锁处理）
 - 在执行会生成或覆写可执行文件的编译命令前（如 `cargo build`、`cargo run`、`scripts/build.ps1`），**先检测** `LegionAgent`、`LegionUI`、`LegionCLI`（对应 `LegionAgent.exe`、`LegionUI.exe`、`LegionCLI.exe`）是否正在运行：

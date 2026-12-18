@@ -9,7 +9,7 @@ component CheckItem inherits Rectangle {
     in property <bool> checked;
     callback toggled(bool);
     horizontal-stretch: 1; preferred-width: 0px; height: 34px;
-    border-radius: 6px; border-width: 1px;
+    border-radius: Theme.control-radius; border-width: 1px;
     border-color: focus.has-focus || root.checked ? Theme.accent : Theme.border;
     background: root.checked ? Theme.selected : touch.has-hover ? Theme.hover : Theme.card;
     accessible-role: checkbox;
@@ -20,7 +20,7 @@ component CheckItem inherits Rectangle {
     HorizontalLayout {
         padding-left: 9px; padding-right: 9px; spacing: 7px;
         Text { width: 14px; text: root.checked ? "✓" : ""; color: Theme.accent; vertical-alignment: center; }
-        Text { text: root.label; color: Theme.primary; font-size: 13px; overflow: elide; vertical-alignment: center; }
+        Text { text: root.label; color: Theme.primary; font-size: Theme.font-detail; overflow: elide; vertical-alignment: center; }
     }
     focus := FocusScope {
         key-pressed(event) => {

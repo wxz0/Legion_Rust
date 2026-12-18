@@ -1,6 +1,6 @@
-import { Device } from "../model.slint";
+import { Panel, Detail, SegmentedControl } from "controls.slint";
 import { Theme } from "../theme/tokens.slint";
-import { Panel, Detail, Action } from "controls.slint";
+import { Device } from "../model.slint";
 
 global Modes {
 public pure function mode-name(mode: int) -> string {
@@ -11,20 +11,20 @@ public pure function mode-color(mode: int) -> color {
 }
 }
 export component ModeSelector inherits Panel {
+    property <[string]> mode-names: ["安静", "均衡", "野兽", "自定义"];
     HorizontalLayout {
         padding: 16px; spacing: Theme.gap;
         VerticalLayout {
             spacing: 4px; horizontal-stretch: 1;
             Detail { text: "性能模式"; }
-            Text { text: Modes.mode-name(Device.mode); color: Modes.mode-color(Device.mode); font-size: 21px; font-weight: 700; }
+            Text { text: Modes.mode-name(Device.mode); color: Modes.mode-color(Device.mode); font-size: Theme.font-display; font-weight: 650; }
         }
-        HorizontalLayout {
-            spacing: 6px; alignment: end;
-            for mode in Device.modes: Action {
-                label: Modes.mode-name(mode); selected: Device.mode == mode; tint: Modes.mode-color(mode);
-                enabled: Device.connected && Device.writable && !Device.busy;
-                activated => { if (Device.mode != mode) { Device.set-mode(mode); } }
-            }
+        SegmentedControl {
+            options: Device.modes.length == 4 ? root.mode-names : ["安静", "均衡", "野兽", "自定义"];
+            value: Device.mode;
+            tint: Modes.mode-color(Device.mode);
+            enabled: Device.connected && Device.writable && !Device.busy;
+            selected(i) => { if (Device.mode != i) { Device.set-mode(i); } }
         }
     }
 }

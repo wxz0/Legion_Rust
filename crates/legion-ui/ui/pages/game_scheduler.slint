@@ -63,7 +63,7 @@ component GameStatusCard inherits Panel {
         }
         if Device.game-live.games.length > 0: Rectangle {
             background: Theme.selected;
-            border-radius: 8px;
+            border-radius: Theme.control-radius;
             border-width: 1px;
             border-color: Theme.accent;
             VerticalLayout {
@@ -82,7 +82,7 @@ component GameStatusCard inherits Panel {
                     Text {
                         text: "正在运行游戏";
                         color: Theme.accent;
-                        font-size: 12px;
+                        font-size: Theme.font-caption + 1px;
                         font-weight: 650;
                         vertical-alignment: center;
                         horizontal-stretch: 1;
@@ -90,22 +90,22 @@ component GameStatusCard inherits Panel {
                     if Device.game-live.profile != "": Text {
                         text: "配置：" + Device.game-live.profile;
                         color: Theme.muted;
-                        font-size: 12px;
+                        font-size: Theme.font-caption + 1px;
                         vertical-alignment: center;
                     }
                 }
                 for game in Device.game-live.games: Text {
                     text: game;
                     color: Theme.primary;
-                    font-size: 16px;
-                    font-weight: 700;
+                    font-size: Theme.font-heading;
+                    font-weight: 650;
                     wrap: word-wrap;
                 }
             }
         }
         if Device.game-live.games.length == 0: Rectangle {
             background: Theme.window;
-            border-radius: 8px;
+            border-radius: Theme.control-radius;
             border-width: 1px;
             border-color: Theme.border;
             HorizontalLayout {
@@ -122,7 +122,7 @@ component GameStatusCard inherits Panel {
                 Detail { text: "当前无运行游戏"; horizontal-stretch: 1; vertical-alignment: center; }
                 if Device.game-live.profile != "": Detail {
                     text: "配置：" + Device.game-live.profile;
-                    font-size: 12px;
+                    font-size: Theme.font-caption + 1px;
                     vertical-alignment: center;
                 }
             }
@@ -242,7 +242,7 @@ component GlobalPolicyCard inherits Panel {
 component DiscoveryPluginSlot inherits Rectangle {
     property <bool> expanded: false;
     background: Theme.window;
-    border-radius: 8px;
+    border-radius: Theme.control-radius;
     border-width: 1px;
     border-color: Theme.border;
     VerticalLayout {
@@ -251,7 +251,7 @@ component DiscoveryPluginSlot inherits Rectangle {
             spacing: 8px;
             Text {
                 text: (Device.library-target == "game-library-scanner" ? "游戏库扫描" : Device.library-target) + (Device.library-version != "" ? " · " + Device.library-version : "");
-                color: Theme.primary; font-size: 13px; font-weight: 650;
+                color: Theme.primary; font-size: Theme.font-detail; font-weight: 650;
                 vertical-alignment: center; horizontal-stretch: 1;
             }
             Badge { label: "插件扩展"; tint: Theme.accent; horizontal-stretch: 0; }

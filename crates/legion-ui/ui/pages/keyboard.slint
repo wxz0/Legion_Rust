@@ -1,7 +1,7 @@
 import { LineEdit, Slider } from "std-widgets.slint";
 import { Device } from "../model.slint";
 import { Theme } from "../theme/tokens.slint";
-import { Action, Detail, Divider, Heading, Panel, ToggleRow } from "../components/controls.slint";
+import { Action, Detail, Divider, Heading, Panel, SegmentedControl, ToggleRow } from "../components/controls.slint";
 import { PluginSlotHost } from "../components/plugin_ui.slint";
 
 component Zone inherits VerticalLayout {
@@ -72,11 +72,11 @@ export component KeyboardPage inherits VerticalLayout {
             }
             if Device.keyboard == 1: HorizontalLayout {
                 spacing: 8px; alignment: start;
-                for level in 3: Action {
-                    label: level == 0 ? "关闭" : level == 1 ? "低" : "高";
-                    selected: Device.brightness == level;
+                SegmentedControl {
+                    options: ["关闭", "低", "高"];
+                    value: Device.brightness;
                     enabled: Device.writable && !Device.busy;
-                    activated => { if (Device.brightness != level) { Device.set-brightness(level); } }
+                    selected(i) => { if (Device.brightness != i) { Device.set-brightness(i); } }
                 }
             }
         }

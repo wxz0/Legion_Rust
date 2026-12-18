@@ -1,24 +1,51 @@
 export global Theme {
     in-out property <bool> is-dark: true;
-    out property <color> window: is-dark ? #121418 : #F3F4F6;
-    out property <color> sidebar: is-dark ? #181B21 : #EAECEF;
-    out property <color> card: is-dark ? #1E222A : #FFFFFF;
-    out property <color> border: is-dark ? #2C323D : #E2E5EA;
-    out property <color> primary: is-dark ? #F3F4F6 : #111827;
-    out property <color> muted: is-dark ? #9CA3AF : #6B7280;
-    out property <color> hover: is-dark ? #292F39 : #E2E6EB;
-    out property <color> selected: is-dark ? #313A48 : #D9E3EF;
-    out property <color> quiet: is-dark ? #38BDF8 : #0284C7;
-    out property <color> balanced: is-dark ? #E5E7EB : #4B5563;
+
+    // ── Backgrounds ───────────────────────────────────────────────
+    out property <color> window:   is-dark ? #0F1115 : #F4F6FA;
+    out property <color> sidebar:  is-dark ? #14171F : #ECEEF3;
+    out property <color> card:     is-dark ? #191D27 : #FFFFFF;
+    out property <color> border:   is-dark ? #252B38 : #D4D9E3;
+
+    // ── Text ──────────────────────────────────────────────────────
+    out property <color> primary:  is-dark ? #EEF0F4 : #111827;
+    out property <color> muted:    is-dark ? #8793A4 : #6B7280;
+
+    // ── Interactive states ────────────────────────────────────────
+    out property <color> hover:    is-dark ? #232A37 : #E0E5EE;
+    out property <color> selected: is-dark ? #1E2D47 : #CDDAEF;
+
+    // ── Mode semantic colors ──────────────────────────────────────
+    out property <color> quiet:       is-dark ? #38BDF8 : #0284C7;
+    out property <color> balanced:    is-dark ? #94A3B8 : #64748B;
     out property <color> performance: is-dark ? #F87171 : #DC2626;
-    out property <color> custom: is-dark ? #A78BFA : #7C3AED;
-    out property <color> accent: is-dark ? #91CBFF : #175A99;
-    out property <color> switch-track: is-dark ? #252A34 : #E5E7EB;
-    out property <color> switch-border: is-dark ? #5A6475 : #9CA3AF;
-    out property <color> switch-thumb: is-dark ? #D1D5DB : #4B5563;
-    out property <color> switch-thumb-on: is-dark ? #121418 : #FFFFFF;
-    out property <color> positive: is-dark ? #74DEB1 : #126C4E;
-    out property <color> warning: is-dark ? #FFC878 : #85470E;
-    out property <length> radius: 10px;
-    out property <length> gap: 14px;
+    out property <color> custom:      is-dark ? #A78BFA : #7C3AED;
+
+    // ── Brand accent (electric blue) ──────────────────────────────
+    out property <color> accent:        is-dark ? #60A5FA : #1D4ED8;
+    out property <color> accent-subtle: is-dark ? #1A2D4A : #DBEAFE;
+
+    // ── Switch ────────────────────────────────────────────────────
+    out property <color> switch-track:    is-dark ? #232A34 : #E5E7EB;
+    out property <color> switch-border:   is-dark ? #55637A : #9CA3AF;
+    out property <color> switch-thumb:    is-dark ? #CBD5E1 : #4B5563;
+    out property <color> switch-thumb-on: is-dark ? #0F1115 : #FFFFFF;
+
+    // ── Semantic states ───────────────────────────────────────────
+    out property <color> positive: is-dark ? #34D399 : #059669;
+    out property <color> warning:  is-dark ? #FBBF24 : #B45309;
+    out property <color> error:    is-dark ? #F87171 : #DC2626;
+
+    // ── Geometry ──────────────────────────────────────────────────
+    out property <length> panel-radius:   12px;
+    out property <length> control-radius: 8px;
+    out property <length> gap:            14px;
+
+    // ── Typography scale ──────────────────────────────────────────
+    out property <length> font-caption: 11px;
+    out property <length> font-detail:  13px;
+    out property <length> font-body:    14px;
+    out property <length> font-heading: 16px;
+    out property <length> font-display: 22px;
+    out property <length> font-stat:    28px;
 }

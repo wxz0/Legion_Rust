@@ -1,6 +1,6 @@
 import { Device, ReleaseAction } from "../model.slint";
 import { Theme } from "../theme/tokens.slint";
-import { Action, Detail, Divider, Heading, InfoRow, Panel, SettingRow, ToggleRow } from "../components/controls.slint";
+import { Action, Detail, Divider, Heading, InfoRow, Panel, SegmentedControl, SettingRow, ToggleRow } from "../components/controls.slint";
 
 export component SettingsPage inherits VerticalLayout {
     spacing: Theme.gap;
@@ -39,10 +39,10 @@ export component SettingsPage inherits VerticalLayout {
             Heading { text: "外观"; }
             HorizontalLayout {
                 spacing: 8px; alignment: start;
-                for choice in 3: Action {
-                    label: choice == 0 ? "跟随系统" : choice == 1 ? "白天" : "夜间";
-                    selected: Device.theme-mode == choice;
-                    activated => { Device.set-theme(choice); }
+                SegmentedControl {
+                    options: ["跟随系统", "白天", "夜间"];
+                    value: Device.theme-mode;
+                    selected(i) => { Device.set-theme(i); }
                 }
             }
         }

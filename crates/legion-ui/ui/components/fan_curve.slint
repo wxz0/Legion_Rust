@@ -7,15 +7,21 @@ export component FanCurve inherits VerticalLayout {
     spacing: 7px;
     if root.curve.label != "": Detail { text: root.curve.label; }
     Rectangle {
-        height: 105px; background: Theme.window; border-radius: 5px;
+        height: 140px; background: Theme.window; border-radius: 5px;
+        // Horizontal grid lines (4 levels)
         for line in 4: Rectangle { y: (parent.height - 1px) * line / 3; height: 1px; background: Theme.border; }
+        // Vertical grid lines (4 columns ≈ 20/40/60/80 % of temp range)
+        for col in 4: Rectangle {
+            x: (parent.width - 1px) * (col + 1) / 5;
+            y: 0; width: 1px; height: parent.height; background: Theme.border;
+        }
         Path {
             x: 8px; y: 5px; width: parent.width - 16px; height: parent.height - 10px;
             viewbox-width: 100; viewbox-height: 100; commands: root.curve.plot;
-            stroke: Theme.custom; stroke-width: 1.5px;
+            stroke: Theme.accent; stroke-width: 2px;
         }
     }
-    if root.curve.points != "": Detail { text: root.curve.points; font-size: 11px; }
+    if root.curve.points != "": Detail { text: root.curve.points; font-size: Theme.font-caption; }
 }
 
 export component FanEditor inherits VerticalLayout {

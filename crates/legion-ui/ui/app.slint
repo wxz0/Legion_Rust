@@ -40,14 +40,14 @@ export component AppWindow inherits Window {
         side := Sidebar {}
         VerticalLayout {
             padding-top: 20px; padding-bottom: 12px;
-            padding-left: 23px; padding-right: 16px; spacing: 14px;
+            padding-left: 24px; padding-right: 24px; spacing: 14px;
             HorizontalLayout {
                 padding-right: 10px; spacing: 9px;
                 VerticalLayout {
                     spacing: 3px; horizontal-stretch: 1;
                     Text {
                         text: Device.page == Page.plugin-view && Device.active-plugin-title != "" ? Device.active-plugin-title : Navigation.page-name(Device.page); color: Theme.primary;
-                        font-size: 27px; font-weight: 700; overflow: elide;
+                        font-size: Theme.font-display; font-weight: 600; overflow: elide;
                     }
                     Detail { text: Device.model; }
                 }
@@ -56,13 +56,19 @@ export component AppWindow inherits Window {
                     tint: Device.connected ? Theme.positive : Theme.warning; dot: true;
                 }
             }
-            if Device.error != "" || Device.notice != "" || Device.warning != "" || Device.agent-version-warning != "" || Device.agent-startup-notice != "": Rectangle {
-                background: Theme.card; border-width: 1px; border-radius: 6px; border-color: Theme.border;
+            if Device.error != "" || Device.notice != "" || Device.warning != "" || Device.agent-version-warning != "" || Device.agent-startup-notice != "": status-bar := Rectangle {
+                background: Theme.card; border-width: 1px; border-radius: Theme.control-radius; border-color: Theme.border;
+                clip: true;
+                property <color> bar-tint: Device.error != "" ? Theme.error
+                    : Device.agent-version-warning != "" || Device.warning != "" ? Theme.warning
+                    : Theme.positive;
+                // Left accent strip
+                Rectangle { x: 0; y: 0; width: 3px; height: parent.height; background: status-bar.bar-tint; }
                 HorizontalLayout {
-                    padding: 10px; spacing: 10px;
+                    padding: 10px; padding-left: 13px; spacing: 10px;
                     Detail {
                         text: Device.agent-version-warning != "" ? Device.agent-version-warning : Device.agent-startup-notice != "" ? Device.agent-startup-notice : Device.error != "" ? Device.error : Device.notice != "" ? Device.notice : Device.warning;
-                        color: Device.agent-version-warning != "" || Device.error != "" || Device.notice == "" ? Theme.warning : Theme.positive;
+                        color: status-bar.bar-tint;
                         horizontal-stretch: 1; vertical-alignment: center;
                     }
                     if Device.error == "" && Device.notice == "" && Device.conflict-warning && Device.page != Page.settings: Action {
@@ -91,7 +97,7 @@ export component AppWindow inherits Window {
     }
     if side.tooltip != "": Rectangle {
         x: 59px; y: side.tooltip-y + 4px; width: tip.preferred-width + 18px; height: 29px;
-        background: Theme.card; border-width: 1px; border-radius: 5px; border-color: Theme.accent;
+        background: Theme.card; border-width: 1px; border-radius: Theme.control-radius; border-color: Theme.accent;
         tip := Text {
             text: side.tooltip; color: Theme.primary; font-size: 12px;
             horizontal-alignment: center; vertical-alignment: center;

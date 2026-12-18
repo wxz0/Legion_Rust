@@ -12,7 +12,7 @@ component FanReading inherits VerticalLayout {
     Detail { text: root.label; }
     Text {
         text: root.speed; color: root.speed == "—" ? Theme.muted : Theme.primary;
-        font-size: 25px; font-weight: 650;
+        font-size: Theme.font-stat; font-weight: 650;
         accessible-role: text;
         accessible-label: root.label + "：" + (root.speed == "—" ? "无读数" : root.speed + " RPM");
     }
@@ -21,17 +21,19 @@ component FanReading inherits VerticalLayout {
 export component DashboardPage inherits VerticalLayout {
     spacing: Theme.gap;
     if Device.conservation-supported || Device.rapid || Device.graphics >= 0 || Device.game-live.badge != "": HorizontalLayout {
-        spacing: 7px; alignment: start;
+        spacing: 10px; alignment: start;
         if Device.conservation-supported: Badge {
             label: Device.conservation ? "电池养护开启" : "电池养护关闭";
-            tint: Device.conservation ? Theme.positive : Theme.muted; dot: true;
+            tint: Device.conservation ? Theme.positive : Theme.muted; dot: true; subtle: true;
         }
         if Device.graphics >= 0: Badge {
-            label: Device.graphics == 1 ? "独显直连" : "混合显卡"; dot: true;
+            label: Device.graphics == 1 ? "独显直连" : "混合显卡"; dot: true; subtle: true;
         }
-        if Device.rapid: Badge { label: "快充开启"; tint: Theme.positive; dot: true; }
+        if Device.rapid: Badge { label: "快充开启"; tint: Theme.positive; dot: true; subtle: true; }
         if Device.game-live.badge != "": Badge {
-            label: Device.game-live.badge; tint: Device.game-live.paused || Device.game-live.power-blocked ? Theme.warning : Theme.accent; dot: true;
+            label: Device.game-live.badge;
+            tint: Device.game-live.paused || Device.game-live.power-blocked ? Theme.warning : Theme.accent;
+            dot: true; subtle: true;
         }
     }
     if Device.modes.length > 0: ModeSelector {}

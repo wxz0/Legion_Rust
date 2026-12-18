@@ -1,15 +1,15 @@
 import { Theme } from "../theme/tokens.slint";
 
 export component Panel inherits Rectangle {
-    background: Theme.card; border-radius: Theme.radius; border-width: 1px; border-color: Theme.border;
+    background: Theme.card; border-radius: Theme.panel-radius; border-width: 1px; border-color: Theme.border;
     vertical-stretch: 0;
     @children
 }
 export component Heading inherits Text {
-    color: Theme.primary; font-size: 16px; font-weight: 650;
+    color: Theme.primary; font-size: Theme.font-heading; font-weight: 650;
 }
 export component Detail inherits Text {
-    color: Theme.muted; font-size: 13px; wrap: word-wrap;
+    color: Theme.muted; font-size: Theme.font-detail; wrap: word-wrap;
 }
 export component Divider inherits Rectangle {
     height: 1px; background: Theme.border;
@@ -21,16 +21,22 @@ export component Action inherits Rectangle {
     in property <bool> enabled: true;
     in property <bool> selected;
     in property <bool> danger;
-    in property <color> tint: danger ? Theme.performance : Theme.accent;
+    in property <bool> primary;
+    in property <color> tint: danger ? Theme.error : Theme.accent;
     in property <bool> flat;
     out property <bool> hovered: touch.has-hover;
     callback activated();
     height: 36px; vertical-stretch: 0;
     min-width: root.icon-only ? 36px : contents.min-width + 22px;
-    border-radius: 6px;
+    border-radius: Theme.control-radius;
     border-width: focus.has-focus || !root.flat ? 1px : 0px;
-    border-color: focus.has-focus || root.selected || root.danger ? root.tint : Theme.border;
-    background: root.selected ? Theme.selected : touch.has-hover && root.enabled ? Theme.hover : root.flat ? transparent : Theme.card;
+    border-color: root.primary || focus.has-focus || root.selected || root.danger ? root.tint : Theme.border;
+    background: root.primary ? (touch.has-hover && root.enabled ? root.tint.brighter(0.12) : root.tint)
+              : root.selected ? Theme.selected
+              : touch.has-hover && root.enabled ? Theme.hover
+              : root.flat ? transparent
+              : Theme.card;
+    animate background { duration: 100ms; easing: ease-out; }
     opacity: root.enabled ? 1 : 0.56;
     accessible-role: button; accessible-label: root.label; accessible-enabled: root.enabled;
     accessible-action-default => { if (root.enabled) { root.activated(); } }
@@ -40,11 +46,17 @@ export component Action inherits Rectangle {
         spacing: 9px; alignment: root.icon-only ? center : start;
         if root.symbol != "": Text {
             width: 20px; font-size: 15px; font-family: "Segoe Fluent Icons";
-            color: root.selected || root.danger ? root.tint : Theme.muted;
+            color: root.primary ? Theme.switch-thumb-on
+                 : root.selected || root.danger ? root.tint
+                 : Theme.muted;
             horizontal-alignment: center; vertical-alignment: center; text: root.symbol;
         }
         if !root.icon-only: Text {
-            text: root.label; color: root.selected || root.danger ? root.tint : Theme.primary; font-size: 13px;
+            text: root.label;
+            color: root.primary ? Theme.switch-thumb-on
+                 : root.selected || root.danger ? root.tint
+                 : Theme.primary;
+            font-size: Theme.font-detail;
             font-weight: root.selected || root.danger ? 650 : 450; vertical-alignment: center;
         }
     }
@@ -116,7 +128,7 @@ export component SettingRow inherits HorizontalLayout {
     in property <string> title;
     spacing: 12px; min-height: 36px; alignment: space-between;
     Text {
-        text: root.title; color: Theme.primary; font-size: 14px;
+        text: root.title; color: Theme.primary; font-size: Theme.font-body;
         vertical-alignment: center; horizontal-stretch: 1; overflow: elide;
     }
     HorizontalLayout {
@@ -143,7 +155,9 @@ export component Badge inherits Rectangle {
     in property <string> label;
     in property <color> tint: Theme.muted;
     in property <bool> dot: false;
-    border-radius: 5px; border-width: 1px; border-color: Theme.border; background: Theme.card;
+    in property <bool> subtle: false;
+    border-radius: Theme.control-radius; border-width: root.subtle ? 0px : 1px; border-color: Theme.border;
+    background: root.subtle ? transparent : Theme.card;
     height: 26px; horizontal-stretch: 0;
     HorizontalLayout {
         padding-left: 9px; padding-right: 9px; spacing: 6px; alignment: center;
@@ -151,7 +165,7 @@ export component Badge inherits Rectangle {
             width: 6px;
             Rectangle { y: (parent.height - 6px) / 2; width: 6px; height: 6px; border-radius: 3px; background: root.tint; }
         }
-        Text { text: root.label; color: root.tint; font-size: 12px; vertical-alignment: center; }
+        Text { text: root.label; color: root.tint; font-size: Theme.font-caption + 1px; vertical-alignment: center; }
     }
 }
 export component InfoRow inherits HorizontalLayout {
@@ -159,5 +173,43 @@ export component InfoRow inherits HorizontalLayout {
     in property <string> value;
     spacing: 12px; min-height: 27px;
     Detail { text: root.label; vertical-alignment: center; horizontal-stretch: 1; }
-    Text { text: root.value; vertical-alignment: center; color: Theme.primary; font-size: 13px; }
+    Text { text: root.value; vertical-alignment: center; color: Theme.primary; font-size: Theme.font-detail; }
+}
+
+export component SegmentedControl inherits Rectangle {
+    in property <[string]> options;
+    in property <int> value: -1;
+    in property <bool> enabled: true;
+    in property <color> tint: Theme.accent;
+    callback selected(int);
+    height: 36px; vertical-stretch: 0; horizontal-stretch: 0;
+    border-radius: Theme.control-radius; border-width: 1px; border-color: Theme.border;
+    background: Theme.switch-track; clip: true;
+    HorizontalLayout {
+        for option[i] in root.options: Rectangle {
+            property <bool> active: i == root.value;
+            min-width: seg-lbl.min-width + 24px;
+            background: active ? root.tint.transparentize(0.82)
+                      : seg-touch.has-hover && root.enabled ? Theme.hover
+                      : transparent;
+            animate background { duration: 100ms; easing: ease-out; }
+            if i > 0: Rectangle {
+                x: 0; y: 0; width: 1px; height: parent.height;
+                background: Theme.border;
+            }
+            seg-lbl := Text {
+                x: 12px; y: 0; width: parent.width - 24px; height: parent.height;
+                text: option;
+                color: active ? root.tint : root.enabled ? Theme.primary : Theme.muted;
+                font-size: Theme.font-detail;
+                font-weight: active ? 650 : 450;
+                vertical-alignment: center; horizontal-alignment: center;
+            }
+            seg-touch := TouchArea {
+                enabled: root.enabled && !active;
+                mouse-cursor: pointer;
+                clicked => { root.selected(i); }
+            }
+        }
+    }
 }
