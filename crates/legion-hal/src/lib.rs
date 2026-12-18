@@ -171,55 +171,89 @@ impl CpuOverclockBackend for MockOverclock {
     }
 }
 
+pub fn validate_gpu_offsets(
+    state: &GpuOverclockState,
+    core: i32,
+    mem: i32,
+) -> Result<(), HalError> {
+    if !state.supported {
+        return Err(HalError::Unsupported);
+    }
+    if state.asleep {
+        return Err(HalError::GpuAsleep);
+    }
+    // A safety reset remains possible on battery and in Quiet.
+    if (core, mem) == (0, 0) {
+        return Ok(());
+    }
+    if !state.ac_fit {
+        return Err(HalError::RequiresAc);
+    }
+    if !state.mode_allowed {
+        return Err(HalError::Unsupported);
+    }
+    let valid = |value: i32, low: i32, high: i32, step: u32| {
+        (low..=high).contains(&value) && step != 0 && value.abs_diff(low).is_multiple_of(step)
+    };
+    if !(-200..=200).contains(&core)
+        || !(-500..=400).contains(&mem)
+        || !valid(
+            core,
+            state.core_min_mhz,
+            state.core_max_mhz,
+            state.core_step_mhz,
+        )
+        || !valid(
+            mem,
+            state.mem_min_mhz,
+            state.mem_max_mhz,
+            state.mem_step_mhz,
+        )
+    {
+        return Err(HalError::InvalidValue);
+    }
+    Ok(())
+}
+
 impl GpuOverclockBackend for MockOverclock {
     fn state(&self) -> GpuOverclockState {
         self.gpu.clone()
     }
     fn set_enabled(&mut self, enabled: bool) -> Result<(), HalError> {
-        if enabled && (!self.gpu.mode_allowed || !self.gpu.ac_fit || self.gpu.asleep) {
-            return Err(HalError::Unsupported);
+        if enabled {
+            GpuOverclockBackend::apply_defaults(self)?;
+        } else {
+            GpuOverclockBackend::reset(self)?;
         }
         self.gpu.enabled = enabled;
-        self.gpu.active = enabled && !self.gpu.paused;
-        if !enabled {
-            self.gpu.core_offset_mhz = 0;
-            self.gpu.mem_offset_mhz = 0;
-            self.gpu.active = false;
-        }
         Ok(())
     }
     fn set_offsets(&mut self, core_mhz: i32, mem_mhz: i32) -> Result<(), HalError> {
-        if !self.gpu.mode_allowed || !self.gpu.ac_fit || self.gpu.asleep {
-            return Err(HalError::Unsupported);
-        }
-        if !(self.gpu.core_min_mhz..=self.gpu.core_max_mhz).contains(&core_mhz)
-            || !(self.gpu.mem_min_mhz..=self.gpu.mem_max_mhz).contains(&mem_mhz)
-        {
-            return Err(HalError::InvalidValue);
-        }
-        if (core_mhz - self.gpu.core_min_mhz) % self.gpu.core_step_mhz as i32 != 0
-            || (mem_mhz - self.gpu.mem_min_mhz) % self.gpu.mem_step_mhz as i32 != 0
-        {
-            return Err(HalError::InvalidValue);
-        }
+        validate_gpu_offsets(&self.gpu, core_mhz, mem_mhz)?;
         self.gpu.core_offset_mhz = core_mhz;
         self.gpu.mem_offset_mhz = mem_mhz;
-        self.gpu.active = self.gpu.enabled && (core_mhz != 0 || mem_mhz != 0);
+        self.gpu.active = (core_mhz, mem_mhz) != (0, 0);
+        self.gpu.enabled |= self.gpu.active;
         Ok(())
     }
     fn apply_defaults(&mut self) -> Result<(), HalError> {
         self.set_offsets(self.gpu.core_default_oc_mhz, self.gpu.mem_default_oc_mhz)
     }
     fn reset(&mut self) -> Result<(), HalError> {
-        self.gpu.core_offset_mhz = 0;
-        self.gpu.mem_offset_mhz = 0;
-        self.gpu.active = false;
-        Ok(())
+        self.set_offsets(0, 0)
     }
 }
 
 pub trait Hardware: Send + 'static {
     fn snapshot(&self) -> Snapshot;
+
+    fn gpu_oc_restore_requested(&mut self) -> impl Future<Output = bool> + Send {
+        std::future::ready(false)
+    }
+
+    fn refresh_gpu_oc(&mut self, _probe: bool) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
 
     #[cfg(windows)]
     fn thermal_monitor(&self) -> Option<backends::wmi::WmiHandle> {
@@ -380,6 +414,12 @@ impl Default for MockHardware {
 }
 
 impl MockHardware {
+    pub fn set_gpu_conditions(&mut self, ac_fit: bool, asleep: bool) {
+        self.overclock.gpu.ac_fit = ac_fit;
+        self.overclock.gpu.asleep = asleep;
+        self.advanced.gpu_oc = Some(self.overclock.gpu.clone());
+    }
+
     fn active_custom(&mut self) -> Result<&mut CustomPower, HalError> {
         self.advanced
             .custom_power
@@ -400,9 +440,12 @@ impl Hardware for MockHardware {
                     .is_some_and(|power| power.active);
         }
         if let Some(gpu) = advanced.gpu_oc.as_mut() {
-            gpu.mode_allowed = !matches!(self.mode, PerformanceMode::Quiet);
-            gpu.paused = matches!(self.mode, PerformanceMode::Quiet) && gpu.enabled;
-            gpu.active = gpu.enabled && !gpu.paused;
+            gpu.mode_allowed = self.mode != PerformanceMode::Quiet
+                || advanced
+                    .custom_power
+                    .as_ref()
+                    .is_some_and(|power| power.active);
+            gpu.paused = gpu.enabled && (!gpu.mode_allowed || !gpu.ac_fit || gpu.asleep);
         }
         Snapshot {
             mock: true,
@@ -445,6 +488,12 @@ impl Hardware for MockHardware {
     }
 
     async fn apply_advanced(&mut self, action: AdvancedAction) -> Result<(), HalError> {
+        self.overclock.gpu.mode_allowed = self.mode != PerformanceMode::Quiet
+            || self
+                .advanced
+                .custom_power
+                .as_ref()
+                .is_some_and(|power| power.active);
         match action {
             AdvancedAction::RefreshRate { hz } => {
                 let display = self
@@ -588,21 +637,12 @@ impl Hardware for MockHardware {
             }
             AdvancedAction::ResetCpuOverclock => CpuOverclockBackend::reset(&mut self.overclock)?,
             AdvancedAction::SetGpuOverclock { enabled } => {
-                if matches!(self.mode, PerformanceMode::Quiet) {
-                    return Err(HalError::Unsupported);
-                }
                 GpuOverclockBackend::set_enabled(&mut self.overclock, enabled)?
             }
             AdvancedAction::SetGpuOcOffsets { core_mhz, mem_mhz } => {
-                if matches!(self.mode, PerformanceMode::Quiet) {
-                    return Err(HalError::Unsupported);
-                }
                 GpuOverclockBackend::set_offsets(&mut self.overclock, core_mhz, mem_mhz)?
             }
             AdvancedAction::ApplyGpuOcDefaults => {
-                if matches!(self.mode, PerformanceMode::Quiet) {
-                    return Err(HalError::Unsupported);
-                }
                 GpuOverclockBackend::apply_defaults(&mut self.overclock)?
             }
             AdvancedAction::ResetGpuOverclock => GpuOverclockBackend::reset(&mut self.overclock)?,

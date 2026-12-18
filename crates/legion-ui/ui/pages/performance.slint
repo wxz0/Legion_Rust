@@ -44,6 +44,7 @@ component OcSlider inherits VerticalLayout {
     in property <bool> negative-display: false;
     callback apply(int);
     in-out property <int> draft: root.value;
+    changed value => { root.draft = root.value; }
     spacing: 4px;
     HorizontalLayout {
         Text { text: root.title; color: Theme.primary; font-size: 14px; horizontal-stretch: 1; vertical-alignment: center; }
@@ -87,6 +88,8 @@ component CpuOcSection inherits Panel {
 }
 
 component GpuOcSection inherits Panel {
+    property <bool> available: Device.connected && Device.writable && !Device.busy && Device.gpu-oc-supported && !Device.gpu-oc-asleep;
+    property <bool> can-apply: root.available && Device.gpu-oc-ready && Device.gpu-oc-mode-allowed;
     VerticalLayout {
         padding: 16px; spacing: 10px;
         HorizontalLayout {
@@ -97,39 +100,41 @@ component GpuOcSection inherits Panel {
         if Device.gpu-oc-asleep: Detail { text: "独显当前处于休眠，暂不写入偏移。"; }
         ToggleRow {
             title: "启用 GPU 超频"; checked: Device.gpu-oc-enabled;
-            enabled: Device.gpu-oc-supported && Device.gpu-oc-mode-allowed && !Device.gpu-oc-asleep && !Device.busy;
+            enabled: root.can-apply || (root.available && Device.gpu-oc-enabled);
             toggled(value) => { Device.set-gpu-oc(value); }
         }
         core := OcSlider {
             title: "核心频率偏移"; unit: "MHz"; value: Device.gpu-core-offset; low: Device.gpu-core-offset-min;
-            high: Device.gpu-core-offset-max; step: Device.gpu-core-offset-step; enabled: Device.gpu-oc-enabled && Device.gpu-oc-mode-allowed;
+            high: Device.gpu-core-offset-max; step: Device.gpu-core-offset-step; enabled: Device.gpu-oc-enabled && root.can-apply;
             apply(value) => { Device.apply-gpu-oc(value, Device.gpu-mem-offset); }
         }
         mem := OcSlider {
             title: "显存频率偏移"; unit: "MHz"; value: Device.gpu-mem-offset; low: Device.gpu-mem-offset-min;
-            high: Device.gpu-mem-offset-max; step: Device.gpu-mem-offset-step; enabled: Device.gpu-oc-enabled && Device.gpu-oc-mode-allowed;
+            high: Device.gpu-mem-offset-max; step: Device.gpu-mem-offset-step; enabled: Device.gpu-oc-enabled && root.can-apply;
             apply(value) => { Device.apply-gpu-oc(Device.gpu-core-offset, value); }
         }
         HorizontalLayout {
-            Action { label: "应用偏移"; enabled: Device.gpu-oc-enabled && !Device.busy; activated => { Device.apply-gpu-oc(core.draft, mem.draft); } }
-            Action { label: "恢复官方默认"; enabled: Device.gpu-oc-supported && !Device.busy; activated => { Device.apply-gpu-oc-defaults(); } }
-            Action { label: "归零重置"; danger: true; enabled: Device.gpu-oc-supported && !Device.busy; activated => { Device.reset-gpu-oc(); } }
+            Action { label: "应用偏移"; enabled: Device.gpu-oc-enabled && root.can-apply; activated => { Device.apply-gpu-oc(core.draft, mem.draft); } }
+            Action { label: "恢复官方默认"; enabled: root.can-apply; activated => { Device.apply-gpu-oc-defaults(); } }
+            Action { label: "归零重置"; danger: true; enabled: root.available; activated => { Device.reset-gpu-oc(); } }
         }
     }
 }
 
 export component PerformancePage inherits VerticalLayout {
     spacing: Theme.gap;
-    property <[string]> tab-options: Device.cpu-oc-supported && Device.gpu-oc-supported ? ["自定义模式", "CPU 超频", "GPU 超频"]
-        : Device.cpu-oc-supported ? ["自定义模式", "CPU 超频"]
-        : Device.gpu-oc-supported ? ["自定义模式", "GPU 超频"] : ["自定义模式"];
-    property <int> tab-index: Device.custom-mode ? Device.performance-tab
-        : Device.cpu-oc-supported ? Device.performance-tab - 1 : Device.performance-tab - 2;
-    property <int> logical-tab: Device.custom-mode ? Device.performance-tab
-        : Device.cpu-oc-supported ? Device.performance-tab + 1 : 2;
+    property <[string]> tab-options: Device.custom-mode
+        ? (Device.cpu-oc-supported && Device.gpu-oc-supported ? ["自定义模式", "CPU 超频", "GPU 超频"]
+            : Device.cpu-oc-supported ? ["自定义模式", "CPU 超频"]
+            : Device.gpu-oc-supported ? ["自定义模式", "GPU 超频"] : ["自定义模式"])
+        : (Device.cpu-oc-supported && Device.gpu-oc-supported ? ["CPU 超频", "GPU 超频"]
+            : Device.cpu-oc-supported ? ["CPU 超频"] : ["GPU 超频"]);
+    property <int> logical-tab: Device.performance-tab;
+    property <int> tab-index: logical-tab == 2 ? tab-options.length - 1 : logical-tab == 1 && Device.custom-mode ? 1 : 0;
     if tab-options.length > 1: SegmentedControl {
         options: root.tab-options; value: root.tab-index; enabled: !Device.busy;
-        selected(index) => { Device.performance-tab = Device.custom-mode ? index : Device.cpu-oc-supported ? index + 1 : index + 2; }
+        selected(index) => { Device.performance-tab = Device.custom-mode && index == 0 ? 0
+            : Device.gpu-oc-supported && index == root.tab-options.length - 1 ? 2 : 1; }
     }
     if root.logical-tab == 0 && (Device.limits.length > 0 || Device.fan-full-speed >= 0): Panel {
         VerticalLayout {

@@ -63,6 +63,9 @@ impl Client {
     pub async fn refresh_host_settings(&self) -> Result<Snapshot, IpcError> {
         self.request(Call::RefreshHostSettings).await
     }
+    pub async fn refresh_gpu_oc(&self) -> Result<Snapshot, IpcError> {
+        self.request(Call::RefreshGpuOc).await
+    }
     pub async fn manage_conflict_suite(
         &self,
         suite: legion_common::ConflictSuite,

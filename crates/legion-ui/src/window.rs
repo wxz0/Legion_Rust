@@ -144,6 +144,7 @@ fn send_event(events: &ui_channel::Sender<Event>, event: Event) {
 #[derive(Clone, Copy, PartialEq)]
 enum Demand {
     Dormant,
+    GpuOc,
     State,
     Game,
     Overlay,
@@ -381,6 +382,11 @@ pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::
             || native_handle.is_some_and(|handle| unsafe { IsIconic(handle) } != 0)
         {
             Demand::Dormant
+        } else if device.get_page() == Page::Performance
+            && device.get_performance_tab() == 2
+            && device.get_gpu_oc_supported()
+        {
+            Demand::GpuOc
         } else {
             page_demand(
                 device.get_page(),
@@ -1000,6 +1006,23 @@ async fn observe(
 async fn observe_while(client: &Client, events: &ui_channel::Sender<Event>, demand: Demand) {
     match demand {
         Demand::Dormant => std::future::pending::<()>().await,
+        Demand::GpuOc => {
+            // Probe once on entry. Recheck a sleeping adapter at low frequency,
+            // using the same cached snapshots as other pages while awake.
+            let mut probe = true;
+            loop {
+                let result = if probe {
+                    client.refresh_gpu_oc().await
+                } else {
+                    client.snapshot().await
+                };
+                probe = result.as_ref().map_or(true, |s| {
+                    s.advanced.gpu_oc.as_ref().is_some_and(|gpu| gpu.asleep)
+                });
+                send_snapshot(events, result);
+                tokio::time::sleep(Duration::from_secs(if probe { 8 } else { 3 })).await;
+            }
+        }
         Demand::Settings => loop {
             // Ask the live host only if it advertises the new optional settings block.
             // Older v1 Agents still link normally and simply don't expose the new controls.

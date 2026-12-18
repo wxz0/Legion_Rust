@@ -5,7 +5,7 @@ use legion_common::{
     HalError, HardwareEvent, KeyboardKind, PerformanceMode, Snapshot,
 };
 use legion_hal::{
-    Hardware,
+    GpuOverclockBackend, Hardware,
     backends::{
         battery as battery_pack, display,
         energy_drv::EnergyDriver,
@@ -33,6 +33,7 @@ enum WhiteKeyboardBackend {
 }
 
 pub struct WindowsHardware {
+    gpu_oc: Option<gpu::NvApiGpuOc>,
     white_keyboard: Option<WhiteKeyboardBackend>,
     peripheral_locks: PeripheralLocks,
     wmi: WmiHandle,
@@ -185,6 +186,18 @@ impl WindowsHardware {
             PeripheralLocks::default()
         };
         machine.applied_quirks.clone_from(&policy.applied);
+        let gpu_oc = if lenovo
+            && machine.drivers.lenovo_wmi == DriverStatus::Ready
+            && !policy.disabled.contains(&Feature::GpuOverclock)
+        {
+            gpu::NvApiGpuOc::detect(&wmi)
+                .await
+                .inspect_err(|error| tracing::debug!(%error,"GPU overclock unavailable"))
+                .ok()
+        } else {
+            None
+        };
+        advanced.gpu_oc = gpu_oc.as_ref().map(GpuOverclockBackend::state);
         let snapshot = Snapshot {
             mock: false,
             agent_version: None,
@@ -199,6 +212,7 @@ impl WindowsHardware {
             extensions: None,
         };
         Ok(Self {
+            gpu_oc,
             white_keyboard,
             peripheral_locks,
             wmi,
@@ -253,6 +267,30 @@ impl WindowsHardware {
 }
 
 impl Hardware for WindowsHardware {
+    async fn gpu_oc_restore_requested(&mut self) -> bool {
+        self.gpu_oc.is_some()
+            && self
+                .wmi
+                .gpu_oc_restore_requested()
+                .await
+                .inspect_err(|error| tracing::debug!(%error,"GPU OC restore flag unavailable"))
+                .unwrap_or(false)
+    }
+
+    async fn refresh_gpu_oc(&mut self, probe: bool) {
+        if let Some(gpu) = self.gpu_oc.as_mut() {
+            let result = gpu.refresh(&self.wmi, probe).await;
+            let mut state = gpu.state();
+            if let Err(error) = result {
+                tracing::debug!(%error,"GPU OC refresh blocked");
+                state.asleep = matches!(error, HalError::GpuAsleep);
+                state.mode_allowed = false;
+                state.warning = Some("暂时无法确认独显状态或驱动偏移范围，已阻止超频。".into());
+            }
+            self.snapshot.advanced.gpu_oc = Some(state);
+        }
+    }
+
     fn thermal_monitor(&self) -> Option<WmiHandle> {
         self.snapshot
             .machine
@@ -278,6 +316,7 @@ impl Hardware for WindowsHardware {
                 Feature::FlipToStart => state.advanced.flip_to_start = None,
                 Feature::InstantBoot => state.advanced.instant_boot = None,
                 Feature::CustomPower => state.advanced.custom_power = None,
+                Feature::GpuOverclock => state.advanced.gpu_oc = None,
                 Feature::CustomFanCurve => {
                     if let Some(mode) = state.advanced.custom_power.as_mut() {
                         mode.firmware_fans.clear();
@@ -324,6 +363,15 @@ impl Hardware for WindowsHardware {
     }
 
     async fn refresh(&mut self) {
+        if let Some(gpu) = self.gpu_oc.as_mut() {
+            gpu.refresh_power();
+            let mut state = gpu.state();
+            if let Some(prev) = self.snapshot.advanced.gpu_oc.as_ref() {
+                state.warning.clone_from(&prev.warning);
+                state.mode_allowed = prev.mode_allowed;
+            }
+            self.snapshot.advanced.gpu_oc = Some(state);
+        }
         let was_custom = self
             .snapshot
             .advanced
@@ -547,11 +595,11 @@ impl Hardware for WindowsHardware {
             AdvancedAction::SetCpuOverclock { .. }
             | AdvancedAction::SetCpuOcParam { .. }
             | AdvancedAction::ApplyCpuOcDefaults
-            | AdvancedAction::ResetCpuOverclock
-            | AdvancedAction::SetGpuOverclock { .. }
+            | AdvancedAction::ResetCpuOverclock => Feature::CustomPower,
+            AdvancedAction::SetGpuOverclock { .. }
             | AdvancedAction::SetGpuOcOffsets { .. }
             | AdvancedAction::ApplyGpuOcDefaults
-            | AdvancedAction::ResetGpuOverclock => Feature::CustomPower,
+            | AdvancedAction::ResetGpuOverclock => Feature::GpuOverclock,
             AdvancedAction::FanFullSpeed { .. }
             | AdvancedAction::FanTable { .. }
             | AdvancedAction::ResetFanTable => Feature::CustomFanCurve,
@@ -742,11 +790,24 @@ impl Hardware for WindowsHardware {
             AdvancedAction::SetCpuOverclock { .. }
             | AdvancedAction::SetCpuOcParam { .. }
             | AdvancedAction::ApplyCpuOcDefaults
-            | AdvancedAction::ResetCpuOverclock
-            | AdvancedAction::SetGpuOverclock { .. }
+            | AdvancedAction::ResetCpuOverclock => Err(HalError::Unsupported),
+            action @ (AdvancedAction::SetGpuOverclock { .. }
             | AdvancedAction::SetGpuOcOffsets { .. }
             | AdvancedAction::ApplyGpuOcDefaults
-            | AdvancedAction::ResetGpuOverclock => Err(HalError::Unsupported),
+            | AdvancedAction::ResetGpuOverclock) => {
+                if !self
+                    .snapshot
+                    .machine
+                    .as_ref()
+                    .is_some_and(|machine| machine.drivers.lenovo_wmi == DriverStatus::Ready)
+                {
+                    return Err(HalError::AccessDenied);
+                }
+                let gpu = self.gpu_oc.as_mut().ok_or(HalError::Unsupported)?;
+                let result = gpu.apply(&self.wmi, action).await;
+                self.snapshot.advanced.gpu_oc = Some(gpu.state());
+                result
+            }
             action @ (AdvancedAction::KeyboardColor { .. }
             | AdvancedAction::KeyboardZones { .. }) => {
                 if self.snapshot.advanced.keyboard != Some(KeyboardKind::FourZone) {

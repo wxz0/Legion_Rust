@@ -179,6 +179,47 @@ fn performance_page_exposes_mock_overclock_tabs_and_renamed_sidebar() {
 }
 
 #[test]
+fn gpu_oc_tab_without_cpu_checks_power_and_falls_back_when_removed() {
+    i_slint_backend_testing::init_no_event_loop();
+    let window = AppWindow::new().unwrap();
+    window.window().set_size(PhysicalSize::new(1020, 900));
+    window.show().unwrap();
+    let device = window.global::<Device>();
+    let mut view = ViewState::default();
+    let mut snapshot = MockHardware::default().snapshot();
+    snapshot.advanced.cpu_oc = None;
+    view.update(&window, snapshot.clone());
+    device.set_page(Page::Performance);
+    ElementHandle::find_by_accessible_label(&window, "GPU 超频")
+        .next()
+        .unwrap()
+        .mock_single_click(PointerEventButton::Left);
+    assert_eq!(device.get_performance_tab(), 2);
+    let clicks = Rc::new(Cell::new(0));
+    let count = clicks.clone();
+    device.on_set_gpu_oc(move |_| count.set(count.get() + 1));
+    let toggle = || {
+        ElementHandle::find_by_accessible_label(&window, "启用 GPU 超频")
+            .find(|el| el.accessible_role() == Some(AccessibleRole::Switch))
+            .unwrap()
+            .mock_single_click(PointerEventButton::Left)
+    };
+    toggle();
+    assert_eq!(clicks.get(), 1);
+    for (ac, asleep) in [(false, false), (true, true)] {
+        let gpu = snapshot.advanced.gpu_oc.as_mut().unwrap();
+        gpu.ac_fit = ac;
+        gpu.asleep = asleep;
+        view.update(&window, snapshot.clone());
+        toggle();
+        assert_eq!(clicks.get(), 1);
+    }
+    snapshot.advanced.gpu_oc = None;
+    view.update(&window, snapshot);
+    assert_eq!(device.get_performance_tab(), 0);
+}
+
+#[test]
 fn sidebar_routes_only_supported_hardware_and_keeps_theme_available_when_collapsed() {
     i_slint_backend_testing::init_no_event_loop();
     let window = AppWindow::new().unwrap();

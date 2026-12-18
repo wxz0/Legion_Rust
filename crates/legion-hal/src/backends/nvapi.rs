@@ -1,4 +1,5 @@
 use legion_common::GpuProcess;
+pub(super) mod oc;
 use std::ffi::c_void;
 
 use windows_sys::Win32::{
@@ -146,6 +147,7 @@ struct ThermalSensor {
 }
 
 pub struct NvApi {
+    query: Query,
     _library: SystemLibrary,
     unload: StatusFn,
     enumerate: Enumerate,
@@ -194,6 +196,7 @@ impl NvApi {
             return None;
         }
         Some(Self {
+            query,
             _library: library,
             unload,
             enumerate,

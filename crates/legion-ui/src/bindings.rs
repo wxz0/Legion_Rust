@@ -183,6 +183,18 @@ impl ViewState {
         }
         let gpu_oc = snapshot.advanced.gpu_oc.as_ref();
         device.set_gpu_oc_supported(gpu_oc.is_some_and(|state| state.supported));
+        let tabs = [
+            device.get_custom_mode(),
+            device.get_cpu_oc_supported(),
+            device.get_gpu_oc_supported(),
+        ];
+        if tabs.get(device.get_performance_tab() as usize) != Some(&true) {
+            device.set_performance_tab(tabs.iter().position(|v| *v).unwrap_or(0) as i32);
+        }
+        device.set_gpu_oc_ready(
+            gpu_oc.is_some_and(|state| state.ac_fit && !state.asleep)
+                && snapshot.conflicts.as_ref().is_some_and(Vec::is_empty),
+        );
         device.set_gpu_oc_mode_allowed(
             gpu_oc.is_some_and(|state| state.mode_allowed) && matches!(active, Some(1..=3)),
         );

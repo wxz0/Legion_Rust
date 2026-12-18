@@ -206,6 +206,7 @@ mod windows {
 
         async fn dispatch(&self, call: Call) -> Result<Snapshot, ApiError> {
             let result = match call {
+                Call::RefreshGpuOc => return Ok(self.service.refresh_gpu_oc().await),
                 Call::GetState | Call::Subscribe | Call::SubscribePassive | Call::Shutdown => {
                     return Ok(self.service.snapshot());
                 }
@@ -410,7 +411,12 @@ mod windows {
         };
         let server = Server::bind(endpoint)?;
         if options.mock {
-            serve(options, server, MockHardware::default()).await
+            let mut hardware = MockHardware::default();
+            hardware.set_gpu_conditions(
+                matches!(options.mock_power.unwrap_or_default(), MockPower::Ac),
+                false,
+            );
+            serve(options, server, hardware).await
         } else {
             serve(
                 options,
@@ -429,6 +435,9 @@ mod windows {
         let mock = options.mock;
         tracing::info!(mock, "starting legion agent");
         let service = Arc::new(LegionService::new(hardware));
+        service
+            .initialize_gpu_oc(options.mock_game_dir.clone())
+            .await;
         service.set_agent_version(env!("CARGO_PKG_VERSION"));
         let automation_path = match options.automation {
             Some(ref path) => std::path::absolute(path)?,
@@ -524,6 +533,7 @@ mod windows {
             () = handle_tray(&service, Desktop::next_to(&exe), tray_actions) => Ok(()),
             () = service.watch_games(watched_games) => Ok(()),
             () = service.expire_leases() => Ok(()),
+            () = service.watch_gpu_oc() => Ok(()),
             () = sync_plugin_ui_on_state_change(&service, plugins.clone(), pipelines.clone()) => Ok(()),
             () = automate(&service, plugins, pipelines, events) => Ok(()),
             result = tokio::signal::ctrl_c() => result,

@@ -1,6 +1,7 @@
 mod arbitration;
 mod automation;
 pub mod game_scheduler;
+mod gpu_oc;
 #[cfg(windows)]
 pub mod overlay_config;
 #[cfg(windows)]
@@ -29,7 +30,8 @@ use game_scheduler::ManualOverrideEvent;
 use game_scheduler::SoftwareMode;
 
 pub struct LegionService<H> {
-    hardware: Mutex<(H, Arbiter)>,
+    hardware: Mutex<(H, Arbiter, gpu_oc::Guard)>,
+    gpu_changed: Notify,
     state: watch::Sender<Snapshot>,
     control_state: watch::Sender<(Option<PerformanceMode>, Option<bool>)>,
     events: broadcast::Sender<AutomationEvent>,
@@ -62,7 +64,8 @@ impl<H: Hardware> LegionService<H> {
             watch::channel((snapshot.performance_mode, snapshot.battery_conservation)).0;
         let (state, _) = watch::channel(snapshot);
         Self {
-            hardware: Mutex::new((hardware, Arbiter::default())),
+            hardware: Mutex::new((hardware, Arbiter::default(), gpu_oc::Guard::default())),
+            gpu_changed: Notify::new(),
             state,
             control_state,
             events: broadcast::channel(32).0,
@@ -146,7 +149,7 @@ impl<H: Hardware> LegionService<H> {
             return Err(HalError::Unsupported);
         }
         let mut controlled = self.hardware.lock().await;
-        let (hardware, arbiter) = &mut *controlled;
+        let (hardware, arbiter, gpu) = &mut *controlled;
         let before = hardware.snapshot();
         let active = before
             .advanced
@@ -191,7 +194,7 @@ impl<H: Hardware> LegionService<H> {
                         tracing::warn!(%restore, "could not restore power limit after applying preset");
                     }
                 }
-                self.publish(hardware.snapshot());
+                self.publish(gpu.snapshot(hardware.snapshot()));
                 return Err(error);
             }
             applied.push(previous);
@@ -210,7 +213,7 @@ impl<H: Hardware> LegionService<H> {
             }
             self.lease_changed.notify_one();
         }
-        Ok(self.publish(hardware.snapshot()))
+        Ok(self.publish(gpu.snapshot(hardware.snapshot())))
     }
 
     pub async fn apply(
@@ -219,17 +222,33 @@ impl<H: Hardware> LegionService<H> {
         action: ControlAction,
     ) -> Result<Snapshot, HalError> {
         if matches!(&action, ControlAction::Device { command }
-            if (matches!(command, AdvancedAction::RestartDiscreteGpu) && origin != ControlOrigin::User)
+            if ((matches!(command, AdvancedAction::RestartDiscreteGpu) || command.is_gpu_oc()) && origin != ControlOrigin::User)
                 || (command.is_peripheral_lock() && !matches!(origin, ControlOrigin::User | ControlOrigin::GameScheduler)))
         {
             return Err(HalError::Unsupported);
         }
         let mut controlled = self.hardware.lock().await;
-        let (hardware, arbiter) = &mut *controlled;
+        let (hardware, arbiter, gpu) = &mut *controlled;
         let before = hardware.snapshot();
         arbiter.check(&action, &origin, Instant::now())?;
-        let result = write(hardware, action.clone()).await;
-        let snapshot = self.publish(hardware.snapshot());
+        let result = match &action {
+            ControlAction::Device { command } if command.is_gpu_oc() => {
+                gpu.command(hardware, command).await
+            }
+            _ => write(hardware, action.clone()).await,
+        };
+        if matches!(
+            action,
+            ControlAction::Performance { .. }
+                | ControlAction::Device {
+                    command: AdvancedAction::ActivateCustomMode
+                }
+        ) {
+            hardware.refresh_gpu_oc(false).await;
+            gpu.reconcile(hardware, false).await;
+        }
+        self.gpu_changed.notify_one();
+        let snapshot = self.publish(gpu.snapshot(hardware.snapshot()));
         if result.is_ok() {
             self.record_write(&action, &origin);
             arbiter.set(action, origin, &before, Instant::now());
@@ -240,15 +259,28 @@ impl<H: Hardware> LegionService<H> {
 
     pub async fn release_plugins(&self, ids: &[String]) {
         let mut controlled = self.hardware.lock().await;
-        let (hardware, arbiter) = &mut *controlled;
+        let (hardware, arbiter, gpu) = &mut *controlled;
         let restore = arbiter.release(&hardware.snapshot(), ids, Instant::now());
         for action in restore {
             match write(hardware, action.clone()).await {
-                Ok(()) => self.record_software_mode(&action),
+                Ok(()) => {
+                    self.record_software_mode(&action);
+                    if matches!(
+                        action,
+                        ControlAction::Performance { .. }
+                            | ControlAction::Device {
+                                command: AdvancedAction::ActivateCustomMode
+                            }
+                    ) {
+                        hardware.refresh_gpu_oc(false).await;
+                        gpu.reconcile(hardware, false).await;
+                        self.gpu_changed.notify_one();
+                    }
+                }
                 Err(error) => tracing::warn!(%error, "could not restore state after plugin lease"),
             }
         }
-        self.publish(hardware.snapshot());
+        self.publish(gpu.snapshot(hardware.snapshot()));
     }
 
     pub async fn expire_leases(&self) {
@@ -440,15 +472,32 @@ impl<H: Hardware> LegionService<H> {
         use tokio::sync::broadcast::error::RecvError;
         let source = self.hardware.lock().await.0.events();
         let mut last_power = None;
+        let mut last_resume: Option<Instant> = None;
         let mut last_refresh_hotkey: Option<Instant> = None;
         if let Some(mut events) = source {
             loop {
                 let trigger = match events.recv().await {
-                    Ok(HardwareEvent::Suspend) => Some(Trigger::Suspend),
+                    Ok(HardwareEvent::Suspend) => {
+                        last_resume = None;
+                        self.hardware.lock().await.2.suspend();
+                        self.gpu_changed.notify_one();
+                        Some(Trigger::Suspend)
+                    }
                     Ok(HardwareEvent::Resume) => {
+                        // The native window and WMI can both report the same wake.
+                        if last_resume
+                            .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(5))
+                        {
+                            continue;
+                        }
+                        last_resume = Some(Instant::now());
                         let mut controlled = self.hardware.lock().await;
-                        controlled.0.resume().await;
-                        self.publish(controlled.0.snapshot());
+                        let (hw, _, gpu) = &mut *controlled;
+                        hw.resume().await;
+                        hw.refresh_gpu_oc(false).await;
+                        gpu.reconcile(hw, true).await;
+                        self.gpu_changed.notify_one();
+                        self.publish(gpu.snapshot(hw.snapshot()));
                         Some(Trigger::Resume)
                     }
                     Ok(HardwareEvent::ThermalModeChanged) => self
@@ -477,7 +526,7 @@ impl<H: Hardware> LegionService<H> {
                         last_refresh_hotkey = Some(now);
                         let mut controlled = self.hardware.lock().await;
                         controlled.0.refresh_rate_hotkey().await;
-                        self.publish(controlled.0.snapshot());
+                        self.publish(controlled.2.snapshot(controlled.0.snapshot()));
                         None
                     }
                     Ok(HardwareEvent::DisplayChanged) => {
@@ -485,6 +534,14 @@ impl<H: Hardware> LegionService<H> {
                         Some(Trigger::DisplayChanged)
                     }
                     Ok(HardwareEvent::PowerSourceChanged) => {
+                        {
+                            let mut controlled = self.hardware.lock().await;
+                            let (hw, _, gpu) = &mut *controlled;
+                            hw.refresh_gpu_oc(false).await;
+                            gpu.reconcile(hw, false).await;
+                            self.gpu_changed.notify_one();
+                            self.publish(gpu.snapshot(hw.snapshot()));
+                        }
                         self.refresh(false).await;
                         let current = match power_status().ok().map(|status| status.ACLineStatus) {
                             Some(1) => Some(Trigger::OnAc),
@@ -524,16 +581,24 @@ impl<H: Hardware> LegionService<H> {
             if locks {
                 controlled.0.refresh_peripheral_locks().await;
             }
-            self.publish(controlled.0.snapshot());
+            self.publish(controlled.2.snapshot(controlled.0.snapshot()));
         }
     }
 
     async fn refresh(&self, from_hotkey: bool) -> bool {
         let mut controlled = self.hardware.lock().await;
-        let (hardware, arbiter) = &mut *controlled;
+        let (hardware, arbiter, gpu) = &mut *controlled;
         let before = hardware.snapshot();
         hardware.refresh().await;
-        let after = hardware.snapshot();
+        let current = hardware.snapshot();
+        if from_hotkey
+            || SoftwareMode::from_snapshot(&before) != SoftwareMode::from_snapshot(&current)
+        {
+            hardware.refresh_gpu_oc(false).await;
+        }
+        gpu.reconcile(hardware, false).await;
+        self.gpu_changed.notify_one();
+        let after = gpu.snapshot(hardware.snapshot());
         let now = Instant::now();
         let external = from_hotkey && self.is_external_thermal_change(&before, &after, now);
         if external && let Some(mode) = SoftwareMode::from_snapshot(&after) {
@@ -636,7 +701,7 @@ impl<H: Hardware> LegionService<H> {
                             let mut controlled = self.hardware.lock().await;
                             controlled.0.refresh_white_backlight().await;
                             controlled.0.refresh_peripheral_locks().await;
-                            self.publish(controlled.0.snapshot());
+                            self.publish(controlled.2.snapshot(controlled.0.snapshot()));
                         }
                         sample_number = sample_number.wrapping_add(1);
                     }

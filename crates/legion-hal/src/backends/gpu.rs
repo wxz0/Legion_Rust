@@ -4,6 +4,8 @@ use super::{
     power::power_status,
 };
 use legion_common::{DiscreteGpu, GpuProcess, GpuRuntimeState as State, HalError};
+mod oc;
+pub use oc::NvApiGpuOc;
 use std::{os::windows::process::CommandExt, process::Command, thread, time::Duration};
 use windows_sys::{
     Win32::{

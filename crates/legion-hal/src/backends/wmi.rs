@@ -8,6 +8,7 @@ use windows_sys::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUn
 use wmi::{IWbemClassWrapper, Variant, WMIConnection, WMIError};
 
 mod flip_to_start;
+pub(crate) mod gpu_oc;
 mod graphics;
 pub use graphics::OdBackend;
 mod instant_boot;
@@ -604,7 +605,7 @@ fn decode_mode(data: u32) -> Option<PerformanceMode> {
     match data {
         1 => Some(PerformanceMode::Quiet),
         2 => Some(PerformanceMode::Balanced),
-        3 => Some(PerformanceMode::Performance),
+        3 | 0xe0 => Some(PerformanceMode::Performance),
         _ => None,
     }
 }

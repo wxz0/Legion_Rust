@@ -188,6 +188,8 @@ pub struct Request {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "method", content = "params")]
 pub enum Call {
+    #[serde(rename = "gpu_oc.refresh")]
+    RefreshGpuOc,
     #[serde(rename = "settings.refresh")]
     RefreshHostSettings,
     #[serde(rename = "settings.conflict_suite")]
@@ -295,6 +297,7 @@ impl Call {
                 | Self::Subscribe
                 | Self::SubscribePassive
                 | Self::RefreshHostSettings
+                | Self::RefreshGpuOc
                 | Self::GameSchedulerGetConfig
                 | Self::GameSchedulerDiscoverGames
                 | Self::OverlayGetConfig
@@ -422,7 +425,7 @@ impl From<&HalError> for ApiError {
             HalError::Unsupported => Self::Unsupported,
             HalError::AccessDenied => Self::AccessDenied,
             HalError::RequiresAc => Self::RequiresAc,
-            HalError::Conflict => Self::Conflict,
+            HalError::Conflict | HalError::GpuAsleep => Self::Conflict,
             HalError::InvalidValue => Self::InvalidValue,
             HalError::ControlLease => Self::ControlLease,
             HalError::Backend(_) => Self::Backend,

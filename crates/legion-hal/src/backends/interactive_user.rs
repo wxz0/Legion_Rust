@@ -58,6 +58,12 @@ fn query<T>(token: &OwnedHandle, kind: i32, info: &mut T) -> io::Result<()> {
     }
 }
 
+pub(crate) fn agent_elevated() -> bool {
+    current()
+        .and_then(|token| is_elevated(&token))
+        .unwrap_or(false)
+}
+
 fn is_elevated(token: &OwnedHandle) -> io::Result<bool> {
     let mut level = TOKEN_ELEVATION::default();
     query(token, TokenElevation, &mut level)?;

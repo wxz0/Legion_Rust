@@ -198,6 +198,12 @@ async fn dispatch_snapshot(handler: &impl Handler, request: Request) -> Result<S
     if matches!(request.call, Call::Shutdown) && !request.lifecycle {
         return Err(ApiError::Unsupported);
     }
+    if !request.overclock_controls
+        && (matches!(request.call, Call::RefreshGpuOc)
+            || matches!(&request.call,Call::Apply(command) if command.is_gpu_oc()))
+    {
+        return Err(ApiError::Unsupported);
+    }
     if (!request.godmode_v2
         || !request.power_settings
         || !request.display_controls

@@ -530,6 +530,16 @@ pub enum HardwareEvent {
 }
 
 impl AdvancedAction {
+    pub const fn is_gpu_oc(&self) -> bool {
+        matches!(
+            self,
+            Self::SetGpuOverclock { .. }
+                | Self::SetGpuOcOffsets { .. }
+                | Self::ApplyGpuOcDefaults
+                | Self::ResetGpuOverclock
+        )
+    }
+
     pub const fn is_display_extension(&self) -> bool {
         match self {
             Self::GraphicsMode { mode } => mode.is_extended(),
@@ -702,6 +712,8 @@ impl From<&HalError> for DriverStatus {
 
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum HalError {
+    #[error("discrete GPU is asleep or its power state is unknown")]
+    GpuAsleep,
     #[error("unsupported hardware feature")]
     Unsupported,
     #[error("hardware access denied")]
