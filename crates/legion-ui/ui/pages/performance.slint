@@ -118,9 +118,10 @@ component GpuOcSection inherits Panel {
         padding: 16px; spacing: 10px;
         HorizontalLayout {
             Heading { text: "GPU 超频"; horizontal-stretch: 1; }
-            Badge { label: !Device.connected || !Device.gpu-oc-confirmed ? "未确认"
-                : Device.gpu-oc-enabled ? "偏移已生效" : Device.gpu-oc-paused ? "已暂停" : "已关闭"; }
-            Action { label: "刷新状态"; enabled: Device.connected && !Device.busy; activated => { Device.refresh-gpu-oc(); } }
+            if !Device.connected || !Device.gpu-oc-confirmed || !Device.gpu-oc-enabled: Badge {
+                label: !Device.connected || !Device.gpu-oc-confirmed ? "未确认"
+                    : Device.gpu-oc-paused ? "已暂停" : "已关闭";
+            }
         }
         if Device.gpu-oc-warning != "": Detail { text: Device.gpu-oc-warning; }
         if Device.connected && Device.gpu-oc-detail != "": Detail { text: Device.gpu-oc-detail; }

@@ -68,7 +68,6 @@ enum Command {
     Overlay(OverlayRequest),
     PowerPreset(Vec<PowerSetting>),
     RefreshHost,
-    RefreshGpuOc,
     StopConflict(legion_common::ConflictSuite),
     StopAllConflicts(Vec<legion_common::ConflictSuite>),
     AgentAutostart(bool),
@@ -583,8 +582,6 @@ fn bind_commands(
     });
     let send = submitter(window, queue.clone());
     device.on_reset_cpu_oc(move || send(Command::Advanced(AdvancedAction::ResetCpuOverclock)));
-    let send = submitter(window, queue.clone());
-    device.on_refresh_gpu_oc(move || send(Command::RefreshGpuOc));
     let send = submitter(window, queue.clone());
     device.on_set_gpu_oc(move |enabled| {
         send(Command::Advanced(AdvancedAction::SetGpuOverclock {
@@ -1135,7 +1132,6 @@ async fn apply_commands(
             }
             Command::PowerPreset(limits) => client.apply_power_preset(limits).await,
             Command::RefreshHost => client.refresh_host_settings().await,
-            Command::RefreshGpuOc => client.refresh_gpu_oc().await,
             Command::StopConflict(suite) => client.manage_conflict_suite(suite, true).await,
             Command::StopAllConflicts(suites) => {
                 let mut latest = None;
