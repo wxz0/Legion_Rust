@@ -254,8 +254,7 @@ impl WindowsHardware {
                 Err(HalError::Unsupported) => self.snapshot.advanced.cpu_oc = None,
                 Err(error) => {
                     tracing::debug!(%error, "CPU OC refresh blocked");
-                    state.mode_allowed = false;
-                    state.warning = Some("暂时无法读取 CPU 超频状态，已阻止写入。".into());
+                    state.invalidate_readback();
                 }
             }
         }

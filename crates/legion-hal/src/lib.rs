@@ -45,6 +45,9 @@ impl Default for MockOverclock {
         Self {
             cpu: CpuOverclockState {
                 supported: true,
+                hardware_supported: Some(true),
+                firmware_open: Some(true),
+                effective: Some(false),
                 bios_oc_enabled: true,
                 firmware: None,
                 mode_allowed: true,
@@ -72,7 +75,7 @@ impl Default for MockOverclock {
                     CpuOcParam {
                         tune_id: 0x414D4402,
                         mode: 17,
-                        name: "PBO 加速频率上限".into(),
+                        name: "最大加速频率偏移".into(),
                         unit: "MHz".into(),
                         value: 0,
                         min: 0,

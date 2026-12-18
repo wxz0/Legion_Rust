@@ -25,6 +25,8 @@ pub(crate) fn apply(
     mut send: impl FnMut(Write) -> Result<(), HalError>,
 ) -> Result<(), HalError> {
     if !state.supported
+        || state.firmware_open != Some(true)
+        || state.hardware_supported == Some(false)
         || state
             .firmware
             .as_ref()
@@ -99,16 +101,19 @@ pub(crate) fn apply(
 
     if toggle == Some(true) {
         send(Write::Enable(true))?;
+        state.effective = None;
         state.enabled = true;
         state.reboot_required = true;
     }
     for (index, value, write) in writes {
         send(write)?;
+        state.effective = None;
         state.params[index].value = value;
         state.reboot_required = true;
     }
     if toggle == Some(false) {
         send(Write::Enable(false))?;
+        state.effective = None;
         state.enabled = false;
         state.reboot_required = true;
     }

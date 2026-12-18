@@ -151,6 +151,27 @@ impl ViewState {
             && active.is_none_or(|index| matches!(index, 2 | 3));
         device.set_cpu_oc_mode_allowed(mode_allowed);
         device.set_cpu_oc_enabled(cpu_oc.is_some_and(|state| state.enabled));
+        let status = cpu_oc
+            .map(|state| {
+                let hardware = match state.hardware_supported {
+                    Some(true) => "支持",
+                    Some(false) => "不支持",
+                    None => "待确认",
+                };
+                let firmware = match state.firmware_open {
+                    Some(true) => "已开放",
+                    Some(false) => "未开放",
+                    None => "待确认",
+                };
+                let effective = match state.effective {
+                    Some(true) => "已生效",
+                    Some(false) => "未生效",
+                    None => "待确认",
+                };
+                format!("硬件 {hardware}    当前模式固件 {firmware}    实际状态 {effective}")
+            })
+            .unwrap_or_default();
+        device.set_cpu_oc_status(status.into());
         device.set_cpu_oc_reboot_required(cpu_oc.is_some_and(|state| state.reboot_required));
         let warning = match cpu_oc {
             Some(state) if state.warning.is_some() => state.warning.as_deref().unwrap_or_default(),
@@ -1231,22 +1252,7 @@ fn reading(value: Option<impl std::fmt::Display>, unit: &str) -> SharedString {
 // these values into CpuOcControl, which represents a validated integer grid.
 fn cpu_oc_range(row: &CpuOcFirmwareRow) -> Info {
     let (name, unit) = row.label();
-    let values = [
-        row.min_value,
-        row.max_value,
-        row.default_value,
-        row.oc_value,
-    ];
-    let [min, max, default, preset] = values.map(f32::from_bits);
-    let display = if row.cpu_type == 1
-        && matches!(row.tune_id, 0x414d4401..=0x414d4403)
-        && row.scale_value == 1.0f32.to_bits()
-        && [min, max, default, preset]
-            .iter()
-            .all(|v| v.is_normal() || *v == 0.0)
-        && (min..=max).contains(&default)
-        && (min..=max).contains(&preset)
-    {
+    let display = if let Some([min, max, default, preset]) = row.amd_pbo_values() {
         format!("{min} 至 {max} {unit}    出厂 {default}    预设 {preset}（浮点解读）")
     } else {
         format!(

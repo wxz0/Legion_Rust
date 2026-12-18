@@ -77,11 +77,12 @@ component CpuOcSection inherits Panel {
                 tint: root.read-only ? Theme.warning : Theme.muted;
             }
         }
+        if Device.cpu-oc-status != "": Detail { text: Device.cpu-oc-status; color: Theme.primary; }
         if Device.cpu-oc-warning != "": Detail { text: Device.cpu-oc-warning; }
-        if Device.cpu-oc-reboot-required: Detail { text: "已写入 CPU 设置，重启后生效。"; }
+        if Device.cpu-oc-reboot-required: Detail { text: "CPU 设置可能已更改，重启后请重新确认状态。"; }
         if !Device.mock && Device.cpu-oc-items.length > 0: Detail { text: "滑块初始显示出厂值，本次会话写入后显示提交值。"; }
         if Device.cpu-oc-ranges.length > 0: Detail {
-            text: "固件编码或步长尚未确认。以下是参数表中的范围和预设，当前生效值未知。";
+            text: "以下为固件提供的范围与预设。当前各项实际值未知。";
         }
         for row in Device.cpu-oc-ranges: VerticalLayout {
             spacing: 4px;

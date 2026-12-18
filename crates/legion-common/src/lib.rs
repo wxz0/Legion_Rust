@@ -419,10 +419,35 @@ pub struct CpuOcFirmwareRow {
 }
 
 impl CpuOcFirmwareRow {
+    /// AMD transports these PBO ranges as raw IEEE 754 bits. A decoded
+    /// preset is neither a current value nor evidence of an editable grid.
+    pub fn amd_pbo_values(&self) -> Option<[f32; 4]> {
+        if !self.active
+            || self.cpu_type != 1
+            || !matches!(self.tune_id, 0x414d4401..=0x414d4403)
+            || self.scale_value != 1.0f32.to_bits()
+        {
+            return None;
+        }
+        let values = [
+            self.min_value,
+            self.max_value,
+            self.default_value,
+            self.oc_value,
+        ]
+        .map(f32::from_bits);
+        let [min, max, default, preset] = values;
+        (values.iter().all(|v| v.is_normal() || *v == 0.0)
+            && min < max
+            && (min..=max).contains(&default)
+            && (min..=max).contains(&preset))
+        .then_some(values)
+    }
+
     pub fn label(&self) -> (String, &'static str) {
         match self.tune_id {
             0x414d4401 => ("PBO 倍率".into(), "x"),
-            0x414d4402 => ("PBO 加速频率上限".into(), "MHz"),
+            0x414d4402 => ("最大加速频率偏移".into(), "MHz"),
             0x414d4403 => ("全核 Curve Optimizer".into(), "档"),
             id => (format!("TuneID {id:#010X}"), ""),
         }
@@ -430,7 +455,52 @@ impl CpuOcFirmwareRow {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CpuOcMode {
+    pub mode: u32,
+    pub feature_id: u32,
+    pub capability: Option<u32>,
+    pub oc_type: Option<u32>,
+    pub firmware_open: Option<bool>,
+    pub feature_value: Option<u32>,
+}
+
+impl CpuOcMode {
+    pub fn feature_id(mode: u32) -> Option<u32> {
+        if !matches!(mode, 1 | 2 | 3 | 0xe0 | 0xff) {
+            return None;
+        }
+        Some(0x0108_0000 | (mode << 8))
+    }
+
+    /// Legion Zone v3 uses bit 0 only on OC entries (bits 3..5 == 2).
+    pub fn decode(mode: u32, capability: Option<u32>, feature_value: Option<u32>) -> Option<Self> {
+        let oc = capability.filter(|cap| (cap >> 3) & 7 == 2);
+        Some(Self {
+            mode,
+            feature_id: Self::feature_id(mode)?,
+            capability,
+            oc_type: oc.map(|cap| (cap >> 6) & 15),
+            firmware_open: capability.map(|cap| oc.is_some() && cap & 1 != 0),
+            feature_value,
+        })
+    }
+
+    // The notebook client skips zero and tests > 16. Only accept the
+    // 0x1x status family for hardware decisions, never a raw 0/1 payload.
+    pub fn switch_status(&self) -> Option<bool> {
+        Self::decode_status(self.feature_value?)
+    }
+
+    pub fn decode_status(value: u32) -> Option<bool> {
+        (0x10..=0x1f).contains(&value).then_some(value > 0x10)
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
 pub struct CpuOcFirmware {
+    pub lz_version: Option<u32>,
+    pub modes: Vec<CpuOcMode>,
     pub bios_support: Option<u32>,
     pub cpu_support: Option<u32>,
     pub bios_mode: Option<u32>,
@@ -444,8 +514,21 @@ pub struct CpuOcFirmware {
 }
 
 impl CpuOcFirmware {
+    pub fn current_mode(&self) -> Option<&CpuOcMode> {
+        let mode = self.smart_fan_mode?;
+        self.modes.iter().find(|entry| entry.mode == mode)
+    }
+
     pub fn support_confirmed(&self) -> bool {
-        self.bios_support == Some(1) && self.cpu_support == Some(1)
+        self.bios_support == Some(1)
+            && self.cpu_support == Some(1)
+            && self.lz_version.is_some_and(|version| version >= 3)
+            && self.current_mode().is_some_and(|mode| {
+                mode.firmware_open == Some(true)
+                    && mode.oc_type.is_some_and(|kind| kind > 1)
+                    && matches!(mode.mode, 3 | 255)
+                    && mode.switch_status().is_some()
+            })
     }
 }
 
@@ -453,6 +536,14 @@ impl CpuOcFirmware {
 pub struct CpuOverclockState {
     /// The tab can be shown. Firmware consent and a validated grid are checked separately.
     pub supported: bool,
+    /// Independent of the writable grid, user intent and per-mode readback.
+    #[serde(default)]
+    pub hardware_supported: Option<bool>,
+    #[serde(default)]
+    pub firmware_open: Option<bool>,
+    /// Firmware-reported OC state. None for an absent, zero or pending readback.
+    #[serde(default)]
+    pub effective: Option<bool>,
     pub bios_oc_enabled: bool,
     pub mode_allowed: bool,
     pub enabled: bool,
@@ -464,6 +555,21 @@ pub struct CpuOverclockState {
     pub params: Vec<CpuOcParam>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub firmware: Option<CpuOcFirmware>,
+}
+
+impl CpuOverclockState {
+    pub fn invalidate_readback(&mut self) {
+        self.mode_allowed = false;
+        self.firmware_open = None;
+        self.effective = None;
+        self.enabled = false;
+        if let Some(fw) = self.firmware.as_mut() {
+            fw.feature_value = None;
+            fw.smart_fan_mode = None;
+            fw.modes.clear();
+        }
+        self.warning = Some("暂时无法读取 CPU 超频状态，已阻止写入。".into());
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]

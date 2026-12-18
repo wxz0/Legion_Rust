@@ -3,6 +3,22 @@ use serde_json::{Value, json};
 
 pub fn report(snapshot: &Snapshot) -> Value {
     let machine = snapshot.machine.as_ref();
+    let amd_pbo_ranges: Vec<_> = snapshot
+        .advanced
+        .cpu_oc
+        .as_ref()
+        .and_then(|cpu| cpu.firmware.as_ref())
+        .into_iter()
+        .flat_map(|fw| &fw.rows)
+        .filter_map(|row| {
+            let [min, max, default, preset] = row.amd_pbo_values()?;
+            let (name, unit) = row.label();
+            Some(
+                json!({"tune_id": row.tune_id, "mode": row.mode, "name": name, "unit": unit,
+                "min": min, "max": max, "default": default, "preset": preset}),
+            )
+        })
+        .collect();
     let mut findings = Vec::new();
     if let Some(machine) = machine {
         for (component, state) in [
@@ -53,6 +69,7 @@ pub fn report(snapshot: &Snapshot) -> Value {
             "overdrive": snapshot.advanced.overdrive.is_some(),
             "custom_power": snapshot.advanced.custom_power,
             "cpu_oc": snapshot.advanced.cpu_oc,
+            "amd_pbo_ranges": amd_pbo_ranges,
             "gpu_oc": snapshot.advanced.gpu_oc,
             "fan_full_speed": snapshot.advanced.custom_power.as_ref().and_then(|power| power.fan_full_speed),
             "fan_table": snapshot.advanced.custom_power.as_ref().and_then(|power| power.fan_table),

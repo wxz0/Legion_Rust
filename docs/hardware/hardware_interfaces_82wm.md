@@ -181,7 +181,7 @@ GetDataByPackage(Input: UInt8Array) -> (Data: UInt8Array, DataSize: UInt32) [ret
 ```
 
 > [!WARNING]
-> **掩码铁律**：`LENOVO_CAPABILITY_DATA_01` 中的 `IDs` 包含第 2 字节模式位（如 `0x0102FF00` 表示 Custom 模式的 CPU PL1）。调用 `GetFeatureValue` / `SetFeatureValue` 时，**必须先执行 `id & 0xFFFF00FF`**（变成 `0x01020000`），否则固件返回错误！
+> **按功能选择 ID**。自定义功耗限制使用 `id & 0xFFFF00FF`，例如 CPU PL1 从 `0x0102FF00` 转为 `0x01020000`。CPU OC 开关必须保留模式字节，去掉后本机返回“无效的对象”。
 
 **LLT `CapabilityID` 完整常量表（均配合 `GetFeatureValue` / `SetFeatureValue`）：**
 
@@ -206,7 +206,7 @@ GetDataByPackage(Input: UInt8Array) -> (Data: UInt8Array, DataSize: UInt32) [ret
 | `APUsPPTPowerLimit` | `0x0105FF00` | `0x01050000` | APU sPPT 功耗（本机 `Cap=0` 不支持） |
 | `CPUCrossLoadingPowerLimit` | `0x0106FF00` | `0x01060000` | 双烤时 CPU 跨负载功耗上限，单位 W |
 | `CPUPL2Tau` | `0x0107FF00` | `0x01070000` | PL2 持续时间 Tau（本机 `Cap=0` 不支持） |
-| `CPUOverclockingEnable` | `0x0108FF00` | `0x01080000` | AMD CPU 超频使能开关（`0`/`1`） |
+| `CPUOverclockingEnable` | `0x0108FF00` | 保留模式字节 | CPU OC 状态，分模式读取，详见下方 Phase 3.1 |
 | `GPUPowerBoost` | `0x0201FF00` | `0x02010000` | GPU Dynamic Boost 动态功耗加成，单位 W |
 | `GPUConfigurableTGP` | `0x0202FF00` | `0x02020000` | GPU 可配基础功耗 cTGP，单位 W |
 | `GPUTemperatureLimit` | `0x0203FF00` | `0x02030000` | GPU 温度墙，单位 °C |
@@ -238,7 +238,7 @@ GetDataByPackage(Input: UInt8Array) -> (Data: UInt8Array, DataSize: UInt32) [ret
 | APU sPPT | `0x01050000` | `0–0` / `0` | `0` | `0` | `0` | `0` | `0` | `0` | 不可用 |
 | **CPU Cross-Loading** | `0x01060000` | `30–105 W` / `1` | `35` | `55` | `70` | **`55`** | `80` | `7` | **可写** |
 | CPU PL2 Tau | `0x01070000` | `0–0` / `0` | `56` | `56` | `56` | `56` | `56` | `0` | 不可用 |
-| CPU OC Enable | `0x01080000` | 开关（`Cap=16`） | `0` | `0` | `0` | `0` | `0` | `16` | 仅开关 |
+| CPU OC Enable | `0x0108MM00` | MM 为模式字节 | `0` | `0` | `0` | `0` | `0` | `16` | 未开放 |
 | **GPU Dynamic Boost** | `0x02010000` | `0–25 W` / `1` | `10` | `0` | `25` | **`0`** | `20` | `1031` | **可写** |
 | **GPU cTGP** | `0x02020000` | `55–120 W` / `1` | `55` (`Step=0`) | `80` | `115` | **`80`** | `120` | `1031` | **可写** |
 | **GPU Temp Limit** | `0x02030000` | `75–87 °C` / `1` | `87` | `87` | `87` | **`87`** | `87` | `7` | **可写** |
@@ -320,7 +320,7 @@ GetDataByPackage(Input: UInt8Array) -> (Data: UInt8Array, DataSize: UInt32) [ret
 在 82WM、Ryzen 9 7945HX、BIOS `LPCN65WW` 上，管理员 CIM 查询和 `LegionAgent --probe` 的结果一致。普通权限能读类定义，读取实例时返回拒绝访问。可在探测结果的 `advanced.cpu_oc.firmware` 或 `LegionCLI diagnose` 的 `capabilities.cpu_oc.firmware` 查看原始值。
 
 - `IsBIOSSupportOC()` 与 `IsSupportCpuOC()` 均返回 `Data=0`。两次方法调用本身都成功。
-- `GetBIOSOCMode()` 和 `GetFeatureValue(0x01080000)` 返回“无效的对象”。诊断中的 `bios_mode` 与 `feature_value` 为 `null`，开关实际状态未知。
+- `GetBIOSOCMode()` 和旧的 `GetFeatureValue(0x01080000)` 返回“无效的对象”。Phase 3.1 改用当前模式完整 ID，均衡模式的 `feature_value` 为 `0`，`bios_mode` 仍为 `null`。
 - `GetSmartFanMode()=2`（均衡），`IsACFitForOC()=1`，`IsRestoreOCValue(idx=0)=0`。未清除恢复标志。
 - `LENOVO_CPU_METHOD.CPU_Set_OC_Data(mode: UInt8, TuneID: UInt32, value: UInt32)` 返回类型为 Boolean。只检查了签名，未调用该方法。
 
@@ -337,6 +337,33 @@ GetDataByPackage(Input: UInt8Array) -> (Data: UInt8Array, DataSize: UInt32) [ret
 **CPU 超频标签的显示条件**为至少一条活动固件记录，以及可用的 `LENOVO_CPU_METHOD` 实例和 `CPU_Set_OC_Data` 方法。本机符合条件，`--probe` 返回 `advanced.cpu_oc.supported=true`。缺少活动记录或写入接口时隐藏该标签。
 
 **本机显示「只读」**。两个超频支持标志均为 0，开关状态未知，固件也没有提供可确认的调节步长。界面用文本列出三行范围、出厂值与预设值，标注浮点解读。可写参数列表 `params` 为空。开关、预设和恢复出厂操作禁用，后端独立拒绝写入。
+
+---
+
+#### Phase 3.1 官方 CPU OC 协议适配（2026-12-18）
+
+本机 Legion Zone 3.0.1.12093 的 `localhtml/js/main.e0365031912.js` 包含笔记本端的模式映射、能力解码和 AMD 参数定义。实测 `GetFeatureValue(0x00090000)=3`，对应新版协议。以下各行来自同一次只读查询，未实际切换模式。
+
+新版 Debug Agent 在均衡模式下运行 `--probe`，返回 `hardware_supported=true`、`firmware_open=false`、`effective=null`。三项参数原始行均保留，`params=[]`，GPU OC 仍可识别。
+
+| 模式 | 完整 ID | Capability | OCType | 固件开放 | 开关回读 |
+| --- | --- | --- | --- | --- | --- |
+| 安静 | `0x01080100` | 16 | 0 | 否 | 0 |
+| 均衡 | `0x01080200` | 16 | 0 | 否 | 0 |
+| 性能 | `0x01080300` | 16 | 0 | 否 | 0 |
+| 超能 | `0x0108E000` | 0 | 无 | 否 | 官方无开关映射，未请求 |
+| 自定义 | `0x0108FF00` | 16 | 0 | 否 | 0 |
+
+- 只解析 `LENOVO_CAPABILITY_DATA_01` 中唯一的活动行。先检查 `(Capability >> 3) & 7 == 2`，再取 bit 0 表示开放，`(Capability >> 6) & 15` 给出 OCType。官方仅在支持且 OCType 大于 1 时显示参数调节。缺行或重复会保留未知状态。
+- 官方笔记本前端跳过零回读，对非零值比较是否大于 16。项目对硬件状态采取保守解释，接受 `0x10` 为关闭、`0x11..0x1F` 为开启，其他值待确认。写入请求的 `0/1` 与回读编码不同。本机没有可用的 `CPU_Get_OC_Data`，各项预设不能证明当前值。
+- `advanced.cpu_oc.hardware_supported` 独立依据处理器型号核对厂商规格。AMD 的《Ryzen 9 7945HX 产品规格》列出支持超频及 PBO。当前仅确认该型号，其他型号留空。此字段不授予写入权限。`firmware_open` 来自当前模式能力位。`effective` 只表示固件报告的开关状态，未开放、待读回或待重启时为 `null`，无法据此确认实际频率。
+- 在 `LegionAgent --probe` 中查看 `advanced.cpu_oc.firmware.modes`。已运行 Agent 时，`LegionCLI diagnose` 还会在 `capabilities.amd_pbo_ranges` 展示三项经过范围校验的 AMD 浮点数据。原始表和显示值分开保存。
+
+#### Ryzen Master 调用条件与证据范围
+
+本机的 `plugin/phwcap.dll` 包含平台初始化、BIOS 扩展接口、处理器家族和型号、PBO 支持、PM 表、核心停用状态及自动超频前置检查的诊断文本。全核 Curve Optimizer 相关提示要求先开启自动超频并启用全部核心。另有 AMD 笔记本 BIOS OC 只在保存配置时设置参数的提示。这些是静态线索，尚未观察到本机游戏启动时执行哪个分支。
+
+本机 AMD `Device.dll` 与 `Platform.dll` 版本为 2.9.0.2051。`AMDRyzenMasterDriverV19` 的服务路径指向旧安装目录 1.0.20.9011，驱动与 3.0.1.12093 附带的文件版本均为 1.9.0.0，SHA-256 一致。驱动注册、策略 `GameOpt_aioc=1` 和库内函数名都不能证明发生过写入。AMD 公开的 Ryzen Master Monitoring SDK 只提供监控读取。项目未加载官方插件、启停服务或调用驱动写入接口。
 
 ---
 

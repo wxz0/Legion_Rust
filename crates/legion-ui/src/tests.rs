@@ -198,6 +198,8 @@ fn cpu_oc_read_only_tab_shows_signed_firmware_ranges_without_writes() {
     let cpu = snapshot.advanced.cpu_oc.as_mut().unwrap();
     cpu.params.clear();
     cpu.bios_oc_enabled = false;
+    cpu.firmware_open = Some(false);
+    cpu.effective = None;
     cpu.warning = Some("BIOS 和 CPU 超频支持标志均为 0，固件未开放写入。".into());
     cpu.firmware = Some(CpuOcFirmware {
         has_setter: true,
@@ -234,6 +236,8 @@ fn cpu_oc_read_only_tab_shows_signed_firmware_ranges_without_writes() {
     find("CPU 超频").mock_single_click(PointerEventButton::Left);
     assert_eq!(device.get_performance_tab(), 1);
     find("只读");
+    find("硬件 支持    当前模式固件 未开放    实际状态 待确认");
+    find("最大加速频率偏移");
     find("全核 Curve Optimizer");
     assert_eq!(device.get_cpu_oc_items().row_count(), 0);
     let ranges = device.get_cpu_oc_ranges();
