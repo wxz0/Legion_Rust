@@ -361,9 +361,27 @@ GetDataByPackage(Input: UInt8Array) -> (Data: UInt8Array, DataSize: UInt32) [ret
 
 #### Ryzen Master 调用条件与证据范围
 
-本机的 `plugin/phwcap.dll` 包含平台初始化、BIOS 扩展接口、处理器家族和型号、PBO 支持、PM 表、核心停用状态及自动超频前置检查的诊断文本。全核 Curve Optimizer 相关提示要求先开启自动超频并启用全部核心。另有 AMD 笔记本 BIOS OC 只在保存配置时设置参数的提示。这些是静态线索，尚未观察到本机游戏启动时执行哪个分支。
+对 Legion Zone 3.0.1.12093 的本地文件做静态分析，核对了前端调用、PE 导入表、函数调用和诊断字符串。下列 RVA 仅适用于该版本的 `plugin/phwcap.dll`，供复查。
+
+- **前端 CPU 开关**。`main.e0365031912.js` 将 `OCStatus` 交给 `SetCPUOCStatus`。插件处理函数（RVA `0x6BDA0`）按内部标志分支。AMD 分支（`0x20C90`）读取 CPU OC 参数表，按 TuneID 分派。参数表读取器同时包含笔记本和台式机路径。
+- **AMD 接口**。`0x414D4402` 通往 `SetAutoOverclockingCPU`，`0x414D4403` 通往 `SetCurveOptimizerForAllCores`。两处分别在 `0x20B6D` 和 `0x2117D` 调用延迟导入的 `Platform.dll!GetPlatform`，该 DLL 再导入 `Device.dll!GetDeviceManager`。两处都先检查 AMD 对象内的状态字段，字段初始化为零，零值会提前返回。尚未确认何时置为非零。Curve Optimizer 另有 −30 至 0 的输入检查，以及 PBO 支持、自动超频、核心停用状态等检查。此限制只适用于该 SDK 分支，不能替代固件表范围。未在同一分派器中找到 `0x414D4401` 对应的 Scalar 写入。
+- **游戏托盘**。`LZTrayPlugin.dll` 在游戏进程进入处理流程中解析 `GameOpt_aioc`。其硬件助手另行解析 `RefreshOcParameter_Tray` 导出。该导出（`0x38130`）读取性能模式，非自定义模式的 CPU 状态读取器（`0xB2CB0`）包含按 `0x01080000 + mode × 256` 查询 `GetFeatureValue` 的路径，另有旧版 `CPU_Get_OC_Status`。可见的 CPU 执行分支通往 Intel XTU，未找到从这里直达上述 AMD 分派器的调用。自定义模式另走配置处理，AMD BIOS OC 诊断文本提示仅保存配置时设置参数。尚未证实每次游戏启动都会调用该导出。
 
 本机 AMD `Device.dll` 与 `Platform.dll` 版本为 2.9.0.2051。`AMDRyzenMasterDriverV19` 的服务路径指向旧安装目录 1.0.20.9011，驱动与 3.0.1.12093 附带的文件版本均为 1.9.0.0，SHA-256 一致。驱动注册、策略 `GameOpt_aioc=1` 和库内函数名都不能证明发生过写入。AMD 公开的 Ryzen Master Monitoring SDK 只提供监控读取。项目未加载官方插件、启停服务或调用驱动写入接口。
+
+#### 《猎杀：对决》游戏启动与退出（2026-12-18 只读采样）
+
+82WM 接电，`GameOpt_aioc=1`、`GameConfigMode=2`。启动前 `LZService` 已禁用且停止，`GAService`、`LZTray`、`LegionZone` 和 Ryzen Master 驱动运行中。用户正常启动并退出游戏。15:44:07 至 15:47:35（UTC+8）共采样 293 轮进程与模块、97 轮模式与 Feature ID，另定期核对支持位和预设表。
+
+| 观察时点 | 性能模式 | CPU 安静 / 均衡 / 性能 / 自定义 | GPU 均衡 / 性能 / 自定义 |
+| --- | --- | --- | --- |
+| 15:44:07 启动前 | 2 均衡 | 0 / 0 / 0 / 0 | 16 / 16 / 18 |
+| 15:45:08 检出 `HuntGame.exe` | 3 性能 | 0 / 0 / 0 / 0 | 16 / 16 / 18 |
+| 15:47:01 游戏消失，15:47:07 观察到恢复 | 2 均衡 | 0 / 0 / 0 / 0 | 16 / 16 / 18 |
+
+两项 CPU 支持位保持 0，三项 PBO 预设保持 7、200、0。联想主进程和托盘均加载了 `phwcap.dll`，所监测的联想进程中未观察到 `Platform.dll` 或 `Device.dll`。`NvOcScanner` 在 15:45:23 出现，无法据此确认 GPU 偏移。联想 CPU 温度读数一度为 101°C，退出后记录到 87°C。温度变化无法验证 OC。
+
+本次确认了随游戏切换和恢复性能模式。没有捕捉到 AMD SDK 调用或 PBO 生效证据。模块轮询可能漏掉短时加载，现有 WMI 事件日志不覆盖全部成功调用，预设表也不提供实时 PBO 值。保留 `firmware_open=false`、`effective=null`。如需进一步确认，应取得能关联游戏事件的官方调用结果或独立的实时 PBO 回读。
 
 ---
 
