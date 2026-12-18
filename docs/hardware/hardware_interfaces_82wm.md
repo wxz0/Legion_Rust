@@ -315,6 +315,17 @@ GetDataByPackage(Input: UInt8Array) -> (Data: UInt8Array, DataSize: UInt32) [ret
 
 管理员运行新版 `LegionAgent --probe` 已确认 `advanced.gpu_oc.supported=true`、`source=firmware_table`，可显示「性能调优 → GPU 超频」。表中预设不代表当前偏移。实际可写范围还受驱动校验限制，本次未执行超频写入。
 
+#### GPU 超频状态判定（Zone 固件开关 + NVIDIA 驱动偏移）
+
+界面继续只保留一个「启用 GPU 超频」开关。当前性能模式的 Legion Zone 固件值通过完整 Feature ID 读取，`0x10` 解释为关闭，`0x11..0x1F` 解释为开启，其余编码保持未知。独显可用且供电条件满足时，再通过 NVAPI 回读 P-States/Boost 偏移作为实际状态，核心或显存任一偏移非零即视为驱动已生效。
+
+- 已成功回读驱动偏移时，以驱动结果作为开关状态，Zone 值只用于提示两边是否一致。
+- 独显休眠、供电不满足、模式切换或回读失败时，清除本次确认标记，不沿用上一模式的偏移结果。
+- 驱动尚未确认时，才使用已知的 Zone 固件值作临时显示，并禁止写入控件。
+- 读取到外部非零偏移不会自动取得本项目控制权，也不会触发自动恢复。用户明确编辑偏移后，才允许纳入本项目的保存与恢复流程。
+
+因此，固件预设、Zone 开关和驱动实际偏移分别保留，最终只向用户呈现一个开关和一条状态说明。`--probe` 的只读回读结果为 `core_offset_mhz=0`、`mem_offset_mhz=0`，本次未执行真实超频写入。
+
 #### AMD PBO 超频 WMI（2026-12-18 只读复测）
 
 在 82WM、Ryzen 9 7945HX、BIOS `LPCN65WW` 上，管理员 CIM 查询和 `LegionAgent --probe` 的结果一致。普通权限能读类定义，读取实例时返回拒绝访问。可在探测结果的 `advanced.cpu_oc.firmware` 或 `LegionCLI diagnose` 的 `capabilities.cpu_oc.firmware` 查看原始值。

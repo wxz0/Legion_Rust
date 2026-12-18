@@ -111,6 +111,9 @@ impl Default for MockOverclock {
                 mode_allowed: true,
                 enabled: false,
                 active: false,
+                effective: Some(false),
+                firmware_feature_id: None,
+                firmware_value: None,
                 paused: false,
                 ac_fit: true,
                 asleep: false,
@@ -220,9 +223,7 @@ impl GpuOverclockBackend for MockOverclock {
     }
     fn set_offsets(&mut self, core_mhz: i32, mem_mhz: i32) -> Result<(), HalError> {
         validate_gpu_offsets(&self.gpu, core_mhz, mem_mhz)?;
-        self.gpu.core_offset_mhz = core_mhz;
-        self.gpu.mem_offset_mhz = mem_mhz;
-        self.gpu.active = (core_mhz, mem_mhz) != (0, 0);
+        self.gpu.record_offsets([core_mhz, mem_mhz]);
         self.gpu.enabled |= self.gpu.active;
         Ok(())
     }
@@ -442,6 +443,9 @@ impl Hardware for MockHardware {
                     .as_ref()
                     .is_some_and(|power| power.active);
             gpu.paused = gpu.enabled && (!gpu.mode_allowed || !gpu.ac_fit || gpu.asleep);
+            if gpu.asleep {
+                gpu.invalidate_offsets();
+            }
         }
         Snapshot {
             mock: true,

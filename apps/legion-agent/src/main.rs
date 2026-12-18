@@ -392,7 +392,8 @@ mod windows {
             return Ok(());
         }
         if options.probe {
-            let hardware = WindowsHardware::detect(quirks, false).await?;
+            let mut hardware = WindowsHardware::detect(quirks, false).await?;
+            hardware.refresh_gpu_oc(true).await;
             let mut snapshot = hardware.snapshot();
             if let Some(wmi) = hardware.thermal_monitor() {
                 let sensors = wmi.thermal_readings().await;

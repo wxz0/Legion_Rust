@@ -326,6 +326,54 @@ fn cpu_oc_gates_disable_writes_and_reset_requires_confirmation() {
 }
 
 #[test]
+fn gpu_oc_switch_uses_driver_readback_without_claiming_external_offsets() {
+    i_slint_backend_testing::init_no_event_loop();
+    let window = AppWindow::new().unwrap();
+    window.window().set_size(PhysicalSize::new(1020, 900));
+    window.show().unwrap();
+    let device = window.global::<Device>();
+    let mut view = ViewState::default();
+    let mut snapshot = MockHardware::default().snapshot();
+    let gpu = snapshot.advanced.gpu_oc.as_mut().unwrap();
+    gpu.firmware_value = Some(16);
+    gpu.record_offsets([150, 200]);
+    view.update(&window, snapshot.clone());
+    device.set_page(Page::Performance);
+    device.set_performance_tab(2);
+    assert!(device.get_gpu_oc_enabled() && device.get_gpu_oc_confirmed());
+    assert!(device.get_gpu_oc_detail().contains("驱动仍有偏移"));
+    let clicks = Rc::new(Cell::new(None));
+    let sent = clicks.clone();
+    device.on_set_gpu_oc(move |v| sent.set(Some(v)));
+    let toggle = || {
+        let controls: Vec<_> = ElementHandle::find_by_accessible_label(&window, "启用 GPU 超频")
+            .filter(|el| el.accessible_role() == Some(AccessibleRole::Switch))
+            .collect();
+        assert_eq!(controls.len(), 1);
+        controls[0].mock_single_click(PointerEventButton::Left);
+    };
+    toggle();
+    assert_eq!(clicks.take(), Some(false));
+    let gpu = snapshot.advanced.gpu_oc.as_mut().unwrap();
+    gpu.firmware_value = Some(17);
+    gpu.enabled = true;
+    gpu.record_offsets([0, 0]);
+    view.update(&window, snapshot.clone());
+    assert!(!device.get_gpu_oc_enabled() && device.get_gpu_oc_confirmed());
+    assert!(device.get_gpu_oc_detail().contains("偏移为零"));
+    snapshot
+        .advanced
+        .gpu_oc
+        .as_mut()
+        .unwrap()
+        .invalidate_offsets();
+    view.update(&window, snapshot);
+    assert!(device.get_gpu_oc_enabled() && !device.get_gpu_oc_confirmed());
+    toggle();
+    assert_eq!(clicks.get(), None);
+}
+
+#[test]
 fn gpu_oc_tab_without_cpu_checks_power_and_falls_back_when_removed() {
     i_slint_backend_testing::init_no_event_loop();
     let window = AppWindow::new().unwrap();

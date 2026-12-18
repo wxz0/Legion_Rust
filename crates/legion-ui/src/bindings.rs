@@ -233,8 +233,24 @@ impl ViewState {
         device.set_gpu_oc_mode_allowed(
             gpu_oc.is_some_and(|state| state.mode_allowed) && matches!(active, Some(1..=3)),
         );
-        device.set_gpu_oc_enabled(gpu_oc.is_some_and(|state| state.enabled));
-        device.set_gpu_oc_active(gpu_oc.is_some_and(|state| state.active));
+        device.set_gpu_oc_enabled(gpu_oc.is_some_and(|gpu| gpu.switch_checked()));
+        device
+            .set_gpu_oc_confirmed(gpu_oc.is_some_and(|gpu| !gpu.asleep && gpu.effective.is_some()));
+        let detail = gpu_oc.map_or("", |gpu| {
+            if gpu.asleep {
+                return "独显休眠或供电状态未知，暂时无法读取偏移。";
+            }
+            match (gpu.firmware_enabled(), gpu.effective) {
+                (Some(true), Some(false)) => "联想当前模式已开启超频，驱动偏移为零。",
+                (Some(false), Some(true)) => "联想当前模式已关闭超频，驱动仍有偏移。",
+                (Some(true), None) => "联想当前模式已开启超频，尚未确认驱动偏移。",
+                (Some(false), None) => "联想当前模式已关闭超频，尚未确认驱动偏移。",
+                (None, None) => "暂时无法确认超频状态，请刷新重试。",
+                (None, Some(_)) => "联想当前模式的开关未知，已按驱动偏移显示。",
+                _ => "",
+            }
+        });
+        device.set_gpu_oc_detail(detail.into());
         device.set_gpu_oc_paused(gpu_oc.is_some_and(|state| state.paused));
         device.set_gpu_oc_asleep(gpu_oc.is_some_and(|state| state.asleep));
         device.set_gpu_oc_warning(

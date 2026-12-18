@@ -492,8 +492,12 @@ impl CpuOcMode {
     }
 
     pub fn decode_status(value: u32) -> Option<bool> {
-        (0x10..=0x1f).contains(&value).then_some(value > 0x10)
+        oc_switch_status(value)
     }
+}
+
+fn oc_switch_status(value: u32) -> Option<bool> {
+    (0x10..=0x1f).contains(&value).then_some(value > 0x10)
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -584,8 +588,17 @@ pub enum GpuOcBoundsSource {
 pub struct GpuOverclockState {
     pub supported: bool,
     pub mode_allowed: bool,
+    /// Rust's manual control intent. Never infer ownership from an external offset.
     pub enabled: bool,
+    /// Legacy projection of effective == Some(true).
     pub active: bool,
+    /// Confirmed driver offsets. None until a successful read or verified write.
+    #[serde(default)]
+    pub effective: Option<bool>,
+    #[serde(default)]
+    pub firmware_feature_id: Option<u32>,
+    #[serde(default)]
+    pub firmware_value: Option<u32>,
     pub paused: bool,
     pub ac_fit: bool,
     pub asleep: bool,
@@ -602,6 +615,32 @@ pub struct GpuOverclockState {
     pub mem_max_mhz: i32,
     pub mem_step_mhz: u32,
     pub mem_default_oc_mhz: i32,
+}
+
+impl GpuOverclockState {
+    pub fn firmware_enabled(&self) -> Option<bool> {
+        oc_switch_status(self.firmware_value?)
+    }
+
+    pub fn record_offsets(&mut self, [core, mem]: [i32; 2]) {
+        self.core_offset_mhz = core;
+        self.mem_offset_mhz = mem;
+        self.active = core != 0 || mem != 0;
+        self.effective = Some(self.active);
+    }
+
+    pub fn invalidate_offsets(&mut self) {
+        self.effective = None;
+        self.active = false;
+    }
+
+    /// A single switch. A firmware-only indication is provisional.
+    pub fn switch_checked(&self) -> bool {
+        self.effective
+            .filter(|_| !self.asleep)
+            .or_else(|| self.firmware_enabled())
+            .unwrap_or(false)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -907,6 +946,38 @@ pub enum HalError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_switch_prefers_verified_offsets_and_only_falls_back_to_known_firmware_values() {
+        for (value, firmware) in [
+            (0, None),
+            (1, None),
+            (16, Some(false)),
+            (17, Some(true)),
+            (18, Some(true)),
+            (32, None),
+        ] {
+            let mut gpu = GpuOverclockState {
+                enabled: true,
+                firmware_value: Some(value),
+                ..Default::default()
+            };
+            assert_eq!(gpu.firmware_enabled(), firmware);
+            assert_eq!(gpu.switch_checked(), firmware.unwrap_or(false));
+            assert_eq!(gpu.effective, None);
+            gpu.record_offsets([0, 0]);
+            assert!(!gpu.switch_checked());
+            assert_eq!(gpu.effective, Some(false));
+            gpu.enabled = false;
+            for offsets in [[0, 200], [150, 0], [-5, 0]] {
+                gpu.record_offsets(offsets);
+                assert!(gpu.switch_checked() && gpu.active && !gpu.enabled);
+            }
+            gpu.invalidate_offsets();
+            assert!(!gpu.active && gpu.effective.is_none());
+            assert_eq!(gpu.switch_checked(), firmware.unwrap_or(false));
+        }
+    }
 
     #[test]
     fn parses_legion_bios_and_preserves_unknown_format() {

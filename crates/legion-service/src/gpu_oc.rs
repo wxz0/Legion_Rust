@@ -91,7 +91,9 @@ impl Guard {
         if let Some(gpu) = state.advanced.gpu_oc.as_mut() {
             gpu.enabled = self.enabled;
             gpu.paused = self.enabled && self.paused;
-            gpu.active &= !gpu.asleep;
+            if gpu.asleep || self.suspended {
+                gpu.invalidate_offsets();
+            }
             let warning = if self.reset_due {
                 Some("GPU 偏移尚未确认归零，待独显可用且无冲突后重试。")
             } else if let Some(warning) = self.warning {
@@ -212,7 +214,11 @@ impl Guard {
             }
             AdvancedAction::SetGpuOverclock { enabled: true }
             | AdvancedAction::ApplyGpuOcDefaults => defaults,
-            AdvancedAction::SetGpuOcOffsets { core_mhz, mem_mhz } if self.enabled => {
+            // An explicit manual edit can take over a verified external offset.
+            // A firmware flag or a read-only refresh alone never grants ownership.
+            AdvancedAction::SetGpuOcOffsets { core_mhz, mem_mhz }
+                if self.enabled || gpu.effective == Some(true) =>
+            {
                 [*core_mhz, *mem_mhz]
             }
             _ => return Err(HalError::Unsupported),
@@ -355,6 +361,31 @@ mod tests {
     fn offsets(snapshot: Snapshot) -> [i32; 2] {
         let gpu = snapshot.advanced.gpu_oc.unwrap();
         [gpu.core_offset_mhz, gpu.mem_offset_mhz]
+    }
+    #[tokio::test]
+    async fn external_offsets_do_not_enable_restore_and_can_be_edited_manually() {
+        let mut hw = MockHardware::default();
+        hw.apply_advanced(ApplyGpuOcDefaults).await.unwrap();
+        let mut guard = Guard::default();
+        let gpu = guard.snapshot(hw.snapshot()).advanced.gpu_oc.unwrap();
+        assert!(!gpu.enabled && gpu.switch_checked());
+        guard.reconcile(&mut hw, false).await;
+        assert_eq!(offsets(hw.snapshot()), [100, 200]);
+        assert_eq!(guard.saved.offsets, [0, 0]);
+        guard
+            .command(
+                &mut hw,
+                &SetGpuOcOffsets {
+                    core_mhz: 60,
+                    mem_mhz: 50,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(guard.saved.offsets, [60, 50]);
+        guard.command(&mut hw, &OFF).await.unwrap();
+        let gpu = guard.snapshot(hw.snapshot()).advanced.gpu_oc.unwrap();
+        assert!(!gpu.switch_checked() && !gpu.enabled);
     }
     #[tokio::test]
     async fn quiet_really_zeros_then_restores_only_the_manual_target() {

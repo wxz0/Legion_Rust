@@ -333,8 +333,7 @@ impl Session<'_> {
             Route::Pstates => [pair[0].delta / units[0], pair[1].delta / units[1]],
             Route::Boost => self.boost(pair, units, None)?,
         };
-        [state.core_offset_mhz, state.mem_offset_mhz] = offsets;
-        state.active = offsets != [0, 0];
+        state.record_offsets(offsets);
         Ok(())
     }
     pub fn write(

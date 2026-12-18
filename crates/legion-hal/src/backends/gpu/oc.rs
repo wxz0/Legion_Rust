@@ -39,15 +39,18 @@ impl NvApiGpuOc {
         if !power_status().is_ok_and(|s| s.ACLineStatus == 1) {
             self.state.ac_fit = false;
         }
+        if self.state.asleep || !self.state.ac_fit {
+            self.state.invalidate_offsets();
+        }
     }
 
     pub async fn refresh(&mut self, wmi: &WmiHandle, probe: bool) -> Result<(), HalError> {
-        let previous = &self.state;
+        // A failed refresh or mode transition must not replay another mode's reading.
+        self.state.invalidate_offsets();
+        self.state.firmware_feature_id = None;
+        self.state.firmware_value = None;
         let mut state = wmi.gpu_oc_settings().await?;
-        state.enabled = previous.enabled;
-        state.active = previous.active;
-        state.core_offset_mhz = previous.core_offset_mhz;
-        state.mem_offset_mhz = previous.mem_offset_mhz;
+        state.enabled = self.state.enabled;
         self.state = state;
         self.refresh_power();
         if probe && !self.state.asleep && self.state.ac_fit && self.state.mode_allowed {
@@ -133,9 +136,7 @@ impl GpuOverclockBackend for NvApiGpuOc {
         with_session(&self.id, |session| {
             session.write(&mut self.state, &mut self.route, [core, mem])
         })?;
-        self.state.core_offset_mhz = core;
-        self.state.mem_offset_mhz = mem;
-        self.state.active = (core, mem) != (0, 0);
+        self.state.record_offsets([core, mem]);
         self.state.enabled |= self.state.active;
         Ok(())
     }

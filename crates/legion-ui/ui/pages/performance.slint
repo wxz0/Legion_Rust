@@ -113,18 +113,20 @@ component CpuOcSection inherits Panel {
 
 component GpuOcSection inherits Panel {
     property <bool> available: Device.connected && Device.writable && !Device.busy && Device.gpu-oc-supported && !Device.gpu-oc-asleep;
-    property <bool> can-apply: root.available && Device.gpu-oc-ready && Device.gpu-oc-mode-allowed;
+    property <bool> can-apply: root.available && Device.gpu-oc-ready && Device.gpu-oc-mode-allowed && Device.gpu-oc-confirmed;
     VerticalLayout {
         padding: 16px; spacing: 10px;
         HorizontalLayout {
             Heading { text: "GPU 超频"; horizontal-stretch: 1; }
-            Badge { label: Device.gpu-oc-paused ? "已暂停" : Device.gpu-oc-active ? "已启用" : "已关闭"; }
+            Badge { label: !Device.connected || !Device.gpu-oc-confirmed ? "未确认"
+                : Device.gpu-oc-enabled ? "偏移已生效" : Device.gpu-oc-paused ? "已暂停" : "已关闭"; }
+            Action { label: "刷新状态"; enabled: Device.connected && !Device.busy; activated => { Device.refresh-gpu-oc(); } }
         }
         if Device.gpu-oc-warning != "": Detail { text: Device.gpu-oc-warning; }
-        if Device.gpu-oc-asleep: Detail { text: "独显当前处于休眠，暂不写入偏移。"; }
+        if Device.connected && Device.gpu-oc-detail != "": Detail { text: Device.gpu-oc-detail; }
         ToggleRow {
             title: "启用 GPU 超频"; checked: Device.gpu-oc-enabled;
-            enabled: root.can-apply || (root.available && Device.gpu-oc-enabled);
+            enabled: root.can-apply || (root.available && Device.gpu-oc-confirmed && Device.gpu-oc-enabled);
             toggled(value) => { Device.set-gpu-oc(value); }
         }
         core := OcSlider {

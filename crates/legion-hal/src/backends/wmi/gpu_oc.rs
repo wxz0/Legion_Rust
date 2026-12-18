@@ -144,6 +144,18 @@ fn settings(rows: &[Row], mode: u32, ac_fit: bool) -> Result<GpuOverclockState, 
     })
 }
 
+fn gpu_feature_id(version: u32, mode: u32) -> Option<u32> {
+    // Legion Zone v3 has no GPU switch mapping for Extreme (0xe0).
+    (version >= 3 && matches!(mode, 1 | 2 | 3 | 255)).then_some(0x0205_0000 | (mode << 8))
+}
+
+fn firmware_switch(wmi: &WMIConnection, mode: u32) -> Option<(u32, Option<u32>)> {
+    let other = path::<OtherMethod>(wmi, OTHER_METHOD).ok()?;
+    let read = |id| read_capability(wmi, &other, id).ok();
+    let id = gpu_feature_id(read(0x0009_0000)?, mode)?;
+    Some((id, read(id)))
+}
+
 impl WmiHandle {
     pub(crate) async fn gpu_oc_settings(&self) -> Result<GpuOverclockState, HalError> {
         self.run(|context| {
@@ -155,7 +167,13 @@ impl WmiHandle {
             }
             let ac = power_status().is_ok_and(|s| s.ACLineStatus == 1)
                 && optional_gate(read("IsACFitForOC"))?;
-            settings(&firmware_rows(wmi)?, read("GetSmartFanMode")?, ac)
+            let mode = read("GetSmartFanMode")?;
+            let mut state = settings(&firmware_rows(wmi)?, mode, ac)?;
+            if let Some((id, value)) = firmware_switch(wmi, mode) {
+                state.firmware_feature_id = Some(id);
+                state.firmware_value = value;
+            }
+            Ok(state)
         })
         .await
     }
@@ -187,6 +205,15 @@ pub(super) fn restore_requested(wmi: &WMIConnection, path: &str) -> Result<bool,
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gpu_switch_uses_the_current_v3_mode_only() {
+        for mode in [1, 2, 3, 255] {
+            assert_eq!(gpu_feature_id(3, mode), Some(0x0205_0000 + mode * 256));
+            assert_eq!(gpu_feature_id(2, mode), None);
+        }
+        assert_eq!(gpu_feature_id(3, 0xe0), None);
+        assert_eq!(gpu_feature_id(3, 0), None);
+    }
     #[test]
     fn legacy_gates_never_override_denial_or_battery() {
         assert!(optional_gate(Err(HalError::Unsupported)).unwrap());
