@@ -73,7 +73,11 @@ try {
     if (!$Publish) { return }
 
     $assets = $names | ForEach-Object { Join-Path $dist $_ }
-    gh release create $Tag @assets $sums --repo $Repository --verify-tag --draft --generate-notes
+    $notesArgs = @('--generate-notes')
+    if ($preview.NotesFile -and (Test-Path -LiteralPath $preview.NotesFile -PathType Leaf)) {
+        $notesArgs = @('--notes-file', $preview.NotesFile)
+    }
+    gh release create $Tag @assets $sums --repo $Repository --verify-tag --draft @notesArgs
     if ($LASTEXITCODE -ne 0) { throw 'Draft release creation failed.' }
     $verification = Join-Path $dist ('verify-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $verification | Out-Null
