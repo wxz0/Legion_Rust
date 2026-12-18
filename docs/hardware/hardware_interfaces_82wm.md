@@ -164,7 +164,7 @@
 | 屏幕超频 OD（备选） | `IsSupportOD()` | `GetODStatus()` | `SetODStatus(Data: UInt32)` | `0`=关，`1`=开 |
 | Win 键锁 | `IsSupportDisableWinKey()` | `GetWinKeyStatus()` | `SetWinKeyStatus(Data: UInt32)` | `0`=未锁（正常），`1`=锁定禁用 |
 | 触控板锁（备选） | `IsSupportDisableTP()` | `GetTPStatus()` | `SetTPStatus(Data: UInt32)` | `0`=未锁（启用），`1`=锁定禁用 |
-| 供电/超频检查 | `IsACFitForOC()` / `IsBIOSSupportOC()` / `IsSupportCpuOC()` / `IsSupportGpuOC()` | `GetPowerChargeMode()` / `GetBIOSOCMode()` | `SetBIOSOC(Data: UInt32)` | `GetBIOSOCMode() == 3` 表示 BIOS 已开启超频 |
+| 供电/超频检查 | `IsACFitForOC()` / `IsBIOSSupportOC()` / `IsSupportCpuOC()` / `IsSupportGpuOC()` | `GetPowerChargeMode()` / `GetBIOSOCMode()` | `SetBIOSOC(Data: UInt32)` | 项目要求 `GetBIOSOCMode() == 3` 才通过此项检查。82WM 返回无效对象，不能据此判断 BIOS 菜单开关 |
 | 传感器（备选） | `GetFanCount()` | `GetCPUTemp()` / `GetGPUTemp()` / `GetFan1Speed()` / `GetFan2Speed()` / `GetFanMaxSpeed()` | — | 优先使用 `LENOVO_OTHER_METHOD` CapabilityID 与 NVAPI |
 
 ---
@@ -363,7 +363,8 @@ GetDataByPackage(Input: UInt8Array) -> (Data: UInt8Array, DataSize: UInt32) [ret
 
 对 Legion Zone 3.0.1.12093 的本地文件做静态分析，核对了前端调用、PE 导入表、函数调用和诊断字符串。下列 RVA 仅适用于该版本的 `plugin/phwcap.dll`，供复查。
 
-- **前端 CPU 开关**。`main.e0365031912.js` 将 `OCStatus` 交给 `SetCPUOCStatus`。插件处理函数（RVA `0x6BDA0`）按内部标志分支。AMD 分支（`0x20C90`）读取 CPU OC 参数表，按 TuneID 分派。参数表读取器同时包含笔记本和台式机路径。
+- **笔记本普通模式开关**。`main.e0365031912.js` 的 `isModeSupportCPUOC` 取当前模式的 `CPUOverclockingStatus.support`。协议 v3 下，`getCpuOCStatus` 在该位为假时跳过查询，零回读也不会更新开关。切换时 `SetCPUOverClockingStatus` 经 `PWMI.dll` 使用完整模式 ID 调用 `SetFeatureValue`。成功回调中只有 `CpuType=0` 分支追加调用 `phwcap.dll!SetCPUOCStatus` 对应的前端封装。AMD 分支（`CpuType=1`）更新前端 `AMD_CPUOC_STATUS` 并重新查询。
+- **插件的独立入口**。`SetCPUOCStatus` 消息处理函数（RVA `0x6BDA0`）按内部标志分支。AMD 分支（`0x20C90`）读取 CPU OC 参数表，按 TuneID 分派。参数表读取器同时包含笔记本和台式机路径。此入口存在，尚无证据表明本机 AMD 普通模式开关或游戏策略会进入它。
 - **AMD 接口**。`0x414D4402` 通往 `SetAutoOverclockingCPU`，`0x414D4403` 通往 `SetCurveOptimizerForAllCores`。两处分别在 `0x20B6D` 和 `0x2117D` 调用延迟导入的 `Platform.dll!GetPlatform`，该 DLL 再导入 `Device.dll!GetDeviceManager`。两处都先检查 AMD 对象内的状态字段，字段初始化为零，零值会提前返回。尚未确认何时置为非零。Curve Optimizer 另有 −30 至 0 的输入检查，以及 PBO 支持、自动超频、核心停用状态等检查。此限制只适用于该 SDK 分支，不能替代固件表范围。未在同一分派器中找到 `0x414D4401` 对应的 Scalar 写入。
 - **游戏托盘**。`LZTrayPlugin.dll` 在游戏进程进入处理流程中解析 `GameOpt_aioc`。其硬件助手另行解析 `RefreshOcParameter_Tray` 导出。该导出（`0x38130`）读取性能模式，非自定义模式的 CPU 状态读取器（`0xB2CB0`）包含按 `0x01080000 + mode × 256` 查询 `GetFeatureValue` 的路径，另有旧版 `CPU_Get_OC_Status`。可见的 CPU 执行分支通往 Intel XTU，未找到从这里直达上述 AMD 分派器的调用。自定义模式另走配置处理，AMD BIOS OC 诊断文本提示仅保存配置时设置参数。尚未证实每次游戏启动都会调用该导出。
 
@@ -382,6 +383,13 @@ GetDataByPackage(Input: UInt8Array) -> (Data: UInt8Array, DataSize: UInt32) [ret
 两项 CPU 支持位保持 0，三项 PBO 预设保持 7、200、0。联想主进程和托盘均加载了 `phwcap.dll`，所监测的联想进程中未观察到 `Platform.dll` 或 `Device.dll`。`NvOcScanner` 在 15:45:23 出现，无法据此确认 GPU 偏移。联想 CPU 温度读数一度为 101°C，退出后记录到 87°C。温度变化无法验证 OC。
 
 本次确认了随游戏切换和恢复性能模式。没有捕捉到 AMD SDK 调用或 PBO 生效证据。模块轮询可能漏掉短时加载，现有 WMI 事件日志不覆盖全部成功调用，预设表也不提供实时 PBO 值。保留 `firmware_open=false`、`effective=null`。如需进一步确认，应取得能关联游戏事件的官方调用结果或独立的实时 PBO 回读。
+
+#### BIOS 菜单与 Windows 接口复核（2026-12-18）
+
+- 用户提供的 BIOS 照片中，「处理器超频」和「处理器高级超频」均显示打开，Scalar 为 7X，Boost 覆盖为 200，全核曲线方向为负、幅度为 0。照片只记录拍摄时的选择，无法判断是否保存、由谁设置或运行时是否生效。
+- 15:54:38 启动后，16:01（UTC+8）以管理员权限枚举 `root/WMI` 的 44 个联想类。未发现联想通用的 `Lenovo_BiosSetting`、`Lenovo_GetBiosSelections`、`Lenovo_SetBiosSetting` 和 `Lenovo_SaveBiosSettings`。只能确认 GameZone 的 `SetBIOSOC`、CPU 的 `CPU_Set_OC_Data` 和通用 `SetFeatureValue` 方法存在，尚未验证能修改或持久化照片中的选项。全程未写入。
+- 官方 AMD 自定义编辑器在特定条件下尝试用 `CPU_Get_OC_Data(mode=255, TuneID)` 读取 BIOS 参数，失败时有配置或表值回退。本机缺少此方法。三行 `DefaultValue` 和 `OCValue` 均与照片相符，数值一致无法验证实时回读。
+- 本次均衡模式接电，两个 CPU 支持标志仍为 0，`GetBIOSOCMode` 仍返回 `0x8004100F`。四个可映射 CPU 模式仍为 `Capability=16`、回读 0。GPU 对照值变为 17 / 17 / 18，变化的时间和原因未知。全局 `GameOpt_aioc=1`，但未见主程序和托盘进程，`LZService` 停止且禁用，`GAService` 与 Ryzen Master 驱动在运行。当前状态与上次游戏采样时的进程环境不同。
 
 ---
 
