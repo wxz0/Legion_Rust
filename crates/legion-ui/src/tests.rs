@@ -179,6 +179,89 @@ fn performance_page_exposes_mock_overclock_tabs_and_renamed_sidebar() {
 }
 
 #[test]
+fn cpu_oc_read_only_tab_shows_signed_firmware_ranges_without_writes() {
+    use legion_common::{CpuOcFirmware, CpuOcFirmwareRow};
+    i_slint_backend_testing::init_no_event_loop();
+    let window = AppWindow::new().unwrap();
+    window.window().set_size(PhysicalSize::new(1020, 900));
+    window.show().unwrap();
+    let device = window.global::<Device>();
+    let mut view = ViewState::default();
+    let mut snapshot = MockHardware::default().snapshot();
+    let cpu = snapshot.advanced.cpu_oc.as_mut().unwrap();
+    cpu.params.clear();
+    cpu.bios_oc_enabled = false;
+    cpu.warning = Some("BIOS 和 CPU 超频支持标志均为 0，固件未开放写入。".into());
+    cpu.firmware = Some(CpuOcFirmware {
+        has_setter: true,
+        bios_support: Some(0),
+        cpu_support: Some(0),
+        rows: [
+            (0x414d4401, 1.0f32, 10.0f32, 7.0f32),
+            (0x414d4402, 0.0, 200.0, 200.0),
+            (0x414d4403, -5.0, 5.0, 0.0),
+        ]
+        .into_iter()
+        .map(|(tune_id, min, max, default)| CpuOcFirmwareRow {
+            active: true,
+            cpu_type: 1,
+            tune_id,
+            min_value: min.to_bits(),
+            max_value: max.to_bits(),
+            default_value: default.to_bits(),
+            oc_value: default.to_bits(),
+            interval: 200,
+            scale_value: 1.0f32.to_bits(),
+            ..Default::default()
+        })
+        .collect(),
+        ..Default::default()
+    });
+    view.update(&window, snapshot.clone());
+    device.set_page(Page::Performance);
+    let find = |label: &str| {
+        ElementHandle::find_by_accessible_label(&window, label)
+            .next()
+            .unwrap()
+    };
+    find("CPU 超频").mock_single_click(PointerEventButton::Left);
+    assert_eq!(device.get_performance_tab(), 1);
+    find("只读");
+    find("全核 Curve Optimizer");
+    assert_eq!(device.get_cpu_oc_items().row_count(), 0);
+    let ranges = device.get_cpu_oc_ranges();
+    assert_eq!(ranges.row_count(), 3);
+    for (index, expected) in ["1 至 10 x", "0 至 200 MHz", "-5 至 5 档"]
+        .iter()
+        .enumerate()
+    {
+        assert!(ranges.row_data(index).unwrap().value.contains(*expected));
+    }
+    device.on_set_cpu_oc(|_| panic!("read-only toggle"));
+    device.on_apply_cpu_oc_defaults(|| panic!("read-only preset"));
+    device.on_reset_cpu_oc(|| panic!("read-only reset"));
+    ElementHandle::find_by_accessible_label(&window, "启用 CPU 超频")
+        .find(|el| el.accessible_role() == Some(AccessibleRole::Switch))
+        .unwrap()
+        .mock_single_click(PointerEventButton::Left);
+    find("应用官方默认").mock_single_click(PointerEventButton::Left);
+    find("恢复出厂默认").mock_single_click(PointerEventButton::Left);
+    assert!(
+        ElementHandle::find_by_accessible_label(&window, "确认恢复出厂默认")
+            .next()
+            .is_none()
+    );
+    let cpu = snapshot.advanced.cpu_oc.as_mut().unwrap();
+    cpu.firmware.as_mut().unwrap().rows[2].min_value = f32::NAN.to_bits();
+    view.update(&window, snapshot.clone());
+    assert!(ranges.row_data(2).unwrap().value.contains("原始范围"));
+    snapshot.advanced.cpu_oc = None;
+    view.update(&window, snapshot);
+    assert_eq!(device.get_performance_tab(), 0);
+    assert_eq!(device.get_cpu_oc_ranges().row_count(), 0);
+}
+
+#[test]
 fn cpu_oc_gates_disable_writes_and_reset_requires_confirmation() {
     i_slint_backend_testing::init_no_event_loop();
     let window = AppWindow::new().unwrap();

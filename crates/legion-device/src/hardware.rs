@@ -250,6 +250,8 @@ impl WindowsHardware {
         {
             match self.wmi.cpu_oc_settings(Some(state.clone())).await {
                 Ok(next) => *state = next,
+                // A missing class or empty active table invalidates the cached ranges.
+                Err(HalError::Unsupported) => self.snapshot.advanced.cpu_oc = None,
                 Err(error) => {
                     tracing::debug!(%error, "CPU OC refresh blocked");
                     state.mode_allowed = false;

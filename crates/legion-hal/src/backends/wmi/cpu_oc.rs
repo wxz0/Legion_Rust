@@ -39,19 +39,14 @@ fn param(row: &CpuOcFirmwareRow) -> Option<CpuOcParam> {
         return None;
     }
     let decode = |n: u32| n.is_multiple_of(scale).then_some(n / scale);
-    let (name, unit, negative_display) = match row.tune_id {
-        0x414d4401 => ("PBO 倍率".into(), "x", false),
-        0x414d4402 => ("PBO 加速频率上限".into(), "MHz", false),
-        0x414d4403 => ("全核 Curve Optimizer 负压".into(), "档", true),
-        id => (format!("TuneID {id:#010X}"), "", false),
-    };
+    let (name, unit) = row.label();
     let default_value = decode(row.default_value)?;
     let mut p = CpuOcParam {
         mode: row.mode,
         tune_id: row.tune_id,
         name,
         unit: unit.into(),
-        negative_display,
+        negative_display: row.tune_id == 0x414d4403,
         min: decode(row.min_value)?,
         max: decode(row.max_value)?,
         step: decode(row.interval)?,
@@ -106,13 +101,17 @@ fn settings(
     ac_fit: bool,
     previous: Option<&CpuOverclockState>,
 ) -> CpuOverclockState {
-    let supported = fw.bios_support == Some(1)
-        && fw.cpu_support == Some(1)
-        && fw.has_setter
-        && !fw.rows.is_empty();
+    let supported = fw.has_setter && !fw.rows.is_empty();
     let params = parameters(&fw);
     let warning = if !supported {
-        Some("固件未确认支持 CPU 超频。")
+        Some("缺少 CPU 超频参数表或写入接口。")
+    } else if !fw.support_confirmed() {
+        Some(match (fw.bios_support, fw.cpu_support) {
+            (Some(0), Some(0)) => "BIOS 和 CPU 超频支持标志均为 0，固件未开放写入。",
+            (Some(0), _) => "BIOS 超频支持标志为 0，固件未开放写入。",
+            (_, Some(0)) => "CPU 超频支持标志为 0，固件未开放写入。",
+            _ => "无法确认 BIOS 或 CPU 的超频支持状态，已禁用写入。",
+        })
     } else if params.is_none() {
         Some("固件数值编码或步长未确认，已禁用写入。")
     } else if fw.bios_mode.is_none() {
@@ -192,13 +191,17 @@ fn inspect(
     if rows.is_empty() {
         return Err(HalError::Unsupported);
     }
-    let game = path::<GameZone>(wmi, GAME_ZONE)?;
+    // A missing GameZone instance prevents writes but does not invalidate the table.
+    let game = path::<GameZone>(wmi, GAME_ZONE);
     let read = |method| {
-        read_gate(wmi, &game, method)
+        read_gate(wmi, game.as_deref().ok()?, method)
             .inspect_err(|error| tracing::debug!(%error,method,"CPU OC gate unavailable"))
             .ok()
     };
-    let ac = adapter(wmi, &game);
+    let ac = game
+        .as_deref()
+        .map_err(Clone::clone)
+        .and_then(|path| adapter(wmi, path));
     let ac_fit = ac_allowed(&ac);
     let fw = CpuOcFirmware {
         rows,
@@ -214,7 +217,10 @@ fn inspect(
         cpu_support: read("IsSupportCpuOC"),
         bios_mode: read("GetBIOSOCMode"),
         smart_fan_mode: read("GetSmartFanMode"),
-        restore_requested: gpu_oc::restore_requested(wmi, &game).ok(),
+        restore_requested: game
+            .as_deref()
+            .ok()
+            .and_then(|path| gpu_oc::restore_requested(wmi, path).ok()),
         ac_fit: ac.ok().flatten(),
         feature_value: path::<OtherMethod>(wmi, OTHER_METHOD)
             .and_then(|p| read_capability(wmi, &p, ENABLE))
@@ -307,6 +313,9 @@ impl WmiHandle {
                 {
                     return Ok((current, Err(HalError::Unsupported)));
                 }
+                if current.warning.is_some() || current.params.is_empty() {
+                    return Ok((current, Err(HalError::Unsupported)));
+                }
                 let result = execute(wmi, &mut current, action);
                 if let Some(fw) = current.firmware.as_mut() {
                     if result.is_ok() {
@@ -371,8 +380,12 @@ mod tests {
             restore_requested: Some(false),
             ..Default::default()
         };
-        let state = settings(fw.clone(), true, None);
-        assert!(!state.supported && !state.mode_allowed && state.params.is_empty());
+        let mut state = settings(fw.clone(), true, None);
+        assert!(state.supported && !state.mode_allowed && state.params.is_empty());
+        assert!(state.warning.as_deref().unwrap().contains("均为 0"));
+        assert!(
+            cpu_oc::apply(&mut state, AdvancedAction::ResetCpuOverclock, |_| panic!()).is_err()
+        );
         assert_eq!(state.firmware.unwrap().rows[2].min_value, 3231711232);
         fw.cpu_support = Some(1);
         fw.bios_support = Some(1);
@@ -424,6 +437,23 @@ mod tests {
             assert!(s.supported && s.warning.is_none());
             assert_eq!(s.mode_allowed, matches!(mode, 3 | 0xe0 | 255));
         }
+        for denied in [Some(0), None] {
+            fw.cpu_support = denied;
+            let mut s = settings(fw.clone(), true, None);
+            assert!(s.supported && !s.params.is_empty() && s.warning.is_some());
+            // The HAL must also deny this without relying on display text.
+            s.warning = None;
+            assert!(
+                cpu_oc::apply(&mut s, AdvancedAction::ResetCpuOverclock, |_| panic!()).is_err()
+            );
+        }
+        fw.cpu_support = Some(1);
+        fw.has_setter = false;
+        assert!(!settings(fw.clone(), true, None).supported);
+        fw.has_setter = true;
+        let mut empty = fw.clone();
+        empty.rows.clear();
+        assert!(!settings(empty, true, None).supported);
         fw.bios_mode = Some(0);
         let s = settings(fw.clone(), true, None);
         assert!(s.supported && !s.bios_oc_enabled && s.warning.is_some());

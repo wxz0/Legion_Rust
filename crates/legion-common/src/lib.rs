@@ -418,6 +418,17 @@ pub struct CpuOcFirmwareRow {
     pub noc_order: u32,
 }
 
+impl CpuOcFirmwareRow {
+    pub fn label(&self) -> (String, &'static str) {
+        match self.tune_id {
+            0x414d4401 => ("PBO 倍率".into(), "x"),
+            0x414d4402 => ("PBO 加速频率上限".into(), "MHz"),
+            0x414d4403 => ("全核 Curve Optimizer".into(), "档"),
+            id => (format!("TuneID {id:#010X}"), ""),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct CpuOcFirmware {
     pub bios_support: Option<u32>,
@@ -432,8 +443,15 @@ pub struct CpuOcFirmware {
     pub rows: Vec<CpuOcFirmwareRow>,
 }
 
+impl CpuOcFirmware {
+    pub fn support_confirmed(&self) -> bool {
+        self.bios_support == Some(1) && self.cpu_support == Some(1)
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct CpuOverclockState {
+    /// The tab can be shown. Firmware consent and a validated grid are checked separately.
     pub supported: bool,
     pub bios_oc_enabled: bool,
     pub mode_allowed: bool,

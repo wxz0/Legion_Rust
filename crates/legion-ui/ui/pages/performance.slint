@@ -62,20 +62,32 @@ component OcSlider inherits VerticalLayout {
 }
 
 component CpuOcSection inherits Panel {
-    property <bool> available: Device.connected && Device.writable && !Device.busy
-        && Device.cpu-oc-supported && Device.cpu-oc-mode-allowed && Device.cpu-oc-bios-enabled
-        && Device.cpu-oc-warning == "" && Device.cpu-oc-items.length > 0;
+    property <bool> read-only: !Device.connected || !Device.writable || !Device.cpu-oc-supported
+        || !Device.cpu-oc-mode-allowed || !Device.cpu-oc-bios-enabled
+        || Device.cpu-oc-warning != "" || Device.cpu-oc-items.length == 0;
+    property <bool> available: !root.read-only && !Device.busy;
     property <bool> confirming: false;
     changed available => { if !root.available { root.confirming = false; } }
     VerticalLayout {
         padding: 16px; spacing: 10px;
         HorizontalLayout {
             Heading { text: "CPU 超频"; horizontal-stretch: 1; }
-            Badge { label: Device.cpu-oc-reboot-required ? "需重启生效" : Device.cpu-oc-enabled ? "已启用" : "已关闭"; }
+            Badge {
+                label: root.read-only ? "只读" : Device.cpu-oc-reboot-required ? "需重启生效" : Device.cpu-oc-enabled ? "已启用" : "已关闭";
+                tint: root.read-only ? Theme.warning : Theme.muted;
+            }
         }
         if Device.cpu-oc-warning != "": Detail { text: Device.cpu-oc-warning; }
         if Device.cpu-oc-reboot-required: Detail { text: "已写入 CPU 设置，重启后生效。"; }
         if !Device.mock && Device.cpu-oc-items.length > 0: Detail { text: "滑块初始显示出厂值，本次会话写入后显示提交值。"; }
+        if Device.cpu-oc-ranges.length > 0: Detail {
+            text: "固件编码或步长尚未确认。以下是参数表中的范围和预设，当前生效值未知。";
+        }
+        for row in Device.cpu-oc-ranges: VerticalLayout {
+            spacing: 4px;
+            Text { text: row.label; color: Theme.primary; font-size: Theme.font-body; }
+            Detail { text: row.value; }
+        }
         ToggleRow {
             title: "启用 CPU 超频"; checked: Device.cpu-oc-enabled;
             enabled: root.available && !root.confirming;

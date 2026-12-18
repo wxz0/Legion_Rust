@@ -77,7 +77,7 @@
 | **PerformanceService** | 性能模式（安静/均衡/野兽/自定义） | **可用** | WMI `LENOVO_GAMEZONE_DATA.Get/SetSmartFanMode` + `SupportedPowerModes (0x00070000)` | `GetSupportThermalMode` | 基础 3 模式已实现；Custom/Extreme 待补 |
 | **PerformanceService** | 自定义功耗（PL1/PL2/Peak/CrossLoad/TGP/Boost/TPP/DynamicBoost） | **可用（V2 完整范围已实测读出）** | WMI `LENOVO_CAPABILITY_DATA_01` + `LENOVO_OTHER_METHOD.Get/SetFeatureValue(id & 0xFFFF00FF)` | V1 `LENOVO_CPU_METHOD` / `LENOVO_GPU_METHOD`（82WM 无） | **存在掩码 Bug，修复即用** |
 | **PerformanceService** | CPU/GPU 温度墙 | **可用（CPU 85–100°C / GPU 75–87°C）** | 同上 V2 `0x0104FF00` / `0x0203FF00`（读写掩码后 `0x01040000` / `0x02030000`） | V1 方法 | 待接入 |
-| **PerformanceService** | AMD PBO / Curve Optimizer | **LPCN65WW 当前报告不支持** | `LENOVO_CPU_OVERCLOCKING_DATA` 与 `LENOVO_GAMEZONE_DATA` | — | 管理员只读探测通过，本机禁写 |
+| **PerformanceService** | AMD PBO / Curve Optimizer | **可查看 3 项，当前只读** | `LENOVO_CPU_OVERCLOCKING_DATA` 与 `LENOVO_GAMEZONE_DATA` | — | 管理员只读探测通过，本机禁写 |
 | **ThermalService** | 10 点风扇曲线读取与写入 | **可用（3 组曲线已读出）** | 读：`LENOVO_FAN_TABLE_DATA` + `LENOVO_FAN_METHOD.Fan_Get_Table`；写：`Fan_Set_Table(64B)` | — | 仅实现只读；写入与回读校验待做 |
 | **ThermalService** | 风扇全速（Fan Full Speed） | **接口存在（需管理员实测）** | WMI `LENOVO_OTHER_METHOD.Get/SetFeatureValue(0x04020000)` | `LENOVO_FAN_METHOD.Fan_Get/Set_FullSpeed`（82WM 无此方法） | 未实现 |
 | **MonitorService** | CPU 温度 / 双风扇转速 / 主板温度 | **可用** | WMI `LENOVO_OTHER_METHOD.GetFeatureValue`（CPU `0x05040000` / Fan1 `0x04030001` / Fan2 `0x04030002` / MB `0x05010000`） | `LENOVO_GAMEZONE_DATA.GetCPUTemp/GetFan1Speed` | CPU 温度与双风扇已实现 |
@@ -318,7 +318,11 @@ GetDataByPackage(Input: UInt8Array) -> (Data: UInt8Array, DataSize: UInt32) [ret
 | `0x414D4402` | `0x00000000` | `0x43480000` | `0x43480000` | 0 至 200 | 200 |
 | `0x414D4403` | `0xC0A00000` | `0x40A00000` | `0x00000000` | −5 至 5 | 0 |
 
-`ScaleValue` 均为 `0x3F800000`，按 IEEE 754 单精度解读为 1.0。以上浮点解读只用于分析表内容。实际写入编码、调节步长和当前生效值仍未知。本机保留诊断数据，隐藏 CPU 超频标签。Mock 使用的 `mode=17` 和整数范围仅供离线测试。
+`ScaleValue` 均为 `0x3F800000`，按 IEEE 754 单精度解读为 1.0。以上解读只用于展示，实际写入编码、调节步长和当前生效值仍未知。Mock 使用的 `mode=17` 和整数范围仅供离线测试。
+
+**CPU 超频标签的显示条件**为至少一条活动固件记录，以及可用的 `LENOVO_CPU_METHOD` 实例和 `CPU_Set_OC_Data` 方法。本机符合条件，`--probe` 返回 `advanced.cpu_oc.supported=true`。缺少活动记录或写入接口时隐藏该标签。
+
+**本机显示「只读」**。两个超频支持标志均为 0，开关状态未知，固件也没有提供可确认的调节步长。界面用文本列出三行范围、出厂值与预设值，标注浮点解读。可写参数列表 `params` 为空。开关、预设和恢复出厂操作禁用，后端独立拒绝写入。
 
 ---
 

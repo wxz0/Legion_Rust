@@ -3,8 +3,8 @@ use std::{fmt::Write, rc::Rc};
 use legion_common::game_scheduler::{GameSchedulerPhase, GameSchedulerStatus};
 use legion_common::plugin_ui::{UiContribution, UiControl, UiSlot};
 use legion_common::{
-    AlwaysOnUsbMode, BatteryHealth, DriverStatus, GraphicsMode, InstantBootMode, KeyboardKind,
-    PerformanceMode, PowerLimit, Snapshot, Telemetry,
+    AlwaysOnUsbMode, BatteryHealth, CpuOcFirmwareRow, DriverStatus, GraphicsMode, InstantBootMode,
+    KeyboardKind, PerformanceMode, PowerLimit, Snapshot, Telemetry,
 };
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
@@ -164,6 +164,15 @@ impl ViewState {
         };
         device.set_cpu_oc_warning(warning.into());
         if previous.is_none_or(|old| old.advanced.cpu_oc != snapshot.advanced.cpu_oc) {
+            let ranges = cpu_oc
+                .filter(|state| state.supported && state.params.is_empty())
+                .and_then(|state| state.firmware.as_ref())
+                .into_iter()
+                .flat_map(|fw| fw.rows.iter().filter(|row| row.active).map(cpu_oc_range))
+                .collect();
+            sync_model(&device.get_cpu_oc_ranges(), ranges, |next| {
+                device.set_cpu_oc_ranges(next)
+            });
             let rows = cpu_oc
                 .into_iter()
                 .flat_map(|state| {
@@ -1216,6 +1225,36 @@ fn reading(value: Option<impl std::fmt::Display>, unit: &str) -> SharedString {
             }
         },
     )
+}
+
+// Read-only interpretation of the AMD table observed on LPCN65WW. Never feed
+// these values into CpuOcControl, which represents a validated integer grid.
+fn cpu_oc_range(row: &CpuOcFirmwareRow) -> Info {
+    let (name, unit) = row.label();
+    let values = [
+        row.min_value,
+        row.max_value,
+        row.default_value,
+        row.oc_value,
+    ];
+    let [min, max, default, preset] = values.map(f32::from_bits);
+    let display = if row.cpu_type == 1
+        && matches!(row.tune_id, 0x414d4401..=0x414d4403)
+        && row.scale_value == 1.0f32.to_bits()
+        && [min, max, default, preset]
+            .iter()
+            .all(|v| v.is_normal() || *v == 0.0)
+        && (min..=max).contains(&default)
+        && (min..=max).contains(&preset)
+    {
+        format!("{min} 至 {max} {unit}    出厂 {default}    预设 {preset}（浮点解读）")
+    } else {
+        format!(
+            "原始范围 {:#010X} 至 {:#010X}    出厂 {:#010X}    预设 {:#010X}",
+            row.min_value, row.max_value, row.default_value, row.oc_value
+        )
+    };
+    info(&name, Some(display), "")
 }
 
 fn mode_index(mode: PerformanceMode) -> i32 {

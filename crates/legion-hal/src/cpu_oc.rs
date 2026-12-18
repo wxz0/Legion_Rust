@@ -25,6 +25,10 @@ pub(crate) fn apply(
     mut send: impl FnMut(Write) -> Result<(), HalError>,
 ) -> Result<(), HalError> {
     if !state.supported
+        || state
+            .firmware
+            .as_ref()
+            .is_some_and(|fw| !fw.support_confirmed())
         || !state.bios_oc_enabled
         || !state.mode_allowed
         || state.params.is_empty()
