@@ -77,7 +77,7 @@
 | **PerformanceService** | 性能模式（安静/均衡/野兽/自定义） | **可用** | WMI `LENOVO_GAMEZONE_DATA.Get/SetSmartFanMode` + `SupportedPowerModes (0x00070000)` | `GetSupportThermalMode` | 基础 3 模式已实现；Custom/Extreme 待补 |
 | **PerformanceService** | 自定义功耗（PL1/PL2/Peak/CrossLoad/TGP/Boost/TPP/DynamicBoost） | **可用（V2 完整范围已实测读出）** | WMI `LENOVO_CAPABILITY_DATA_01` + `LENOVO_OTHER_METHOD.Get/SetFeatureValue(id & 0xFFFF00FF)` | V1 `LENOVO_CPU_METHOD` / `LENOVO_GPU_METHOD`（82WM 无） | **存在掩码 Bug，修复即用** |
 | **PerformanceService** | CPU/GPU 温度墙 | **可用（CPU 85–100°C / GPU 75–87°C）** | 同上 V2 `0x0104FF00` / `0x0203FF00`（读写掩码后 `0x01040000` / `0x02030000`） | V1 方法 | 待接入 |
-| **PerformanceService** | AMD PBO / 降压超频（选做） | **接口存在（需管理员及 BIOS OC 开启）** | `LENOVO_GAMEZONE_DATA.GetBIOSOCMode` + `LENOVO_OTHER_METHOD(0x01080000)` + `LENOVO_CPU_METHOD.CPU_Set_OC_Data` | — | 未实现 |
+| **PerformanceService** | AMD PBO / Curve Optimizer | **LPCN65WW 当前报告不支持** | `LENOVO_CPU_OVERCLOCKING_DATA` 与 `LENOVO_GAMEZONE_DATA` | — | 管理员只读探测通过，本机禁写 |
 | **ThermalService** | 10 点风扇曲线读取与写入 | **可用（3 组曲线已读出）** | 读：`LENOVO_FAN_TABLE_DATA` + `LENOVO_FAN_METHOD.Fan_Get_Table`；写：`Fan_Set_Table(64B)` | — | 仅实现只读；写入与回读校验待做 |
 | **ThermalService** | 风扇全速（Fan Full Speed） | **接口存在（需管理员实测）** | WMI `LENOVO_OTHER_METHOD.Get/SetFeatureValue(0x04020000)` | `LENOVO_FAN_METHOD.Fan_Get/Set_FullSpeed`（82WM 无此方法） | 未实现 |
 | **MonitorService** | CPU 温度 / 双风扇转速 / 主板温度 | **可用** | WMI `LENOVO_OTHER_METHOD.GetFeatureValue`（CPU `0x05040000` / Fan1 `0x04030001` / Fan2 `0x04030002` / MB `0x05010000`） | `LENOVO_GAMEZONE_DATA.GetCPUTemp/GetFan1Speed` | CPU 温度与双风扇已实现 |
@@ -131,7 +131,7 @@
 | | `LENOVO_FAN_TABLE_DATA` | **普通权限可读（15 行）** | 5 种模式 × 3 组风扇/传感器 10 点默认温控转速表 |
 | | `LENOVO_LIGHTING_DATA` | `拒绝访问` | 灯光区域能力表（键盘白光/A面 Logo/尾灯） |
 | | `LENOVO_INTERNAL_PANEL_REFRESH_RATE_DATA` | `拒绝访问` | 内屏刷新率固件信息（Min/Max/Default） |
-| | `LENOVO_CPU_OVERCLOCKING_DATA` | `拒绝访问` | AMD PBO / CO 超频参数范围表 |
+| | `LENOVO_CPU_OVERCLOCKING_DATA` | 普通权限拒绝访问，管理员可读 3 行 | AMD PBO / CO 超频参数范围表 |
 | | `LENOVO_INTELLIGENT_OP_LIST` | `拒绝访问` | AI 智能模式白名单进程表 |
 | | `Lenovo_BatteryInformation` | `拒绝访问` | 联想 WMI 电池字符串信息 |
 | | `LENOVO_FAN_MAX_SPEED_DATA` / `LENOVO_FEATURE_STATUS_DATA` / `LENOVO_GPU_OVERCLOCKING_DATA` / `LENOVO_MEMORY_OC_DATA` | `不支持` | 本机固件未实现实例 |
@@ -301,13 +301,24 @@ GetDataByPackage(Input: UInt8Array) -> (Data: UInt8Array, DataSize: UInt32) [ret
   - `LENOVO_GAMEZONE_THERMAL_MODE_EVENT`（字段 `mode: UInt32`）→ `Fn+Q`
   - `LENOVO_GAMEZONE_KEYLOCK_STATUS_EVENT`（字段 `KeyLockState: UInt32`）→ Win 键锁状态变化
 
-#### AMD PBO 超频 WMI（本机存在 `LENOVO_CPU_METHOD`）
-- 开启检测：`LENOVO_GAMEZONE_DATA.GetBIOSOCMode() == 3`
-- 开关：`LENOVO_OTHER_METHOD.SetFeatureValue(0x01080000, 0 | 1)`
-- 写入：`LENOVO_CPU_METHOD.CPU_Set_OC_Data(mode: 17u8, TuneID: UInt32, value: UInt32)`
-  - `PrecisionBoostOverdriveScaler` = `0x414D4401`（`1..=10`）
-  - `PrecisionBoostOverdriveBoostFrequency` = `0x414D4402`（`0..=200` MHz）
-  - `AllCoreCurveOptimizer` = `0x414D4403`（`0..=20`）
+#### AMD PBO 超频 WMI（2026-12-18 只读复测）
+
+在 82WM、Ryzen 9 7945HX、BIOS `LPCN65WW` 上，管理员 CIM 查询和 `LegionAgent --probe` 的结果一致。普通权限能读类定义，读取实例时返回拒绝访问。可在探测结果的 `advanced.cpu_oc.firmware` 或 `LegionCLI diagnose` 的 `capabilities.cpu_oc.firmware` 查看原始值。
+
+- `IsBIOSSupportOC()` 与 `IsSupportCpuOC()` 均返回 `Data=0`。两次方法调用本身都成功。
+- `GetBIOSOCMode()` 和 `GetFeatureValue(0x01080000)` 返回“无效的对象”。诊断中的 `bios_mode` 与 `feature_value` 为 `null`，开关实际状态未知。
+- `GetSmartFanMode()=2`（均衡），`IsACFitForOC()=1`，`IsRestoreOCValue(idx=0)=0`。未清除恢复标志。
+- `LENOVO_CPU_METHOD.CPU_Set_OC_Data(mode: UInt8, TuneID: UInt32, value: UInt32)` 返回类型为 Boolean。只检查了签名，未调用该方法。
+
+`LENOVO_CPU_OVERCLOCKING_DATA` 三行均为 `Active=true`、`CpuType=1`、`mode=0`、`OCOrderid=1`、`NOCOrderid=4`。两种 CPU OC 表的 WMI 类定义都将 `Interval` 描述为毫秒延时。本表各行均为 200 ms，未提供可确认的调节步长。
+
+| TuneID | MinValue | MaxValue | DefaultValue 与 OCValue | 按 f32 位型解读的范围 | 默认值与预设值 |
+| --- | --- | --- | --- | --- | --- |
+| `0x414D4401` | `0x3F800000` | `0x41200000` | `0x40E00000` | 1 至 10 | 7 |
+| `0x414D4402` | `0x00000000` | `0x43480000` | `0x43480000` | 0 至 200 | 200 |
+| `0x414D4403` | `0xC0A00000` | `0x40A00000` | `0x00000000` | −5 至 5 | 0 |
+
+`ScaleValue` 均为 `0x3F800000`，按 IEEE 754 单精度解读为 1.0。以上浮点解读只用于分析表内容。实际写入编码、调节步长和当前生效值仍未知。本机保留诊断数据，隐藏 CPU 超频标签。Mock 使用的 `mode=17` 和整数范围仅供离线测试。
 
 ---
 

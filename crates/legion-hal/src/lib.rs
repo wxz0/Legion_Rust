@@ -1,5 +1,7 @@
 use std::future::Future;
 
+mod cpu_oc;
+
 use legion_common::{
     AdvancedAction, AdvancedState, AlwaysOnUsbMode, BatteryHealth, ControllerVersion, CpuOcParam,
     CpuOverclockState, CustomPower, DEFAULT_FAN_TABLE, DisplayState, GpuOcBoundsSource,
@@ -44,6 +46,7 @@ impl Default for MockOverclock {
             cpu: CpuOverclockState {
                 supported: true,
                 bios_oc_enabled: true,
+                firmware: None,
                 mode_allowed: true,
                 enabled: false,
                 ac_fit: true,
@@ -130,44 +133,28 @@ impl CpuOverclockBackend for MockOverclock {
         self.cpu.clone()
     }
     fn set_enabled(&mut self, enabled: bool) -> Result<(), HalError> {
-        if enabled && (!self.cpu.bios_oc_enabled || !self.cpu.mode_allowed || !self.cpu.ac_fit) {
-            return Err(HalError::Unsupported);
-        }
-        self.cpu.enabled = enabled;
-        self.cpu.reboot_required = true;
-        Ok(())
+        cpu_oc::apply(
+            &mut self.cpu,
+            AdvancedAction::SetCpuOverclock { enabled },
+            |_| Ok(()),
+        )
     }
     fn set_param(&mut self, tune_id: u32, value: u32) -> Result<(), HalError> {
-        let row = self
-            .cpu
-            .params
-            .iter_mut()
-            .find(|row| row.tune_id == tune_id)
-            .ok_or(HalError::Unsupported)?;
-        if !(row.min..=row.max).contains(&value)
-            || row.step == 0
-            || !(value - row.min).is_multiple_of(row.step)
-        {
-            return Err(HalError::InvalidValue);
-        }
-        row.value = value;
-        self.cpu.reboot_required = true;
-        Ok(())
+        cpu_oc::apply(
+            &mut self.cpu,
+            AdvancedAction::SetCpuOcParam { tune_id, value },
+            |_| Ok(()),
+        )
     }
     fn apply_defaults(&mut self) -> Result<(), HalError> {
-        for row in &mut self.cpu.params {
-            row.value = row.oc_default;
-        }
-        self.cpu.reboot_required = true;
-        Ok(())
+        cpu_oc::apply(
+            &mut self.cpu,
+            AdvancedAction::ApplyCpuOcDefaults,
+            |_| Ok(()),
+        )
     }
     fn reset(&mut self) -> Result<(), HalError> {
-        for row in &mut self.cpu.params {
-            row.value = row.default_value;
-        }
-        self.cpu.enabled = false;
-        self.cpu.reboot_required = true;
-        Ok(())
+        cpu_oc::apply(&mut self.cpu, AdvancedAction::ResetCpuOverclock, |_| Ok(()))
     }
 }
 
@@ -414,6 +401,12 @@ impl Default for MockHardware {
 }
 
 impl MockHardware {
+    pub fn set_cpu_conditions(&mut self, ac_fit: bool, bios_oc_enabled: bool) {
+        self.overclock.cpu.ac_fit = ac_fit;
+        self.overclock.cpu.bios_oc_enabled = bios_oc_enabled;
+        self.advanced.cpu_oc = Some(self.overclock.cpu.clone());
+    }
+
     pub fn set_gpu_conditions(&mut self, ac_fit: bool, asleep: bool) {
         self.overclock.gpu.ac_fit = ac_fit;
         self.overclock.gpu.asleep = asleep;
@@ -599,43 +592,18 @@ impl Hardware for MockHardware {
                     self.conservation = false;
                 }
             }
-            AdvancedAction::SetCpuOverclock { enabled } => {
-                if !matches!(self.mode, PerformanceMode::Performance)
-                    && !self
+            action @ (AdvancedAction::SetCpuOverclock { .. }
+            | AdvancedAction::SetCpuOcParam { .. }
+            | AdvancedAction::ApplyCpuOcDefaults
+            | AdvancedAction::ResetCpuOverclock) => {
+                self.overclock.cpu.mode_allowed = self.mode == PerformanceMode::Performance
+                    || self
                         .advanced
                         .custom_power
                         .as_ref()
-                        .is_some_and(|power| power.active)
-                {
-                    return Err(HalError::Unsupported);
-                }
-                CpuOverclockBackend::set_enabled(&mut self.overclock, enabled)?
+                        .is_some_and(|power| power.active);
+                cpu_oc::apply(&mut self.overclock.cpu, action, |_| Ok(()))?;
             }
-            AdvancedAction::SetCpuOcParam { tune_id, value } => {
-                if !matches!(self.mode, PerformanceMode::Performance)
-                    && !self
-                        .advanced
-                        .custom_power
-                        .as_ref()
-                        .is_some_and(|power| power.active)
-                {
-                    return Err(HalError::Unsupported);
-                }
-                CpuOverclockBackend::set_param(&mut self.overclock, tune_id, value)?
-            }
-            AdvancedAction::ApplyCpuOcDefaults => {
-                if !matches!(self.mode, PerformanceMode::Performance)
-                    && !self
-                        .advanced
-                        .custom_power
-                        .as_ref()
-                        .is_some_and(|power| power.active)
-                {
-                    return Err(HalError::Unsupported);
-                }
-                CpuOverclockBackend::apply_defaults(&mut self.overclock)?
-            }
-            AdvancedAction::ResetCpuOverclock => CpuOverclockBackend::reset(&mut self.overclock)?,
             AdvancedAction::SetGpuOverclock { enabled } => {
                 GpuOverclockBackend::set_enabled(&mut self.overclock, enabled)?
             }
@@ -711,6 +679,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cpu_reset_requires_mode_bios_and_ac_even_when_disabled() {
+        let mut hw = MockHardware::default();
+        for mode in [PerformanceMode::Quiet, PerformanceMode::Balanced] {
+            hw.set_performance(mode).await.unwrap();
+            assert!(
+                hw.apply_advanced(AdvancedAction::ResetCpuOverclock)
+                    .await
+                    .is_err()
+            );
+        }
+        hw.apply_advanced(AdvancedAction::ActivateCustomMode)
+            .await
+            .unwrap();
+        hw.set_cpu_conditions(false, true);
+        assert!(matches!(
+            hw.apply_advanced(AdvancedAction::ResetCpuOverclock).await,
+            Err(HalError::RequiresAc)
+        ));
+        hw.set_cpu_conditions(true, false);
+        assert!(
+            hw.apply_advanced(AdvancedAction::ResetCpuOverclock)
+                .await
+                .is_err()
+        );
+        hw.set_cpu_conditions(true, true);
+        hw.apply_advanced(AdvancedAction::SetCpuOverclock { enabled: true })
+            .await
+            .unwrap();
+        let prior = hw.snapshot().advanced.cpu_oc.unwrap();
+        hw.set_performance(PerformanceMode::Quiet).await.unwrap();
+        let after = hw.snapshot().advanced.cpu_oc.unwrap();
+        assert!(after.enabled && after.reboot_required && !after.mode_allowed);
+        assert_eq!(after.params, prior.params);
+    }
+
+    #[tokio::test]
     async fn mock_overclock_validates_mode_ranges_and_defaults() {
         let mut hardware = MockHardware::default();
         assert!(
@@ -730,6 +734,10 @@ mod tests {
         );
         hardware
             .set_performance(PerformanceMode::Performance)
+            .await
+            .unwrap();
+        hardware
+            .apply_advanced(AdvancedAction::SetCpuOverclock { enabled: true })
             .await
             .unwrap();
         assert!(

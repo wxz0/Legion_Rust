@@ -52,6 +52,8 @@ pub fn report(snapshot: &Snapshot) -> Value {
             "hdr": snapshot.advanced.hdr.is_some(),
             "overdrive": snapshot.advanced.overdrive.is_some(),
             "custom_power": snapshot.advanced.custom_power,
+            "cpu_oc": snapshot.advanced.cpu_oc,
+            "gpu_oc": snapshot.advanced.gpu_oc,
             "fan_full_speed": snapshot.advanced.custom_power.as_ref().and_then(|power| power.fan_full_speed),
             "fan_table": snapshot.advanced.custom_power.as_ref().and_then(|power| power.fan_table),
             "keyboard": snapshot.advanced.keyboard,

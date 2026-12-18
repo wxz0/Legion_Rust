@@ -7,6 +7,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use windows_sys::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use wmi::{IWbemClassWrapper, Variant, WMIConnection, WMIError};
 
+mod cpu_oc;
 mod flip_to_start;
 pub(crate) mod gpu_oc;
 mod graphics;

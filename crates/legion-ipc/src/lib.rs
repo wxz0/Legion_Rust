@@ -200,7 +200,7 @@ async fn dispatch_snapshot(handler: &impl Handler, request: Request) -> Result<S
     }
     if !request.overclock_controls
         && (matches!(request.call, Call::RefreshGpuOc)
-            || matches!(&request.call,Call::Apply(command) if command.is_gpu_oc()))
+            || matches!(&request.call,Call::Apply(command) if command.is_gpu_oc() || command.is_cpu_oc()))
     {
         return Err(ApiError::Unsupported);
     }
@@ -408,6 +408,22 @@ mod tests {
                 _ => Err(ApiError::Unsupported),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn legacy_clients_cannot_write_cpu_overclock_settings() {
+        let snapshot = serde_json::from_value(serde_json::json!({"mock":true})).unwrap();
+        let handler = TestHandler(
+            watch::channel(snapshot).0,
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        let mut request: Request =
+            serde_json::from_str(r#"{"version":1,"id":42,"method":"state.get"}"#).unwrap();
+        request.call = Call::Apply(legion_common::AdvancedAction::ResetCpuOverclock);
+        assert!(matches!(
+            dispatch_snapshot(&handler, request).await,
+            Err(ApiError::Unsupported)
+        ));
     }
 
     #[tokio::test]

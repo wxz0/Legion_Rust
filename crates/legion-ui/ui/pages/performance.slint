@@ -56,12 +56,17 @@ component OcSlider inherits VerticalLayout {
         changed value => { root.draft = round(self.value); }
     }
     HorizontalLayout {
-        Detail { text: root.low + "–" + root.high + " " + root.unit; horizontal-stretch: 1; vertical-alignment: center; }
+        Detail { text: (root.negative-display ? "-" + root.high + " 至 " + (root.low == 0 ? "0" : "-" + root.low) : root.low + "–" + root.high) + " " + root.unit; horizontal-stretch: 1; vertical-alignment: center; }
         Action { label: "应用"; enabled: slider.enabled && root.draft != root.value; activated => { root.apply(root.draft); } }
     }
 }
 
 component CpuOcSection inherits Panel {
+    property <bool> available: Device.connected && Device.writable && !Device.busy
+        && Device.cpu-oc-supported && Device.cpu-oc-mode-allowed && Device.cpu-oc-bios-enabled
+        && Device.cpu-oc-warning == "" && Device.cpu-oc-items.length > 0;
+    property <bool> confirming: false;
+    changed available => { if !root.available { root.confirming = false; } }
     VerticalLayout {
         padding: 16px; spacing: 10px;
         HorizontalLayout {
@@ -69,20 +74,26 @@ component CpuOcSection inherits Panel {
             Badge { label: Device.cpu-oc-reboot-required ? "需重启生效" : Device.cpu-oc-enabled ? "已启用" : "已关闭"; }
         }
         if Device.cpu-oc-warning != "": Detail { text: Device.cpu-oc-warning; }
-        if !Device.cpu-oc-bios-enabled: Detail { text: "BIOS 尚未开启 CPU 超频。"; }
+        if Device.cpu-oc-reboot-required: Detail { text: "已写入 CPU 设置，重启后生效。"; }
+        if !Device.mock && Device.cpu-oc-items.length > 0: Detail { text: "滑块初始显示出厂值，本次会话写入后显示提交值。"; }
         ToggleRow {
             title: "启用 CPU 超频"; checked: Device.cpu-oc-enabled;
-            enabled: Device.cpu-oc-supported && Device.cpu-oc-mode-allowed && Device.cpu-oc-bios-enabled && !Device.busy;
+            enabled: root.available && !root.confirming;
             toggled(value) => { Device.set-cpu-oc(value); }
         }
         for item in Device.cpu-oc-items: OcSlider {
             title: item.name; unit: item.unit; value: item.value; low: item.low; high: item.high;
-            step: item.step; enabled: item.editable && Device.cpu-oc-enabled; negative-display: item.negative-display;
+            step: item.step; enabled: item.editable && Device.cpu-oc-enabled && root.available && !root.confirming; negative-display: item.negative-display;
             apply(value) => { Device.apply-cpu-oc-param(item.tune-id, value); }
         }
         HorizontalLayout {
-            Action { label: "应用官方默认"; enabled: Device.cpu-oc-enabled && Device.cpu-oc-mode-allowed && !Device.busy; activated => { Device.apply-cpu-oc-defaults(); } }
-            Action { label: "恢复出厂默认"; danger: true; enabled: Device.cpu-oc-supported && !Device.busy; activated => { Device.reset-cpu-oc(); } }
+            if !root.confirming: Action { label: "应用官方默认"; enabled: Device.cpu-oc-enabled && root.available; activated => { Device.apply-cpu-oc-defaults(); } }
+            if !root.confirming: Action { label: "恢复出厂默认"; danger: true; enabled: root.available; activated => { root.confirming = true; } }
+            if root.confirming: Action { label: "取消"; activated => { root.confirming = false; } }
+            if root.confirming: Action {
+                label: "确认恢复出厂默认"; danger: true; enabled: root.available;
+                activated => { root.confirming = false; Device.reset-cpu-oc(); }
+            }
         }
     }
 }

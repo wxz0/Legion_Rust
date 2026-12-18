@@ -24,6 +24,7 @@ pub enum QuirkError {
 #[derive(Clone, Copy, Debug, Deserialize, Ord, PartialOrd, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Feature {
+    CpuOverclock,
     GpuOverclock,
     PerformanceMode,
     BatteryConservation,

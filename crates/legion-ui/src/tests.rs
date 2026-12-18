@@ -179,6 +179,59 @@ fn performance_page_exposes_mock_overclock_tabs_and_renamed_sidebar() {
 }
 
 #[test]
+fn cpu_oc_gates_disable_writes_and_reset_requires_confirmation() {
+    i_slint_backend_testing::init_no_event_loop();
+    let window = AppWindow::new().unwrap();
+    window.window().set_size(PhysicalSize::new(1020, 1000));
+    window.show().unwrap();
+    let device = window.global::<Device>();
+    let mut view = ViewState::default();
+    let mut snapshot = MockHardware::default().snapshot();
+    snapshot.performance_mode = Some(legion_common::PerformanceMode::Performance);
+    let cpu = snapshot.advanced.cpu_oc.as_mut().unwrap();
+    cpu.mode_allowed = true;
+    cpu.enabled = true;
+    view.update(&window, snapshot.clone());
+    device.set_page(Page::Performance);
+    device.set_performance_tab(1);
+    let calls = Rc::new(Cell::new(0));
+    let count = calls.clone();
+    device.on_reset_cpu_oc(move || count.set(count.get() + 1));
+    let click = |label: &str| {
+        ElementHandle::find_by_accessible_label(&window, label)
+            .next()
+            .unwrap()
+            .mock_single_click(PointerEventButton::Left);
+    };
+    for (bios, ac, mode) in [
+        (false, true, true),
+        (true, false, true),
+        (true, true, false),
+    ] {
+        let mut blocked = snapshot.clone();
+        let cpu = blocked.advanced.cpu_oc.as_mut().unwrap();
+        cpu.bios_oc_enabled = bios;
+        cpu.ac_fit = ac;
+        cpu.mode_allowed = mode;
+        view.update(&window, blocked);
+        assert!(device.get_cpu_oc_supported() && !device.get_cpu_oc_warning().is_empty());
+        click("恢复出厂默认");
+        assert!(
+            ElementHandle::find_by_accessible_label(&window, "确认恢复出厂默认")
+                .next()
+                .is_none()
+        );
+    }
+    view.update(&window, snapshot);
+    click("恢复出厂默认");
+    click("取消");
+    click("恢复出厂默认");
+    assert_eq!(calls.get(), 0);
+    click("确认恢复出厂默认");
+    assert_eq!(calls.get(), 1);
+}
+
+#[test]
 fn gpu_oc_tab_without_cpu_checks_power_and_falls_back_when_removed() {
     i_slint_backend_testing::init_no_event_loop();
     let window = AppWindow::new().unwrap();

@@ -567,7 +567,9 @@ fn bind_commands(
     });
     let send = submitter(window, queue.clone());
     device.on_apply_cpu_oc_param(move |tune_id, value| {
-        if let (Ok(tune_id), Ok(value)) = (u32::try_from(tune_id), u32::try_from(value)) {
+        if let Ok(value) = u32::try_from(value) {
+            // Slint int is signed. The ID is opaque and may use all 32 bits.
+            let tune_id = u32::from_ne_bytes(tune_id.to_ne_bytes());
             send(Command::Advanced(AdvancedAction::SetCpuOcParam {
                 tune_id,
                 value,

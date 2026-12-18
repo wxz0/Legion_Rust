@@ -186,6 +186,16 @@ impl WindowsHardware {
             PeripheralLocks::default()
         };
         machine.applied_quirks.clone_from(&policy.applied);
+        if lenovo
+            && machine.drivers.lenovo_wmi == DriverStatus::Ready
+            && !policy.disabled.contains(&Feature::CpuOverclock)
+        {
+            advanced.cpu_oc = wmi
+                .cpu_oc_settings(None)
+                .await
+                .inspect_err(|error| tracing::debug!(%error, "CPU overclock unavailable"))
+                .ok();
+        }
         let gpu_oc = if lenovo
             && machine.drivers.lenovo_wmi == DriverStatus::Ready
             && !policy.disabled.contains(&Feature::GpuOverclock)
@@ -228,6 +238,25 @@ impl WindowsHardware {
             policy,
             godmode: GodMode::default(),
         })
+    }
+
+    async fn refresh_cpu_oc(&mut self) {
+        if let Some(state) = self
+            .snapshot
+            .advanced
+            .cpu_oc
+            .as_mut()
+            .filter(|s| s.supported)
+        {
+            match self.wmi.cpu_oc_settings(Some(state.clone())).await {
+                Ok(next) => *state = next,
+                Err(error) => {
+                    tracing::debug!(%error, "CPU OC refresh blocked");
+                    state.mode_allowed = false;
+                    state.warning = Some("暂时无法读取 CPU 超频状态，已阻止写入。".into());
+                }
+            }
+        }
     }
 
     fn update_display(&mut self) {
@@ -316,6 +345,7 @@ impl Hardware for WindowsHardware {
                 Feature::FlipToStart => state.advanced.flip_to_start = None,
                 Feature::InstantBoot => state.advanced.instant_boot = None,
                 Feature::CustomPower => state.advanced.custom_power = None,
+                Feature::CpuOverclock => state.advanced.cpu_oc = None,
                 Feature::GpuOverclock => state.advanced.gpu_oc = None,
                 Feature::CustomFanCurve => {
                     if let Some(mode) = state.advanced.custom_power.as_mut() {
@@ -363,6 +393,7 @@ impl Hardware for WindowsHardware {
     }
 
     async fn refresh(&mut self) {
+        self.refresh_cpu_oc().await;
         if let Some(gpu) = self.gpu_oc.as_mut() {
             gpu.refresh_power();
             let mut state = gpu.state();
@@ -554,6 +585,7 @@ impl Hardware for WindowsHardware {
         if result.is_ok() {
             self.godmode.clear();
         }
+        self.refresh_cpu_oc().await;
         result
     }
 
@@ -595,7 +627,7 @@ impl Hardware for WindowsHardware {
             AdvancedAction::SetCpuOverclock { .. }
             | AdvancedAction::SetCpuOcParam { .. }
             | AdvancedAction::ApplyCpuOcDefaults
-            | AdvancedAction::ResetCpuOverclock => Feature::CustomPower,
+            | AdvancedAction::ResetCpuOverclock => Feature::CpuOverclock,
             AdvancedAction::SetGpuOverclock { .. }
             | AdvancedAction::SetGpuOcOffsets { .. }
             | AdvancedAction::ApplyGpuOcDefaults
@@ -785,12 +817,30 @@ impl Hardware for WindowsHardware {
                 let result = self.godmode.apply(&self.wmi, action).await;
                 self.snapshot.advanced.custom_power = self.wmi.custom_power().await.ok();
                 self.snapshot.performance_mode = self.wmi.performance().await.ok().flatten();
+                self.refresh_cpu_oc().await;
                 result
             }
-            AdvancedAction::SetCpuOverclock { .. }
+            action @ (AdvancedAction::SetCpuOverclock { .. }
             | AdvancedAction::SetCpuOcParam { .. }
             | AdvancedAction::ApplyCpuOcDefaults
-            | AdvancedAction::ResetCpuOverclock => Err(HalError::Unsupported),
+            | AdvancedAction::ResetCpuOverclock) => {
+                if !self
+                    .snapshot
+                    .machine
+                    .as_ref()
+                    .is_some_and(|machine| machine.drivers.lenovo_wmi == DriverStatus::Ready)
+                {
+                    return Err(HalError::AccessDenied);
+                }
+                let state = self
+                    .snapshot
+                    .advanced
+                    .cpu_oc
+                    .as_mut()
+                    .filter(|state| state.supported)
+                    .ok_or(HalError::Unsupported)?;
+                self.wmi.apply_cpu_oc(state, action).await
+            }
             action @ (AdvancedAction::SetGpuOverclock { .. }
             | AdvancedAction::SetGpuOcOffsets { .. }
             | AdvancedAction::ApplyGpuOcDefaults

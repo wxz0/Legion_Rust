@@ -151,20 +151,24 @@ impl WmiHandle {
         self.run(|context| {
             let wmi = context.lenovo.as_ref().map_err(Clone::clone)?;
             let path = path::<GameZone>(wmi, GAME_ZONE)?;
-            // idx is the "clean flag" input. Only read, never acknowledge it here.
-            let result = call_method(
-                wmi,
-                &path,
-                GAME_ZONE,
-                "IsRestoreOCValue",
-                [("idx", Variant::UI4(0))],
-            )?
-            .ok_or(HalError::Unsupported)?;
-            verify_return_code(Some(&result), "IsRestoreOCValue")?;
-            Ok(read_number(&result, "Data")? != 0)
+            restore_requested(wmi, &path)
         })
         .await
     }
+}
+
+pub(super) fn restore_requested(wmi: &WMIConnection, path: &str) -> Result<bool, HalError> {
+    // idx is the "clean flag" input. Only read, never acknowledge it here.
+    let result = call_method(
+        wmi,
+        path,
+        GAME_ZONE,
+        "IsRestoreOCValue",
+        [("idx", Variant::UI4(0))],
+    )?
+    .ok_or(HalError::Unsupported)?;
+    verify_return_code(Some(&result), "IsRestoreOCValue")?;
+    Ok(read_number(&result, "Data")? != 0)
 }
 
 #[cfg(test)]

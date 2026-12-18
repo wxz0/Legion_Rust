@@ -15,7 +15,7 @@ use crate::backends::power::power_status;
 const CUSTOM_MODE: u32 = 255;
 const CUSTOM_MODE_BIT: u32 = 1 << 16;
 const MODE_MASK_ID: u32 = 0x0007_0000;
-const CPU_METHOD: &str = "LENOVO_CPU_METHOD";
+pub(super) const CPU_METHOD: &str = "LENOVO_CPU_METHOD";
 const GPU_METHOD: &str = "LENOVO_GPU_METHOD";
 const CAPABILITY_ID_MASK: u32 = 0xFFFF_00FF;
 const FAN_FULL_SPEED_ID: u32 = 0x0402_0000;
@@ -364,7 +364,7 @@ fn firmware_fans(wmi: &WMIConnection) -> Result<Vec<FirmwareFan>, HalError> {
         .collect())
 }
 
-fn instance(wmi: &WMIConnection, class: &str) -> Result<String, HalError> {
+pub(super) fn instance(wmi: &WMIConnection, class: &str) -> Result<String, HalError> {
     #[derive(Deserialize)]
     struct Instance {
         #[serde(rename = "__Path")]
@@ -373,7 +373,7 @@ fn instance(wmi: &WMIConnection, class: &str) -> Result<String, HalError> {
     super::single::<Instance>(wmi, &format!("SELECT * FROM {class}")).map(|instance| instance.path)
 }
 
-fn invoke(
+pub(super) fn invoke(
     wmi: &WMIConnection,
     object: &str,
     class: &str,
@@ -388,7 +388,10 @@ fn invoke(
     verify_return_code(output.as_ref(), method)
 }
 
-fn confirm(mut read: impl FnMut() -> Result<u32, HalError>, target: u32) -> Result<(), HalError> {
+pub(super) fn confirm(
+    mut read: impl FnMut() -> Result<u32, HalError>,
+    target: u32,
+) -> Result<(), HalError> {
     for _ in 0..10 {
         if read()? == target {
             return Ok(());

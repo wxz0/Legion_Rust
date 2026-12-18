@@ -412,10 +412,9 @@ mod windows {
         let server = Server::bind(endpoint)?;
         if options.mock {
             let mut hardware = MockHardware::default();
-            hardware.set_gpu_conditions(
-                matches!(options.mock_power.unwrap_or_default(), MockPower::Ac),
-                false,
-            );
+            let ac = matches!(options.mock_power.unwrap_or_default(), MockPower::Ac);
+            hardware.set_cpu_conditions(ac, true);
+            hardware.set_gpu_conditions(ac, false);
             serve(options, server, hardware).await
         } else {
             serve(

@@ -222,7 +222,7 @@ impl<H: Hardware> LegionService<H> {
         action: ControlAction,
     ) -> Result<Snapshot, HalError> {
         if matches!(&action, ControlAction::Device { command }
-            if ((matches!(command, AdvancedAction::RestartDiscreteGpu) || command.is_gpu_oc()) && origin != ControlOrigin::User)
+            if ((matches!(command, AdvancedAction::RestartDiscreteGpu) || command.is_gpu_oc() || command.is_cpu_oc()) && origin != ControlOrigin::User)
                 || (command.is_peripheral_lock() && !matches!(origin, ControlOrigin::User | ControlOrigin::GameScheduler)))
         {
             return Err(HalError::Unsupported);
@@ -848,6 +848,35 @@ mod preset_transactions {
             before.advanced.custom_power
         );
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn only_manual_cpu_overclock_commands_reach_the_device() {
+    let service = LegionService::new(legion_hal::MockHardware::default());
+    service
+        .set_performance(PerformanceMode::Performance)
+        .await
+        .unwrap();
+    for origin in [
+        ControlOrigin::GameScheduler,
+        ControlOrigin::Pipeline,
+        ControlOrigin::Plugin("test".into()),
+    ] {
+        let action = ControlAction::Device {
+            command: AdvancedAction::SetCpuOverclock { enabled: true },
+        };
+        assert!(matches!(
+            service.apply(origin, action).await,
+            Err(HalError::Unsupported)
+        ));
+    }
+    assert!(!service.snapshot().advanced.cpu_oc.unwrap().reboot_required);
+    let enabled = service
+        .apply_advanced(AdvancedAction::SetCpuOverclock { enabled: true })
+        .await
+        .unwrap();
+    assert!(enabled.advanced.cpu_oc.unwrap().enabled);
 }
 
 #[cfg(test)]

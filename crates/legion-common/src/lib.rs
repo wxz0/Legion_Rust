@@ -394,6 +394,44 @@ pub struct CpuOcParam {
     pub negative_display: bool,
 }
 
+/// The WMI transport is UInt32 even on BIOSes carrying IEEE 754 bit patterns.
+/// Keep these fields lossless and separate from editable, decoded parameters.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct CpuOcFirmwareRow {
+    pub active: bool,
+    #[serde(rename = "mode")]
+    pub mode: u8,
+    pub cpu_type: u8,
+    #[serde(rename = "Tuneid")]
+    pub tune_id: u32,
+    pub min_value: u32,
+    pub max_value: u32,
+    pub default_value: u32,
+    #[serde(rename = "OCValue")]
+    pub oc_value: u32,
+    pub interval: u32,
+    pub scale_value: u32,
+    #[serde(rename = "OCOrderid")]
+    pub oc_order: u32,
+    #[serde(rename = "NOCOrderid")]
+    pub noc_order: u32,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CpuOcFirmware {
+    pub bios_support: Option<u32>,
+    pub cpu_support: Option<u32>,
+    pub bios_mode: Option<u32>,
+    pub smart_fan_mode: Option<u32>,
+    pub ac_fit: Option<u32>,
+    pub restore_requested: Option<bool>,
+    pub feature_value: Option<u32>,
+    pub has_setter: bool,
+    pub interval_description: Option<String>,
+    pub rows: Vec<CpuOcFirmwareRow>,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct CpuOverclockState {
     pub supported: bool,
@@ -406,6 +444,8 @@ pub struct CpuOverclockState {
     pub warning: Option<String>,
     #[serde(default)]
     pub params: Vec<CpuOcParam>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firmware: Option<CpuOcFirmware>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -530,6 +570,16 @@ pub enum HardwareEvent {
 }
 
 impl AdvancedAction {
+    pub const fn is_cpu_oc(&self) -> bool {
+        matches!(
+            self,
+            Self::SetCpuOverclock { .. }
+                | Self::SetCpuOcParam { .. }
+                | Self::ApplyCpuOcDefaults
+                | Self::ResetCpuOverclock
+        )
+    }
+
     pub const fn is_gpu_oc(&self) -> bool {
         matches!(
             self,

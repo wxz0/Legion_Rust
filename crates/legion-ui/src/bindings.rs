@@ -147,23 +147,28 @@ impl ViewState {
         let cpu_oc = snapshot.advanced.cpu_oc.as_ref();
         device.set_cpu_oc_supported(cpu_oc.is_some_and(|state| state.supported));
         device.set_cpu_oc_bios_enabled(cpu_oc.is_some_and(|state| state.bios_oc_enabled));
-        device.set_cpu_oc_mode_allowed(
-            cpu_oc.is_some_and(|state| state.mode_allowed) && matches!(active, Some(2 | 3)),
-        );
+        let mode_allowed = cpu_oc.is_some_and(|state| state.mode_allowed)
+            && active.is_none_or(|index| matches!(index, 2 | 3));
+        device.set_cpu_oc_mode_allowed(mode_allowed);
         device.set_cpu_oc_enabled(cpu_oc.is_some_and(|state| state.enabled));
         device.set_cpu_oc_reboot_required(cpu_oc.is_some_and(|state| state.reboot_required));
-        device.set_cpu_oc_warning(
-            cpu_oc
-                .and_then(|state| state.warning.as_deref())
-                .unwrap_or_default()
-                .into(),
-        );
+        let warning = match cpu_oc {
+            Some(state) if state.warning.is_some() => state.warning.as_deref().unwrap_or_default(),
+            Some(state) if !state.bios_oc_enabled => "BIOS 尚未开启 CPU 超频。",
+            Some(state) if !state.ac_fit => "请连接符合超频要求的电源适配器。",
+            Some(_) if !mode_allowed => "CPU 超频仅在性能或自定义模式下可用。",
+            Some(_) if !snapshot.conflicts.as_ref().is_some_and(Vec::is_empty) => {
+                "请先确认没有其他联想控制服务正在运行。"
+            }
+            _ => "",
+        };
+        device.set_cpu_oc_warning(warning.into());
         if previous.is_none_or(|old| old.advanced.cpu_oc != snapshot.advanced.cpu_oc) {
             let rows = cpu_oc
                 .into_iter()
                 .flat_map(|state| {
                     state.params.iter().map(|param| CpuOcControl {
-                        tune_id: param.tune_id as i32,
+                        tune_id: i32::from_ne_bytes(param.tune_id.to_ne_bytes()),
                         name: param.name.as_str().into(),
                         unit: param.unit.as_str().into(),
                         value: param.value as i32,
