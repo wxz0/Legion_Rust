@@ -69,7 +69,7 @@ cargo run -p legion-cli -- --mock battery-conservation on
 - `LenovoFnAndFunctionKeys` 仅做状态展示；它运行时 `Fn+R` 交由原厂处理，Legion Rust 只回读。
 
 ### 联想开机自启
-- 在「设置与诊断 → 联想开机自启」中，点击「禁用自启」会禁用已识别的注册表 `Run` 项、启动文件夹快捷方式和计划任务（如 `\Lenovo\LenovoNowTask`），还会禁用并停止路径匹配的 `LZService`、`LenovoVantageService` 和 `ImControllerService`。Lenovo Hotkeys 不受影响。
+- 在「设置与诊断 → 联想开机自启」中，点击「禁用自启」会禁用已识别的注册表 `Run` 项、启动文件夹快捷方式和计划任务（如 `\Lenovo\LenovoNowTask`），还会禁用并停止路径匹配的 `LZService`、`LenovoVantageService`、`ImControllerService` 和 `LenovoLightingService`。Lenovo Hotkeys 不受影响。
 - 点击「恢复自启」会还原 Legion Rust 记录的原始启动设置。服务恢复原来的启动类型，不会立即启动。
 - 该操作跨重启生效；「恢复联想自启」仅还原本应用修改过且未被替换的项目，不会立即启动它们。
 

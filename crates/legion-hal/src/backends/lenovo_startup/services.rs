@@ -8,7 +8,12 @@ use std::{
 use windows_sys::Win32::System::Services::*;
 
 pub(super) const JOURNAL_KEY: &str = "MachineServices";
-const NAMES: &[&str] = &["LZService", "LenovoVantageService", "ImControllerService"];
+const NAMES: &[&str] = &[
+    "LZService",
+    "LenovoVantageService",
+    "ImControllerService",
+    "LenovoLightingService",
+];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(super) enum StartType {
@@ -177,6 +182,17 @@ fn expected_path(name: &str, path: &Path, roots: &[PathBuf; 2], windows: &Path) 
             }
             Some(dir.join(relative))
         }
+        "LenovoLightingService" => {
+            let dir = root.join(r"Lenovo\LegionZone");
+            let image = normalized(path);
+            let prefix = format!("{}\\", normalized(&dir));
+            let relative = image.strip_prefix(&prefix)?;
+            let file = Path::new(relative).file_name()?.to_str()?;
+            if !file.eq_ignore_ascii_case("LenovoLightingService.exe") {
+                return None;
+            }
+            Some(dir.join(relative))
+        }
         _ => None,
     })
 }
@@ -205,6 +221,10 @@ mod tests {
                 "ImControllerService",
                 r"C:\WINDOWS\Lenovo\ImController\Service\Lenovo.Modern.ImController.exe",
             ),
+            (
+                "LenovoLightingService",
+                r#""C:\Program Files (x86)\Lenovo\LegionZone\SESDK\LenovoLightingService.exe""#,
+            ),
         ] {
             let path = image_path(command).unwrap();
             assert_eq!(
@@ -217,6 +237,14 @@ mod tests {
             r"C:\Temp\LenovoVantageService.exe",
             r"C:\Program Files (x86)\Lenovo\VantageServiceFake\LenovoVantageService.exe",
             r"C:\Program Files (x86)\Lenovo\VantageService\nested\1.2.3\LenovoVantageService.exe",
+        ] {
+            assert!(expected_path(name, &image_path(command).unwrap(), &roots, windows).is_none());
+        }
+        let name = "LenovoLightingService";
+        for command in [
+            r"C:\Temp\LenovoLightingService.exe",
+            r"C:\Program Files (x86)\Lenovo\LegionZoneFake\SESDK\LenovoLightingService.exe",
+            r"C:\Program Files (x86)\Lenovo\LegionZone\SESDK\OtherService.exe",
         ] {
             assert!(expected_path(name, &image_path(command).unwrap(), &roots, windows).is_none());
         }
