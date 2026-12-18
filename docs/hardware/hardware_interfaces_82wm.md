@@ -135,7 +135,8 @@
 | | `LENOVO_INTELLIGENT_OP_LIST` | `拒绝访问` | AI 智能模式白名单进程表 |
 | | `Lenovo_BatteryInformation` | `拒绝访问` | 联想 WMI 电池字符串信息 |
 | | `LENOVO_FAN_MAX_SPEED_DATA` / `LENOVO_FEATURE_STATUS_DATA` / `LENOVO_GPU_OVERCLOCKING_DATA` / `LENOVO_MEMORY_OC_DATA` | `不支持` | 本机固件未实现实例 |
-| | `LENOVO_GAMEZONE_CPU_OC_DATA` / `LENOVO_GAMEZONE_GPU_OC_DATA` / `Lenovo_SystemElement` | 旧版/基类 | 无需使用 |
+| | `LENOVO_GAMEZONE_GPU_OC_DATA` | 2 条活动记录 | 核心与显存超频的范围及预设 |
+| | `LENOVO_GAMEZONE_CPU_OC_DATA` / `Lenovo_SystemElement` | 旧版/基类 | 无需使用 |
 | **事件通知类** | `LENOVO_GAMEZONE_THERMAL_MODE_EVENT` | 需管理员订阅 | `Fn+Q` / 性能模式切换事件（字段 `mode: UInt32`） |
 | | `LENOVO_GAMEZONE_SMART_FAN_MODE_EVENT` | 需管理员订阅 | 智能风扇模式变化事件（字段 `mode`, `version`） |
 | | `LENOVO_GAMEZONE_SMART_FAN_SETTING_EVENT` | 需管理员订阅 | 智能风扇设置变化事件（字段 `mode`） |
@@ -300,6 +301,19 @@ GetDataByPackage(Input: UInt8Array) -> (Data: UInt8Array, DataSize: UInt32) [ret
 - 同系列事件：
   - `LENOVO_GAMEZONE_THERMAL_MODE_EVENT`（字段 `mode: UInt32`）→ `Fn+Q`
   - `LENOVO_GAMEZONE_KEYLOCK_STATUS_EVENT`（字段 `KeyLockState: UInt32`）→ Win 键锁状态变化
+
+#### GPU 超频 WMI（2026-12-18 只读复测）
+
+82WM、BIOS `LPCN65WW` 在均衡模式下返回 `IsSupportGpuOC()=5`、`IsACFitForOC()=1`、`GetSmartFanMode()=2`。查询 `LENOVO_GPU_OVERCLOCKING_DATA` 时返回 `0x8004100C`，继续查询 `LENOVO_GAMEZONE_GPU_OC_DATA` 可读到两条记录，均为 `Active=true`、`PStateID=0`、`OCOffsetScale=1`、`Interval=0`。
+
+| ClockID | 参数 | 固件范围（MHz） | OCOffsetFreq 预设（MHz） | 应用步长（MHz） |
+| --- | --- | --- | --- | --- |
+| 0 | 核心频率偏移 | 0 至 200 | +150 | 5 |
+| 1 | 显存频率偏移 | 0 至 400 | +200 | 10 |
+
+仅当 GameZone 表的活动 P0 记录恰好为 `0/1` 一对时，将显存编号 `1` 映射到程序内部的 `4`。同时出现 `1` 与 `4`、缺行或重复时拒绝使用该组合。NVAPI 的显存域仍为 `4`。
+
+管理员运行新版 `LegionAgent --probe` 已确认 `advanced.gpu_oc.supported=true`、`source=firmware_table`，可显示「性能调优 → GPU 超频」。表中预设不代表当前偏移。实际可写范围还受驱动校验限制，本次未执行超频写入。
 
 #### AMD PBO 超频 WMI（2026-12-18 只读复测）
 

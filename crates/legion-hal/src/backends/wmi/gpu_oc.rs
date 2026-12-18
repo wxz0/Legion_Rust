@@ -30,17 +30,30 @@ fn optional_gate(result: Result<u32, HalError>) -> Result<bool, HalError> {
     }
 }
 
+const GAMEZONE_GPU_OC: &str = "LENOVO_GAMEZONE_GPU_OC_DATA";
+
+fn active_rows(name: &str, mut rows: Vec<Row>) -> Result<Vec<Row>, HalError> {
+    rows.retain(|row| row.active && row.pstate == 0);
+    // The 82WM GameZone table numbers core/memory 0/1. Normalize only
+    // that complete pair to the 0/4 domains used by the bounds checks.
+    if name == GAMEZONE_GPU_OC && rows.iter().any(|row| row.clock == 1) {
+        if rows.len() != 2 || !rows.iter().any(|row| row.clock == 0) {
+            return Err(HalError::Unsupported);
+        }
+        for row in &mut rows {
+            if row.clock == 1 {
+                row.clock = 4;
+            }
+        }
+    }
+    Ok(rows)
+}
+
 fn firmware_rows(wmi: &WMIConnection) -> Result<Vec<Row>, HalError> {
-    for name in [
-        "LENOVO_GPU_OVERCLOCKING_DATA",
-        "LENOVO_GAMEZONE_GPU_OC_DATA",
-    ] {
+    for name in ["LENOVO_GPU_OVERCLOCKING_DATA", GAMEZONE_GPU_OC] {
         match wmi.raw_query::<Row>(&format!("SELECT * FROM {name}")) {
             Ok(rows) => {
-                let rows: Vec<_> = rows
-                    .into_iter()
-                    .filter(|row| row.active && row.pstate == 0)
-                    .collect();
+                let rows = active_rows(name, rows)?;
                 if !rows.is_empty() {
                     return Ok(rows);
                 }
@@ -186,6 +199,46 @@ mod tests {
             assert!(settings(&[], mode, true).unwrap().mode_allowed);
         }
     }
+    #[test]
+    fn gamezone_82wm_recognizes_memory_clock_one_only_in_a_complete_pair() {
+        let row = |clock, max, preset| Row {
+            active: true,
+            clock,
+            pstate: 0,
+            min: 0,
+            max,
+            preset,
+            scale: 1,
+            interval: 0,
+        };
+        let core = || row(0, 200, 150);
+        let mem = || row(1, 400, 200);
+        let rows = active_rows(GAMEZONE_GPU_OC, vec![mem(), core()]).unwrap();
+        let state = settings(&rows, 2, true).unwrap();
+        assert!(state.supported && state.mode_allowed && state.ac_fit);
+        assert_eq!(state.source, GpuOcBoundsSource::FirmwareTable);
+        assert_eq!(
+            (
+                state.core_min_mhz,
+                state.core_max_mhz,
+                state.core_default_oc_mhz
+            ),
+            (0, 200, 150)
+        );
+        assert_eq!(
+            (
+                state.mem_min_mhz,
+                state.mem_max_mhz,
+                state.mem_default_oc_mhz
+            ),
+            (0, 400, 200)
+        );
+        assert!(active_rows(GAMEZONE_GPU_OC, vec![mem()]).is_err());
+        assert!(active_rows(GAMEZONE_GPU_OC, vec![core(), mem(), row(4, 400, 200)]).is_err());
+        let rows = active_rows("LENOVO_GPU_OVERCLOCKING_DATA", vec![core(), mem()]).unwrap();
+        assert!(settings(&rows, 2, true).is_err());
+    }
+
     #[test]
     fn firmware_caps_and_steps_intersect_the_safe_grid() {
         let row = |clock| Row {

@@ -170,12 +170,19 @@ fn performance_page_exposes_mock_overclock_tabs_and_renamed_sidebar() {
             .next()
             .is_some()
     );
-    device.set_performance_tab(2);
-    assert!(
-        ElementHandle::find_by_accessible_label(&window, "GPU 超频")
-            .next()
-            .is_some()
-    );
+    ElementHandle::find_by_accessible_label(&window, "GPU 超频")
+        .next()
+        .unwrap()
+        .mock_single_click(PointerEventButton::Left);
+    assert_eq!(device.get_performance_tab(), 2);
+    for label in ["启用 GPU 超频", "核心频率偏移", "显存频率偏移"] {
+        assert!(
+            ElementHandle::find_by_accessible_label(&window, label)
+                .next()
+                .is_some(),
+            "{label}"
+        );
+    }
 }
 
 #[test]
