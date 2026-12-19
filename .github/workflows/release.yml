@@ -27,7 +27,6 @@ jobs:
       LEGION_RELEASE_PUBLIC_KEY: ${{ vars.LEGION_RELEASE_PUBLIC_KEY }}
       LEGION_PLUGIN_PUBLIC_KEY: ${{ vars.LEGION_PLUGIN_PUBLIC_KEY }}
       GITEE_REPOSITORY: ${{ vars.GITEE_REPOSITORY || 'cxzwn/Legion_Rust' }}
-      GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
     steps:
       - uses: actions/checkout@v6.0.3
         with:
@@ -44,6 +43,13 @@ jobs:
           if ($env:LEGION_RELEASE_PUBLIC_KEY -notmatch '^[0-9a-fA-F]{64}$' -or
               $env:LEGION_PLUGIN_PUBLIC_KEY -notmatch '^[0-9a-fA-F]{64}$' -or
               $env:LEGION_RELEASE_PUBLIC_KEY -eq $env:LEGION_PLUGIN_PUBLIC_KEY) { throw 'Configure two distinct Ed25519 public keys.' }
+      - name: Check Gitee publishing credentials
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:GITEE_TOKEN)) {
+            throw 'Configure the GITEE_TOKEN secret before publishing a release.'
+          }
       - name: Build and package
         run: |
           ./scripts/build.ps1
@@ -53,10 +59,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           LEGION_RELEASE_SIGNING_KEY: ${{ secrets.LEGION_RELEASE_SIGNING_KEY }}
         run: ./scripts/release.ps1 -Tag $env:RELEASE_TAG -Repository $env:GITHUB_REPOSITORY -Publish
-      - name: Check Gitee publishing credentials
-        run: |
-          if ([string]::IsNullOrWhiteSpace($env:GITEE_TOKEN)) {
-            throw 'Configure the GITEE_TOKEN secret before publishing a release.'
-          }
       - name: Sync release to Gitee
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
         run: ./scripts/sync-gitee-release.ps1 -Tag $env:RELEASE_TAG -GiteeRepository $env:GITEE_REPOSITORY -Token $env:GITEE_TOKEN

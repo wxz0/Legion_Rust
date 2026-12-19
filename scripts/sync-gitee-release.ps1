@@ -15,36 +15,39 @@ $root = Split-Path $PSScriptRoot -Parent
 Push-Location $root
 try {
     $directoryPath = (Resolve-Path -LiteralPath $Directory).Path
-    $names = @($Assets | Where-Object { Test-Path -LiteralPath (Join-Path $directoryPath $_) -PathType Leaf })
-    if ($names.Count -eq 0) {
-        throw "No release assets were found in $directoryPath."
+    if (!$Assets.Count) { throw 'At least one asset is required.' }
+    foreach ($name in $Assets) {
+        if ($name -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._+-]*$' -or
+            !(Test-Path -LiteralPath (Join-Path $directoryPath $name) -PathType Leaf)) {
+            throw "Invalid or missing asset: $name."
+        }
     }
 
     $headers = @{
         Accept = 'application/json'
-        Authorization = "token $Token"
+        Authorization = "Bearer $Token"
     }
     $api = "https://gitee.com/api/v5/repos/$GiteeRepository"
-    $query = "access_token=$([Uri]::EscapeDataString($Token))"
     $encodedTag = [Uri]::EscapeDataString($Tag)
 
     try {
-        $release = Invoke-RestMethod -Method Get -Uri "$api/releases/tags/$encodedTag`?$query" -Headers $headers
+        $release = Invoke-RestMethod -Uri "$api/releases/tags/$encodedTag" -Headers $headers
     } catch {
-        if ($_.Exception.Response -and [int]$_.Exception.Response.StatusCode -eq 404) {
-            $payload = @{
-                access_token = $Token
-                tag_name = $Tag
-                name = if ($Title) { $Title } else { $Tag }
-                body = $Body
-                target_commitish = $TargetCommitish
-                prerelease = $false
-            } | ConvertTo-Json -Compress
-            $release = Invoke-RestMethod -Method Post -Uri "$api/releases?$query" -Headers $headers `
-                -ContentType 'application/json; charset=utf-8' -Body $payload
-        } else {
-            throw
-        }
+        if ([int]$_.Exception.Response.StatusCode -ne 404) { throw }
+        $release = $null
+    }
+    # Gitee also returns HTTP 200 with a JSON null for an existing tag without a release.
+    if ($null -eq $release) {
+        $payload = @{
+            access_token = $Token
+            tag_name = $Tag
+            name = if ($Title) { $Title } else { $Tag }
+            body = if ($Body) { $Body } else { "Legion Rust $Tag" }
+            target_commitish = $TargetCommitish
+            prerelease = $false
+        } | ConvertTo-Json -Compress
+        $release = Invoke-RestMethod -Method Post -Uri "$api/releases" -Headers $headers `
+            -ContentType 'application/json; charset=utf-8' -Body $payload
     }
 
     if (!$release.id) {
@@ -52,30 +55,29 @@ try {
     }
     Write-Output "Using Gitee release id $($release.id) for $Tag."
 
-    $attachments = @()
-    try {
-        $attachments = @(Invoke-RestMethod -Method Get -Uri "$api/releases/$($release.id)/attach_files?$query" -Headers $headers)
-    } catch {
-        Write-Warning "Could not list existing Gitee attachments. Continuing with upload: $($_.Exception.Message)"
-    }
-    foreach ($name in $names) {
-        foreach ($attachment in @($attachments | Where-Object name -eq $name)) {
-            Invoke-RestMethod -Method Delete -Uri "$api/releases/$($release.id)/attach_files/$($attachment.id)?$query" -Headers $headers | Out-Null
-        }
+    $files = "$api/releases/$($release.id)/attach_files"
+    $attachments = Invoke-RestMethod -Uri $files -Headers $headers
+    foreach ($name in $Assets) {
         $path = Join-Path $directoryPath $name
-        Invoke-RestMethod -Method Post -Uri "$api/releases/$($release.id)/attach_files?$query" -Headers $headers `
-            -Form @{ access_token = $Token; file = Get-Item -LiteralPath $path } | Out-Null
-    }
-
-    try {
-        $final = @(Invoke-RestMethod -Method Get -Uri "$api/releases/$($release.id)/attach_files?$query" -Headers $headers)
-        foreach ($name in $names) {
-            if (!($final | Where-Object name -eq $name)) {
-                throw "Gitee release $Tag is missing attachment $name."
+        $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+        $url = "https://gitee.com/$GiteeRepository/releases/download/$encodedTag/$name"
+        $existing = $attachments | Where-Object name -CEQ $name
+        if ($existing) {
+            $download = Invoke-WebRequest -Uri $url
+            if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($download.RawContentStream)) -eq $hash) {
+                Write-Output "Already synchronized $name."
+                continue
             }
+            if ($Tag -cne 'catalog' -or !$existing.id) { throw "Refusing to replace $Tag/$name." }
+            Invoke-RestMethod -Method Delete -Uri "$files/$($existing.id)" -Headers $headers | Out-Null
         }
-    } catch {
-        Write-Warning "Could not verify Gitee attachments after upload: $($_.Exception.Message)"
+        Write-Output "Uploading $name."
+        Invoke-RestMethod -Method Post -Uri $files -Headers $headers `
+            -Form @{ access_token = $Token; file = Get-Item -LiteralPath $path } | Out-Null
+        $download = Invoke-WebRequest -Uri $url -MaximumRetryCount 3 -RetryIntervalSec 3
+        if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($download.RawContentStream)) -ne $hash) {
+            throw "Gitee SHA-256 mismatch for $Tag/$name."
+        }
     }
     Write-Output "Synchronized $Tag to Gitee repository $GiteeRepository."
 } finally {
