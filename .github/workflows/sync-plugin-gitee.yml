@@ -66,10 +66,10 @@ jobs:
             Write-Host "Mirroring $repo $Tag to $target"
             gh release download $Tag --repo $repo --dir $directory
             if ($LASTEXITCODE -ne 0) { throw "Failed to download $Tag." }
-            ./scripts/sync-gitee-release.ps1 -Tag $Tag -GiteeRepository $target -Token $env:GITEE_TOKEN -Directory $directory -Assets $assets
             $prefix = if ($Tag -cmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { '' } else { 'plugins/' }
             $latest = $Tag -cmatch '^v[0-9]+\.[0-9]+\.[0-9]+$'
             ./scripts/sync-r2-release.ps1 -Tag $Tag -Bucket $env:R2_BUCKET -AccountId $env:R2_ACCOUNT_ID -AccessKeyId $env:R2_ACCESS_KEY_ID -SecretAccessKey $env:R2_SECRET_ACCESS_KEY -Directory $directory -PublicBaseUrl $env:R2_PUBLIC_BASE_URL -Prefix $prefix -Assets $assets -PublishLatest:$latest
+            ./scripts/sync-gitee-release.ps1 -Tag $Tag -GiteeRepository $target -Token $env:GITEE_TOKEN -Directory $directory -Assets $assets
           }
           if ($env:SCOPE -eq 'app' -and $env:MIRROR_TAG -ceq 'all') {
             $app = gh api "repos/$env:GITHUB_REPOSITORY/releases/latest" --jq .tag_name
