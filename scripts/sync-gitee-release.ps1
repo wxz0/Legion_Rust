@@ -33,6 +33,7 @@ try {
     } catch {
         if ($_.Exception.Response -and [int]$_.Exception.Response.StatusCode -eq 404) {
             $payload = @{
+                access_token = $Token
                 tag_name = $Tag
                 name = if ($Title) { $Title } else { $Tag }
                 body = $Body
