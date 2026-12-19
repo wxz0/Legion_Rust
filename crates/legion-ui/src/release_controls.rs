@@ -512,7 +512,7 @@ impl Controls {
                 installer_size: update.installer_size(),
                 summary: update.summary(),
                 highlights: update.highlights(),
-                notes_available: valid_notes_url(update.notes_url()),
+                notes_available: legion_update::valid_notes_url(update.notes_url()),
             }
             .render(device);
             let show_badge = !silent
@@ -1319,15 +1319,8 @@ fn render_download_progress(device: &Device, received: usize, total: usize) {
     );
 }
 
-fn valid_notes_url(url: &str) -> bool {
-    url.starts_with(&format!(
-        "https://github.com/{}/releases/tag/v",
-        legion_update::RELEASE_REPO
-    )) && !url.chars().any(char::is_control)
-}
-
 fn open_release_notes(window: &AppWindow, url: &str) -> io::Result<()> {
-    if !valid_notes_url(url) {
+    if !legion_update::valid_notes_url(url) {
         return Err(io::Error::other("发行说明地址不受信任。"));
     }
     let uri = url.encode_utf16().chain([0]).collect::<Vec<_>>();

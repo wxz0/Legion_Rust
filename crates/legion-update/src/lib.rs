@@ -89,6 +89,16 @@ fn mainland_china_locale() -> bool {
     false
 }
 
+pub fn valid_notes_url(url: &str) -> bool {
+    [UpdateSource::GitHub, UpdateSource::Gitee]
+        .into_iter()
+        .any(|source| {
+            let prefix = source.asset_base(RELEASE_REPO, "releases/tag/v");
+            url.strip_prefix(&prefix)
+                .is_some_and(|version| stable_version(version).is_ok())
+        })
+}
+
 fn mirror_url(source: UpdateSource, repo: &str, canonical: &str) -> Result<String, Error> {
     let mut url = Url::parse(canonical).map_err(|_| TrustError::Url)?;
     if url.scheme() != "https" || url.host_str() != Some("github.com") {
@@ -636,8 +646,13 @@ fn check_redirect(
         },
         UpdateSource::Gitee => {
             let host = url.host_str().ok_or(TrustError::Url)?;
-            if !(host == "gitee.com" || host.ends_with(".gitee.com"))
-                || url.path().rsplit('/').next() != Some(asset_name)
+            // Gitee's attachment CDN normalizes filenames to lowercase.
+            if !matches!(host, "gitee.com" | "foruda.gitee.com" | "assets.gitee.com")
+                || !url
+                    .path()
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(asset_name))
             {
                 return Err(TrustError::Url.into());
             }
@@ -802,10 +817,27 @@ mod tests {
     }
 
     #[test]
+    fn release_notes_are_limited_to_the_two_official_repositories() {
+        assert!(valid_notes_url(
+            "https://github.com/wxz0/Legion_Rust/releases/tag/v0.1.4"
+        ));
+        assert!(valid_notes_url(
+            "https://gitee.com/cxzwn/Legion_Rust/releases/tag/v0.1.4"
+        ));
+        assert!(!valid_notes_url(
+            "https://gitee.com/other/Legion_Rust/releases/tag/v0.1.4"
+        ));
+        assert!(!valid_notes_url(
+            "https://github.com/wxz0/Legion_Rust/releases/tag/v0.1.4/../../other"
+        ));
+    }
+
+    #[test]
     fn accepts_gitee_release_asset_redirects() {
         for target in [
             "https://gitee.com/cxzwn/Legion_Rust/releases/download/v0.1.4/Legion-Setup.exe",
             "https://assets.gitee.com/releases/Legion-Setup.exe",
+            "https://foruda.gitee.com/attach_file/123/legion-setup.exe",
         ] {
             let url = Url::parse(target).unwrap();
             assert!(
@@ -821,6 +853,8 @@ mod tests {
             "https://gitee.com.example.org/releases/Legion-Setup.exe",
             "https://evil.example.org/releases/Legion-Setup.exe",
             "http://gitee.com/releases/Legion-Setup.exe",
+            "https://foruda.gitee.com/attach_file/123/other.exe",
+            "https://untrusted.gitee.com/attach_file/123/legion-setup.exe",
         ] {
             let url = Url::parse(target).unwrap();
             assert!(
