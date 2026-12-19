@@ -57,7 +57,7 @@ try {
         $path = Join-Path $directoryPath $Name
         $uri = "s3://$Bucket/$ObjectKey"
         $contentType = Get-ContentType $Name
-        $cacheControl = if ($ObjectKey -match '(^|/)latest/') {
+        $cacheControl = if ($Tag -ceq 'catalog' -or $ObjectKey.StartsWith($latestPrefix)) {
             'public,max-age=60'
         } else {
             'public,max-age=31536000,immutable'
@@ -65,22 +65,32 @@ try {
         Write-Output "Uploading $ObjectKey."
         & aws s3 cp $path $uri --endpoint-url $endpoint --no-progress --content-type $contentType --cache-control $cacheControl
         if ($LASTEXITCODE -ne 0) { throw "R2 upload failed for $ObjectKey." }
-
-        $publicUrl = "$publicOrigin/$ObjectKey"
-        $download = Invoke-WebRequest -Uri $publicUrl -UseBasicParsing -TimeoutSec 60
-        $expected = (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash
-        $actual = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($download.RawContentStream))
-        if ($actual -cne $expected) { throw "R2 SHA-256 mismatch for $ObjectKey." }
     }
 
-    foreach ($name in $Assets) {
-        Publish-Object $name "$tagPrefix$name"
-    }
-    if ($PublishLatest) {
+    function Publish-Set([string]$KeyPrefix) {
+        # Upload both halves of a rolling manifest before waiting for cached reads.
+        foreach ($name in $Assets) { Publish-Object $name "$KeyPrefix$name" }
         foreach ($name in $Assets) {
-            Publish-Object $name "$latestPrefix$name"
+            $key = "$KeyPrefix$name"
+            $expected = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $directoryPath $name)).Hash
+            foreach ($attempt in 1..2) {
+                $download = Invoke-WebRequest -Uri "$publicOrigin/$key" -TimeoutSec 60 -SkipHttpErrorCheck
+                if ($download.StatusCode -eq 200) {
+                    $actual = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($download.RawContentStream))
+                    if ($actual -ceq $expected) { break }
+                } elseif ($download.StatusCode -ne 404) {
+                    throw "R2 returned HTTP $($download.StatusCode) for $key."
+                }
+                if ($attempt -eq 2 -or ($Tag -cne 'catalog' -and $KeyPrefix -cne $latestPrefix)) {
+                    throw "R2 verification failed for $key (HTTP $($download.StatusCode))."
+                }
+                Write-Output "Waiting for the previous cached version of $key to expire."
+                Start-Sleep -Seconds 65
+            }
         }
     }
+    Publish-Set $tagPrefix
+    if ($PublishLatest) { Publish-Set $latestPrefix }
     Write-Output "Synchronized $Tag to Cloudflare R2 bucket $Bucket."
 } finally {
     Remove-Item Env:AWS_ACCESS_KEY_ID, Env:AWS_SECRET_ACCESS_KEY, Env:AWS_DEFAULT_REGION -ErrorAction SilentlyContinue

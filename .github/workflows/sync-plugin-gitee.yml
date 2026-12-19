@@ -1,6 +1,14 @@
 name: Mirror published releases to Gitee and R2
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/sync-plugin-gitee.yml
+      - scripts/sync-published-release.ps1
+      - scripts/sync-r2-release.ps1
+  schedule:
+    - cron: '17,47 * * * *'
   workflow_dispatch:
     inputs:
       tag:
@@ -19,72 +27,32 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scope: ${{ fromJSON(inputs.tag == 'all' && '["app","plugins"]' || (startsWith(inputs.tag, 'v') && '["app"]' || '["plugins"]')) }}
+        scope: ${{ fromJSON(inputs.tag == 'all' && '["app","plugins"]' || (startsWith(inputs.tag, 'v') && !contains(inputs.tag, '-v') && '["app"]' || '["plugins"]')) }}
+        destination: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["gitee","r2"]' || '["r2"]') }}
     concurrency:
-      group: ${{ matrix.scope == 'app' && 'legion-stable-release' || 'legion-plugin-mirror' }}
+      group: legion-mirror-${{ matrix.scope }}-${{ matrix.destination }}
       cancel-in-progress: false
     runs-on: ubuntu-latest
-    # A release has multiple assets, each with its own one-hour transfer limit.
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v6.0.3
         with:
           persist-credentials: false
-      - name: Download published assets and verify Gitee mirrors
+      - name: Mirror verified GitHub release assets
         shell: pwsh
         env:
-          SCOPE: ${{ matrix.scope }}
           GH_TOKEN: ${{ github.token }}
-          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
-          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
-          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          MIRROR_TAG: ${{ inputs.tag || github.event.client_payload.tag }}
-          APP_TARGET: ${{ vars.GITEE_REPOSITORY || 'cxzwn/Legion_Rust' }}
-          PLUGIN_TARGET: ${{ vars.GITEE_PLUGIN_REPOSITORY || 'cxzwn/legion-rust-plugins' }}
+          SCOPE: ${{ matrix.scope }}
+          DESTINATION: ${{ matrix.destination }}
+          MIRROR_TAG: ${{ inputs.tag || github.event.client_payload.tag || 'plugins' }}
+          GITEE_TOKEN: ${{ matrix.destination == 'gitee' && secrets.GITEE_TOKEN || '' }}
+          GITEE_REPOSITORY: ${{ vars.GITEE_REPOSITORY || 'cxzwn/Legion_Rust' }}
+          GITEE_PLUGIN_REPOSITORY: ${{ vars.GITEE_PLUGIN_REPOSITORY || 'cxzwn/legion-rust-plugins' }}
+          R2_ACCOUNT_ID: ${{ matrix.destination == 'r2' && secrets.R2_ACCOUNT_ID || '' }}
+          R2_ACCESS_KEY_ID: ${{ matrix.destination == 'r2' && secrets.R2_ACCESS_KEY_ID || '' }}
+          R2_SECRET_ACCESS_KEY: ${{ matrix.destination == 'r2' && secrets.R2_SECRET_ACCESS_KEY || '' }}
           R2_BUCKET: ${{ vars.R2_BUCKET || 'legion-releases' }}
           R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL || 'https://lrdownload.ccxzwnn.cv' }}
         run: |
-          $ErrorActionPreference = 'Stop'
-          $syncGitee = $env:GITHUB_EVENT_NAME -ne 'repository_dispatch'
-          if ($syncGitee -and !$env:GITEE_TOKEN) { throw 'Configure the GITEE_TOKEN secret.' }
-          if (!$env:R2_ACCOUNT_ID -or !$env:R2_ACCESS_KEY_ID -or !$env:R2_SECRET_ACCESS_KEY) { throw 'Configure the R2 credentials.' }
-          function Sync-PublishedRelease([string]$Tag) {
-            if ($Tag -cmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') {
-              $repo = $env:GITHUB_REPOSITORY
-              $target = $env:APP_TARGET
-              $assets = @('Legion-Setup.exe','SHA256SUMS.txt','update.sig','update.json')
-            } else {
-              $repo = 'wxz0/legion-rust-plugins'
-              $target = $env:PLUGIN_TARGET
-              if ($Tag -ceq 'catalog') {
-                $assets = @('catalog.sig','catalog.json')
-              } elseif ($Tag -cmatch '^([a-z0-9-]+)-v([0-9]+\.[0-9]+\.[0-9]+)$') {
-                $assets = @("$($Matches[1])-$($Matches[2]).zip",'package.json','package.sig','SHA256SUMS.txt')
-              } else { throw 'Invalid release tag.' }
-            }
-            $directory = "target/dist/$Tag"
-            Write-Host "Mirroring $repo $Tag to $target"
-            gh release download $Tag --repo $repo --dir $directory
-            if ($LASTEXITCODE -ne 0) { throw "Failed to download $Tag." }
-            $prefix = if ($Tag -cmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { '' } else { 'plugins/' }
-            $latest = $Tag -cmatch '^v[0-9]+\.[0-9]+\.[0-9]+$'
-            ./scripts/sync-r2-release.ps1 -Tag $Tag -Bucket $env:R2_BUCKET -AccountId $env:R2_ACCOUNT_ID -AccessKeyId $env:R2_ACCESS_KEY_ID -SecretAccessKey $env:R2_SECRET_ACCESS_KEY -Directory $directory -PublicBaseUrl $env:R2_PUBLIC_BASE_URL -Prefix $prefix -Assets $assets -PublishLatest:$latest
-            if ($syncGitee) {
-              ./scripts/sync-gitee-release.ps1 -Tag $Tag -GiteeRepository $target -Token $env:GITEE_TOKEN -Directory $directory -Assets $assets
-            } else {
-              Write-Host 'Skipping duplicate Gitee synchronization for an automatic plugin-release dispatch.'
-            }
-          }
-          if ($env:SCOPE -eq 'app' -and $env:MIRROR_TAG -ceq 'all') {
-            $app = gh api "repos/$env:GITHUB_REPOSITORY/releases/latest" --jq .tag_name
-            if ($LASTEXITCODE -ne 0) { throw 'Failed to get latest app version.' }
-            Sync-PublishedRelease $app
-          } elseif ($env:SCOPE -eq 'plugins' -and $env:MIRROR_TAG -cin 'all','plugins') {
-            $tags = gh api --paginate repos/wxz0/legion-rust-plugins/releases --jq '.[] | select(.draft == false and .prerelease == false and .tag_name != "catalog") | .tag_name'
-            if ($LASTEXITCODE -ne 0) { throw 'Failed to list plugin releases.' }
-            foreach ($tag in $tags) { Sync-PublishedRelease $tag }
-            Sync-PublishedRelease catalog
-          } else {
-            Sync-PublishedRelease $env:MIRROR_TAG
-          }
+          $check = $env:GITHUB_EVENT_NAME -eq 'schedule'
+          ./scripts/sync-published-release.ps1 -Scope $env:SCOPE -Destination $env:DESTINATION -Tag $env:MIRROR_TAG -CheckCatalog:$check
