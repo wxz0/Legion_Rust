@@ -31,6 +31,9 @@ try {
     $encodedTag = [Uri]::EscapeDataString($Tag)
     $limits = @{ ConnectionTimeoutSeconds = 20; OperationTimeoutSeconds = 45 }
     $read = $limits + @{ MaximumRetryCount = 2; RetryIntervalSec = 3 }
+    $transferTimeoutSeconds = 3600
+    $downloadOptions = $read.Clone()
+    $downloadOptions.OperationTimeoutSeconds = $transferTimeoutSeconds
 
     Write-Output "Looking up Gitee release $GiteeRepository/$Tag."
     try {
@@ -67,7 +70,7 @@ try {
         $url = "https://gitee.com/$GiteeRepository/releases/download/$encodedTag/$name"
         $existing = $attachments | Where-Object name -CEQ $name
         if ($existing) {
-            $download = Invoke-WebRequest -Uri $url @read
+            $download = Invoke-WebRequest -Uri $url @downloadOptions
             if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($download.RawContentStream)) -eq $hash) {
                 Write-Output "Already synchronized $name."
                 continue
@@ -75,20 +78,19 @@ try {
             if ($Tag -cne 'catalog' -or !$existing.id) { throw "Refusing to replace $Tag/$name." }
             Invoke-RestMethod -Method Delete -Uri "$files/$($existing.id)" -Headers $headers @limits | Out-Null
         }
-        Write-Output "Uploading $name."
-        # Bound stalled transfers on the cross-region runner. Do not log the response body or credentials.
+        Write-Output "Uploading $name (timeout $transferTimeoutSeconds seconds)."
+        # Slow cross-region uploads can pause for minutes. Bound the entire request without a low-speed cutoff.
         $sink = if ($IsWindows) { 'NUL' } else { '/dev/null' }
-        $timeout = if ((Get-Item -LiteralPath $path).Length -gt 1MB) { 1200 } else { 120 }
         $report = "form-string = `"access_token=$Token`"" | & curl --config - `
-            --http1.1 --header 'Expect:' --silent --show-error --connect-timeout 20 --max-time $timeout `
-            --speed-limit 1024 --speed-time 90 --output $sink --form "file=@$path" `
+            --http1.1 --header 'Expect:' --silent --show-error --connect-timeout 20 --max-time $transferTimeoutSeconds `
+            --output $sink --form "file=@$path" `
             --write-out "%{http_code} %{size_upload} bytes sent in %{time_total}s" $files
         Write-Output "Gitee HTTP $report"
         if ($LASTEXITCODE -ne 0 -or $report -notmatch '^2[0-9][0-9] ') {
             throw "Upload of $name failed (curl $LASTEXITCODE, HTTP $report)."
         }
         Write-Output "Verifying $name."
-        $download = Invoke-WebRequest -Uri $url @read
+        $download = Invoke-WebRequest -Uri $url @downloadOptions
         if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($download.RawContentStream)) -ne $hash) {
             throw "Gitee SHA-256 mismatch for $Tag/$name."
         }
