@@ -72,8 +72,15 @@ try {
             Invoke-RestMethod -Method Delete -Uri "$files/$($existing.id)" -Headers $headers | Out-Null
         }
         Write-Output "Uploading $name."
-        Invoke-RestMethod -Method Post -Uri $files -Headers $headers `
-            -Form @{ access_token = $Token; file = Get-Item -LiteralPath $path } | Out-Null
+        # Bound stalled transfers on the cross-region runner. Do not log the response body or credentials.
+        $sink = if ($IsWindows) { 'NUL' } else { '/dev/null' }
+        $status = "form-string = `"access_token=$Token`"" | & curl --config - `
+            --silent --show-error --connect-timeout 20 --max-time 300 `
+            --output $sink --write-out "%{http_code}" --form "file=@$path" $files
+        if ($LASTEXITCODE -ne 0 -or $status -notmatch '^2[0-9][0-9]$') {
+            throw "Upload of $name failed (curl $LASTEXITCODE, HTTP $status)."
+        }
+        Write-Output "Verifying $name."
         $download = Invoke-WebRequest -Uri $url -MaximumRetryCount 3 -RetryIntervalSec 3
         if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($download.RawContentStream)) -ne $hash) {
             throw "Gitee SHA-256 mismatch for $Tag/$name."

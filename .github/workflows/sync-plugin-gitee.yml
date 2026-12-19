@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing app or plugin tag, catalog, or all (latest app and plugin registry)
+        description: Existing tag, plugins (all packages and catalog), or all (also latest app)
         required: true
         default: all
         type: string
@@ -14,19 +14,25 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: legion-stable-release
-  cancel-in-progress: false
-
 jobs:
   sync:
-    runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        scope: ${{ fromJSON(inputs.tag == 'all' && '["app","plugins"]' || (startsWith(inputs.tag, 'v') && '["app"]' || '["plugins"]')) }}
+    concurrency:
+      group: ${{ matrix.scope == 'app' && 'legion-stable-release' || 'legion-plugin-mirror' }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6.0.3
         with:
           persist-credentials: false
       - name: Download published assets and verify Gitee mirrors
+        shell: pwsh
         env:
+          SCOPE: ${{ matrix.scope }}
           GH_TOKEN: ${{ github.token }}
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
           MIRROR_TAG: ${{ inputs.tag || github.event.client_payload.tag }}
@@ -55,10 +61,11 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "Failed to download $Tag." }
             ./scripts/sync-gitee-release.ps1 -Tag $Tag -GiteeRepository $target -Token $env:GITEE_TOKEN -Directory $directory -Assets $assets
           }
-          if ($env:MIRROR_TAG -ceq 'all' -and $env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
+          if ($env:SCOPE -eq 'app' -and $env:MIRROR_TAG -ceq 'all') {
             $app = gh api "repos/$env:GITHUB_REPOSITORY/releases/latest" --jq .tag_name
             if ($LASTEXITCODE -ne 0) { throw 'Failed to get latest app version.' }
             Sync-PublishedRelease $app
+          } elseif ($env:SCOPE -eq 'plugins' -and $env:MIRROR_TAG -cin 'all','plugins') {
             $tags = gh api --paginate repos/wxz0/legion-rust-plugins/releases --jq '.[] | select(.draft == false and .prerelease == false and .tag_name != "catalog") | .tag_name'
             if ($LASTEXITCODE -ne 0) { throw 'Failed to list plugin releases.' }
             foreach ($tag in $tags) { Sync-PublishedRelease $tag }
