@@ -18,6 +18,7 @@ pub const RELEASE_REPO: &str = "wxz0/Legion_Rust";
 pub const PLUGIN_REPO: &str = "wxz0/legion-rust-plugins";
 pub const GITEE_RELEASE_REPO: &str = "cxzwn/Legion_Rust";
 pub const GITEE_PLUGIN_REPO: &str = "cxzwn/legion-rust-plugins";
+pub const R2_DOWNLOAD_BASE: &str = "https://lrdownload.ccxzwnn.cv";
 const INSTALLER_NAME: &str = "Legion-Setup.exe";
 const MAX_INSTALLER: usize = 128 * 1024 * 1024;
 
@@ -26,6 +27,7 @@ pub enum UpdateSource {
     #[default]
     GitHub,
     Gitee,
+    CloudflareR2,
 }
 
 impl UpdateSource {
@@ -33,6 +35,7 @@ impl UpdateSource {
         match self {
             Self::GitHub => "github.com",
             Self::Gitee => "gitee.com",
+            Self::CloudflareR2 => "lrdownload.ccxzwnn.cv",
         }
     }
 
@@ -45,28 +48,48 @@ impl UpdateSource {
     }
 
     fn asset_base(self, repo: &str, prefix: &str) -> String {
-        format!("https://{}/{}/{prefix}", self.host(), self.repository(repo))
-    }
-
-    fn alternate(self) -> Self {
         match self {
-            Self::GitHub => Self::Gitee,
-            Self::Gitee => Self::GitHub,
+            Self::CloudflareR2 => {
+                let namespace = if repo == PLUGIN_REPO { "plugins/" } else { "" };
+                format!("{R2_DOWNLOAD_BASE}/{namespace}{prefix}")
+            }
+            _ => format!("https://{}/{}/{prefix}", self.host(), self.repository(repo)),
         }
     }
 }
 
-fn source_order() -> [UpdateSource; 2] {
+fn source_order() -> [UpdateSource; 3] {
     match std::env::var("LEGION_UPDATE_SOURCE")
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase()
         .as_str()
     {
-        "github" => [UpdateSource::GitHub, UpdateSource::Gitee],
-        "gitee" => [UpdateSource::Gitee, UpdateSource::GitHub],
-        _ if mainland_china_locale() => [UpdateSource::Gitee, UpdateSource::GitHub],
-        _ => [UpdateSource::GitHub, UpdateSource::Gitee],
+        "github" => [
+            UpdateSource::GitHub,
+            UpdateSource::CloudflareR2,
+            UpdateSource::Gitee,
+        ],
+        "gitee" => [
+            UpdateSource::Gitee,
+            UpdateSource::CloudflareR2,
+            UpdateSource::GitHub,
+        ],
+        "r2" | "cloudflare" | "cloudflare-r2" => [
+            UpdateSource::CloudflareR2,
+            UpdateSource::Gitee,
+            UpdateSource::GitHub,
+        ],
+        _ if mainland_china_locale() => [
+            UpdateSource::Gitee,
+            UpdateSource::CloudflareR2,
+            UpdateSource::GitHub,
+        ],
+        _ => [
+            UpdateSource::GitHub,
+            UpdateSource::CloudflareR2,
+            UpdateSource::Gitee,
+        ],
     }
 }
 
@@ -115,6 +138,18 @@ fn mirror_url(source: UpdateSource, repo: &str, canonical: &str) -> Result<Strin
         url.set_path(&format!(
             "/{}/{}",
             source.repository(repo),
+            &path[github_prefix.len()..]
+        ));
+    }
+    if source == UpdateSource::CloudflareR2 {
+        let github_prefix = format!("/{repo}/releases/");
+        let path = url.path();
+        if !path.starts_with(&github_prefix) {
+            return Err(TrustError::Url.into());
+        }
+        return Ok(format!(
+            "{R2_DOWNLOAD_BASE}/{}releases/{}",
+            if repo == PLUGIN_REPO { "plugins/" } else { "" },
             &path[github_prefix.len()..]
         ));
     }
@@ -289,6 +324,7 @@ impl Downloads {
                 let response = self.0.get(url).send().await.map_err(Error::Network)?;
                 gitee_release_prefix(&read_response(response, MAX_FILE_SIZE, |_| {}).await?)?
             }
+            UpdateSource::CloudflareR2 => "releases/latest/download/".to_owned(),
         };
         let (manifest_bytes, signature) = self
             .pair(source, RELEASE_REPO, &prefix, "update.json", "update.sig")
@@ -298,7 +334,9 @@ impl Downloads {
         if !manifest.validate(current)? {
             return Ok(None);
         }
-        manifest.notes_url = mirror_url(source, RELEASE_REPO, &manifest.notes_url)?;
+        if source != UpdateSource::CloudflareR2 {
+            manifest.notes_url = mirror_url(source, RELEASE_REPO, &manifest.notes_url)?;
+        }
         Ok(Some(Update { manifest, source }))
     }
 
@@ -322,17 +360,25 @@ impl Downloads {
     {
         require_newer(update.version(), current)?;
         let asset = &update.manifest.installer;
-        match self
-            .installer_from(update.source, asset, &mut on_progress)
-            .await
-        {
-            Ok(bytes) => Ok(bytes),
-            Err(_) => {
-                on_progress(0, asset.size);
-                self.installer_from(update.source.alternate(), asset, on_progress)
-                    .await
+        let mut last_error = None;
+        for source in source_order() {
+            if source == update.source {
+                match self.installer_from(source, asset, &mut on_progress).await {
+                    Ok(bytes) => return Ok(bytes),
+                    Err(error) => last_error = Some(error),
+                }
             }
         }
+        for source in source_order() {
+            if source != update.source {
+                on_progress(0, asset.size);
+                match self.installer_from(source, asset, &mut on_progress).await {
+                    Ok(bytes) => return Ok(bytes),
+                    Err(error) => last_error = Some(error),
+                }
+            }
+        }
+        Err(last_error.expect("the update source list is non-empty"))
     }
 
     async fn installer_from(
@@ -395,16 +441,30 @@ impl Downloads {
             .compatible(id, host, app_version)
             .ok_or(Error::Metadata("no compatible plugin version"))?;
         let source = catalog.source;
-        match self
-            .download_plugin_from(source, plugin, release, id, host)
-            .await
-        {
-            Ok(package) => Ok(package),
-            Err(_) => {
-                self.download_plugin_from(source.alternate(), plugin, release, id, host)
+        let mut last_error = None;
+        for candidate in source_order() {
+            if candidate == source {
+                match self
+                    .download_plugin_from(candidate, plugin, release, id, host)
                     .await
+                {
+                    Ok(package) => return Ok(package),
+                    Err(error) => last_error = Some(error),
+                }
             }
         }
+        for candidate in source_order() {
+            if candidate != source {
+                match self
+                    .download_plugin_from(candidate, plugin, release, id, host)
+                    .await
+                {
+                    Ok(package) => return Ok(package),
+                    Err(error) => last_error = Some(error),
+                }
+            }
+        }
+        Err(last_error.expect("the update source list is non-empty"))
     }
 
     async fn download_plugin_from(
@@ -617,6 +677,23 @@ fn validate_source_url(
             }
             Ok(())
         }
+        UpdateSource::CloudflareR2 => {
+            let expected = source.asset_base(repo, prefix);
+            if !url.starts_with(&expected)
+                || url[expected.len()..].is_empty()
+                || url.contains('?')
+                || url.contains('#')
+                || !url[expected.len()..].split('/').all(|part| {
+                    !matches!(part, "" | "." | "..")
+                        && part.bytes().all(|ch| {
+                            ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_' | b'.' | b'+')
+                        })
+                })
+            {
+                return Err(TrustError::Url.into());
+            }
+            Ok(())
+        }
     }
 }
 
@@ -653,6 +730,14 @@ fn check_redirect(
                     .rsplit('/')
                     .next()
                     .is_some_and(|name| name.eq_ignore_ascii_case(asset_name))
+            {
+                return Err(TrustError::Url.into());
+            }
+        }
+        UpdateSource::CloudflareR2 => {
+            if url.host_str() != Some("lrdownload.ccxzwnn.cv")
+                || url.path().rsplit('/').next() != Some(asset_name)
+                || url.query().is_some()
             {
                 return Err(TrustError::Url.into());
             }
@@ -779,6 +864,20 @@ mod tests {
                 "catalog.sig",
                 "https://gitee.com/cxzwn/legion-rust-plugins/releases/download/catalog/catalog.sig",
             ),
+            (
+                UpdateSource::CloudflareR2,
+                RELEASE_REPO,
+                "releases/latest/download/",
+                "update.json",
+                "https://lrdownload.ccxzwnn.cv/releases/latest/download/update.json",
+            ),
+            (
+                UpdateSource::CloudflareR2,
+                PLUGIN_REPO,
+                "releases/download/catalog/",
+                "catalog.sig",
+                "https://lrdownload.ccxzwnn.cv/plugins/releases/download/catalog/catalog.sig",
+            ),
         ] {
             assert_eq!(
                 format!("{}{name}", source.asset_base(repo, prefix)),
@@ -813,6 +912,30 @@ mod tests {
         assert_eq!(
             url,
             "https://gitee.com/cxzwn/Legion_Rust/releases/download/v0.1.4/Legion-Setup.exe"
+        );
+    }
+
+    #[test]
+    fn mirrors_canonical_release_urls_to_r2() {
+        let app = mirror_url(
+            UpdateSource::CloudflareR2,
+            RELEASE_REPO,
+            "https://github.com/wxz0/Legion_Rust/releases/download/v0.1.4/Legion-Setup.exe",
+        )
+        .unwrap();
+        assert_eq!(
+            app,
+            "https://lrdownload.ccxzwnn.cv/releases/download/v0.1.4/Legion-Setup.exe"
+        );
+        let plugin = mirror_url(
+            UpdateSource::CloudflareR2,
+            PLUGIN_REPO,
+            "https://github.com/wxz0/legion-rust-plugins/releases/download/catalog/catalog.json",
+        )
+        .unwrap();
+        assert_eq!(
+            plugin,
+            "https://lrdownload.ccxzwnn.cv/plugins/releases/download/catalog/catalog.json"
         );
     }
 
@@ -876,6 +999,39 @@ mod tests {
             let url = Url::parse(target).unwrap();
             assert!(
                 check_redirect(UpdateSource::GitHub, &url, PLUGIN_REPO, "catalog.json").is_err(),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_only_r2_redirects_on_the_download_domain() {
+        let url =
+            Url::parse("https://lrdownload.ccxzwnn.cv/releases/download/v0.1.4/Legion-Setup.exe")
+                .unwrap();
+        assert!(
+            check_redirect(
+                UpdateSource::CloudflareR2,
+                &url,
+                RELEASE_REPO,
+                "Legion-Setup.exe"
+            )
+            .is_ok()
+        );
+        for target in [
+            "https://lrdownload.ccxzwnn.cv/releases/download/v0.1.4/other.exe",
+            "https://evil.example.org/releases/download/v0.1.4/Legion-Setup.exe",
+            "http://lrdownload.ccxzwnn.cv/releases/download/v0.1.4/Legion-Setup.exe",
+        ] {
+            let url = Url::parse(target).unwrap();
+            assert!(
+                check_redirect(
+                    UpdateSource::CloudflareR2,
+                    &url,
+                    RELEASE_REPO,
+                    "Legion-Setup.exe"
+                )
+                .is_err(),
                 "{url}"
             );
         }

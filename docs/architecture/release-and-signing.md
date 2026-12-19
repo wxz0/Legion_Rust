@@ -71,12 +71,19 @@ Gitee 同步需要在 GitHub 仓库配置：
 | `GITEE_REPOSITORY` | 主程序 Gitee 仓库，默认使用 `cxzwn/Legion_Rust` |
 | `GITEE_PLUGIN_REPOSITORY` | 官方插件 Gitee 仓库，默认使用 `cxzwn/legion-rust-plugins` |
 | `GITEE_TOKEN` | 具备对应 Gitee 仓库 Release 写入权限的 Personal Access Token |
+| `R2_BUCKET` | Cloudflare R2 存储桶，默认使用 `legion-releases` |
+| `R2_PUBLIC_BASE_URL` | R2 公共下载域名，默认使用 `https://lrdownload.ccxzwnn.cv` |
+| `R2_ACCOUNT_ID` | Cloudflare 账户 ID，作为 Actions Secret 配置 |
+| `R2_ACCESS_KEY_ID` | R2 S3 API Access Key，作为 Actions Secret 配置 |
+| `R2_SECRET_ACCESS_KEY` | R2 S3 API Secret，作为 Actions Secret 配置 |
 
 两个 GitHub 仓库均需设置 `GITEE_TOKEN`。主程序发版工作流和插件仓库的发布工作流均在发布前检查令牌是否存在。插件仓库在发布后自动同步插件包和 `catalog`。主程序正式发布仍需使用允许部署到 `release` 环境的版本标签。
 
+主程序和插件发布还会同步到 Cloudflare R2。R2 使用 `lrdownload.ccxzwnn.cv` 作为公共域名，主程序对象位于 `releases/`，插件对象位于 `plugins/releases/`。客户端默认在 GitHub 或 Gitee 失败时回退到 R2。中国大陆系统区域优先 Gitee，其次 R2，再尝试 GitHub。Actions 需要配置三个 R2 Secret，并在 Cloudflare R2 中创建对应的 S3 API Token。自定义域名应绑定到该存储桶，且允许公开读取发行对象。
+
 ### 补传已发布的附件
 
-在主仓库 Actions 中选择 **Mirror published releases to Gitee**，从 `main` 手动运行。此流程仅下载 GitHub 已发布的文件，不使用签名私钥，不改动 GitHub 标签和发行版。
+在主仓库 Actions 中选择 **Mirror published releases to Gitee and R2**，从 `main` 手动运行。此流程会把已发布文件补传到 Gitee 和 R2，不使用签名私钥，不改动 GitHub 标签和发行版。
 
 | `tag` 参数 | 同步内容 |
 | --- | --- |

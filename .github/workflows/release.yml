@@ -27,6 +27,8 @@ jobs:
       LEGION_RELEASE_PUBLIC_KEY: ${{ vars.LEGION_RELEASE_PUBLIC_KEY }}
       LEGION_PLUGIN_PUBLIC_KEY: ${{ vars.LEGION_PLUGIN_PUBLIC_KEY }}
       GITEE_REPOSITORY: ${{ vars.GITEE_REPOSITORY || 'cxzwn/Legion_Rust' }}
+      R2_BUCKET: ${{ vars.R2_BUCKET || 'legion-releases' }}
+      R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL || 'https://lrdownload.ccxzwnn.cv' }}
     steps:
       - uses: actions/checkout@v6.0.3
         with:
@@ -50,6 +52,17 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($env:GITEE_TOKEN)) {
             throw 'Configure the GITEE_TOKEN secret before publishing a release.'
           }
+      - name: Check Cloudflare R2 publishing credentials
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:R2_ACCOUNT_ID) -or
+              [string]::IsNullOrWhiteSpace($env:R2_ACCESS_KEY_ID) -or
+              [string]::IsNullOrWhiteSpace($env:R2_SECRET_ACCESS_KEY)) {
+            throw 'Configure R2_ACCOUNT_ID, R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY before publishing.'
+          }
       - name: Build and package
         run: |
           ./scripts/build.ps1
@@ -63,3 +76,9 @@ jobs:
         env:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
         run: ./scripts/sync-gitee-release.ps1 -Tag $env:RELEASE_TAG -GiteeRepository $env:GITEE_REPOSITORY -Token $env:GITEE_TOKEN
+      - name: Sync release to Cloudflare R2
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: ./scripts/sync-r2-release.ps1 -Tag $env:RELEASE_TAG -Bucket $env:R2_BUCKET -AccountId $env:R2_ACCOUNT_ID -AccessKeyId $env:R2_ACCESS_KEY_ID -SecretAccessKey $env:R2_SECRET_ACCESS_KEY -PublicBaseUrl $env:R2_PUBLIC_BASE_URL -PublishLatest
