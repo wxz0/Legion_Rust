@@ -2,6 +2,7 @@ import { ComboBox, LineEdit, SpinBox } from "std-widgets.slint";
 import { Device } from "../model.slint";
 import { Theme } from "../theme/tokens.slint";
 import { Action, Detail, Heading, Panel, SegmentedControl, ToggleSwitch } from "../components/controls.slint";
+import { PluginSlotHost } from "../components/plugin_ui.slint";
 
 import { GameSchedulerPage } from "game_scheduler.slint";
 
@@ -122,6 +123,9 @@ component GeneralRules inherits VerticalLayout {
                 }
             }
         }
+    }
+    if Device.slot-automation-sections.length > 0: PluginSlotHost {
+        sections: Device.slot-automation-sections;
     }
 }
 

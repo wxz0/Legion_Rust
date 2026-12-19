@@ -33,7 +33,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         && command == "plugin-validate"
     {
         let dir = std::path::absolute(dir)?;
-        let info = legion_plugin::discovery::Script::validate_directory(&dir)?;
+        let info = legion_plugin::PluginPackage::validate_directory(&dir)?;
         match flags {
             [] => println!("Plugin manifest, Lua source and sandbox checks passed."),
             [flag] if flag == "--json" => print_state(&info)?,

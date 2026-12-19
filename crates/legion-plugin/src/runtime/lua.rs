@@ -9,8 +9,8 @@ use std::{
 use legion_common::{
     PerformanceMode, Snapshot,
     plugin_ui::{
-        MAX_VIEWS_PER_PLUGIN, UiActionValue, UiBadgeTone, UiContribution, UiControl, UiOption,
-        UiSlot, validate_contribution,
+        MAX_VIEWS_PER_PLUGIN, UiActionValue, UiBadgeTone, UiContribution, UiControl,
+        UiDirectoryEntry, UiOption, UiSlot, validate_contribution,
     },
 };
 use legion_plugin_sdk::{ACTION_LIMIT, ControlAction, Permission, Trigger};
@@ -18,11 +18,16 @@ use mlua::{
     ChunkMode, Function, HookTriggers, Lua, LuaOptions, RegistryKey, StdLib, Table, Value, VmState,
 };
 
-use crate::PluginError;
+use crate::{
+    PluginError,
+    discovery::Files,
+    parse::install_lua_parse,
+    storage::{PluginStorage, install_lua_storage},
+};
 
 use super::ExtensionRuntime;
 
-const MEMORY_LIMIT: usize = 1024 * 1024;
+const MEMORY_LIMIT: usize = 2 * 1024 * 1024;
 pub(crate) const CALLBACK_TICKS: u32 = 100;
 
 pub(crate) struct LuaExtensionRuntime {
@@ -33,6 +38,8 @@ pub(crate) struct LuaExtensionRuntime {
     on_ui_action: Option<RegistryKey>,
     queue: Arc<Mutex<Vec<ControlAction>>>,
     allow_actions: Arc<AtomicBool>,
+    storage: Arc<Mutex<PluginStorage>>,
+    allow_storage_write: Arc<AtomicBool>,
     ticks: Arc<AtomicU32>,
     read_state: bool,
     allowed_slots: BTreeSet<UiSlot>,
@@ -44,6 +51,8 @@ impl LuaExtensionRuntime {
         source: &str,
         permissions: &[Permission],
         allowed_slots: &[UiSlot],
+        initial_storage: PluginStorage,
+        files: Option<Files>,
     ) -> Result<Self, PluginError> {
         let (lua, ticks) = sandbox(
             StdLib::MATH | StdLib::TABLE | StdLib::STRING,
@@ -53,6 +62,8 @@ impl LuaExtensionRuntime {
         let globals = lua.globals();
         let queue = Arc::new(Mutex::new(Vec::new()));
         let allow_actions = Arc::new(AtomicBool::new(false));
+        let storage = Arc::new(Mutex::new(initial_storage));
+        let allow_storage_write = Arc::new(AtomicBool::new(false));
         let host = lua.create_table()?;
         if permissions.contains(&Permission::SetPerformance) {
             let queue = queue.clone();
@@ -76,6 +87,29 @@ impl LuaExtensionRuntime {
                         &allow_actions,
                         ControlAction::Conservation { enabled },
                     )
+                })?,
+            )?;
+        }
+        host.set(
+            "storage",
+            install_lua_storage(&lua, Arc::clone(&storage), Arc::clone(&allow_storage_write))?,
+        )?;
+        host.set("parse", install_lua_parse(&lua)?)?;
+        if let Some(files) = files {
+            let files = Arc::new(files);
+            host.set(
+                "include",
+                lua.create_function(move |lua, name: String| {
+                    if !name.starts_with("lib/") || !name.ends_with(".lua") {
+                        return Err(mlua::Error::runtime("invalid plugin module path"));
+                    }
+                    let bytes = files
+                        .get(&name)
+                        .ok_or_else(|| mlua::Error::runtime("plugin module missing"))?;
+                    lua.load(bytes)
+                        .set_mode(ChunkMode::Text)
+                        .set_name(name)
+                        .eval::<Value>()
                 })?,
             )?;
         }
@@ -113,10 +147,67 @@ impl LuaExtensionRuntime {
             on_ui_action,
             queue,
             allow_actions,
+            storage,
+            allow_storage_write,
             ticks,
             read_state: permissions.contains(&Permission::ReadState),
             allowed_slots: allowed_slots.iter().copied().collect(),
         })
+    }
+
+    pub fn exports_ui(
+        id: &str,
+        source: &str,
+        permissions: &[Permission],
+        allowed_slots: &[UiSlot],
+        files: Option<&Files>,
+    ) -> Result<bool, PluginError> {
+        let (lua, _) = sandbox(
+            StdLib::MATH | StdLib::TABLE | StdLib::STRING,
+            MEMORY_LIMIT,
+            CALLBACK_TICKS,
+        )?;
+        let host = lua.create_table()?;
+        let storage = Arc::new(Mutex::new(PluginStorage::default()));
+        let allow_storage_write = Arc::new(AtomicBool::new(false));
+        host.set(
+            "storage",
+            install_lua_storage(&lua, storage, allow_storage_write)?,
+        )?;
+        host.set("parse", install_lua_parse(&lua)?)?;
+        if let Some(files) = files.cloned() {
+            let files = Arc::new(files);
+            host.set(
+                "include",
+                lua.create_function(move |lua, name: String| {
+                    if !name.starts_with("lib/") || !name.ends_with(".lua") {
+                        return Err(mlua::Error::runtime("invalid plugin module path"));
+                    }
+                    let bytes = files
+                        .get(&name)
+                        .ok_or_else(|| mlua::Error::runtime("plugin module missing"))?;
+                    lua.load(bytes)
+                        .set_mode(ChunkMode::Text)
+                        .set_name(name)
+                        .eval::<Value>()
+                })?,
+            )?;
+        }
+        let _ = (permissions, allowed_slots);
+        lua.globals().raw_set("legion", host)?;
+        let exported: Value = lua
+            .load(source)
+            .set_name(id)
+            .set_mode(ChunkMode::Text)
+            .eval()?;
+        match exported {
+            Value::Table(module) => {
+                let render_ui = optional_function(&lua, &module, "render_ui")?;
+                let on_ui_action = optional_function(&lua, &module, "on_ui_action")?;
+                Ok(render_ui.is_some() || on_ui_action.is_some())
+            }
+            _ => Ok(false),
+        }
     }
 
     fn build_snapshot(&self, state: &Snapshot) -> mlua::Result<Table> {
@@ -220,10 +311,12 @@ impl ExtensionRuntime for LuaExtensionRuntime {
         self.ticks.store(CALLBACK_TICKS, Ordering::Relaxed);
         self.queue.lock().unwrap().clear();
         self.allow_actions.store(true, Ordering::Relaxed);
+        self.allow_storage_write.store(true, Ordering::Relaxed);
         let snapshot = self.build_snapshot(state)?;
         let callback: Function = self.lua.registry_value(key)?;
         let result = callback.call::<()>((trigger.as_str(), snapshot));
         self.allow_actions.store(false, Ordering::Relaxed);
+        self.allow_storage_write.store(false, Ordering::Relaxed);
         let actions = std::mem::take(&mut *self.queue.lock().unwrap());
         result.map(|()| actions).map_err(PluginError::from)
     }
@@ -238,6 +331,7 @@ impl ExtensionRuntime for LuaExtensionRuntime {
         self.ticks.store(CALLBACK_TICKS, Ordering::Relaxed);
         self.queue.lock().unwrap().clear();
         self.allow_actions.store(false, Ordering::Relaxed);
+        self.allow_storage_write.store(false, Ordering::Relaxed);
         let snapshot = self.build_snapshot(state)?;
         let callback: Function = self.lua.registry_value(key)?;
         let value: Value = callback.call(snapshot)?;
@@ -257,18 +351,48 @@ impl ExtensionRuntime for LuaExtensionRuntime {
         self.ticks.store(CALLBACK_TICKS, Ordering::Relaxed);
         self.queue.lock().unwrap().clear();
         self.allow_actions.store(true, Ordering::Relaxed);
+        self.allow_storage_write.store(true, Ordering::Relaxed);
         let snapshot = self.build_snapshot(state)?;
         let lua_value = match value {
             UiActionValue::Trigger => Value::Nil,
             UiActionValue::Bool(flag) => Value::Boolean(*flag),
             UiActionValue::String(text) => Value::String(self.lua.create_string(text)?),
             UiActionValue::Int(number) => Value::Integer(i64::from(*number)),
+            UiActionValue::DirectoryAdd(path) => {
+                let table = self.lua.create_table()?;
+                table.set("op", "add")?;
+                table.set("path", path.as_str())?;
+                Value::Table(table)
+            }
+            UiActionValue::DirectoryRemove(path) => {
+                let table = self.lua.create_table()?;
+                table.set("op", "remove")?;
+                table.set("path", path.as_str())?;
+                Value::Table(table)
+            }
+            UiActionValue::DirectoryToggle { path, enabled } => {
+                let table = self.lua.create_table()?;
+                table.set("op", "toggle")?;
+                table.set("path", path.as_str())?;
+                table.set("enabled", *enabled)?;
+                Value::Table(table)
+            }
         };
         let callback: Function = self.lua.registry_value(key)?;
         let result = callback.call::<()>((control_id, lua_value, snapshot, view_id));
         self.allow_actions.store(false, Ordering::Relaxed);
+        self.allow_storage_write.store(false, Ordering::Relaxed);
         let actions = std::mem::take(&mut *self.queue.lock().unwrap());
         result.map(|()| actions).map_err(PluginError::from)
+    }
+
+    fn take_dirty_storage(&mut self) -> Option<PluginStorage> {
+        let mut guard = self.storage.lock().unwrap();
+        if !guard.is_dirty() {
+            return None;
+        }
+        guard.clear_dirty();
+        Some(guard.clone())
     }
 }
 
@@ -342,13 +466,72 @@ fn parse_control(table: &Table) -> mlua::Result<UiControl> {
             unit: table.get("unit")?,
             enabled: table.get::<Option<bool>>("enabled")?.unwrap_or(true),
         }),
-        "button" => Ok(UiControl::Button {
+        "button" => {
+            let confirm_text: Option<String> = table
+                .get::<Option<String>>("confirm_text")?
+                .or(table.get::<Option<String>>("confirm")?);
+            Ok(UiControl::Button {
+                id,
+                label: table.get("label")?,
+                description: table.get("description")?,
+                danger: table.get::<Option<bool>>("danger")?.unwrap_or(false),
+                confirm_text,
+                enabled: table.get::<Option<bool>>("enabled")?.unwrap_or(true),
+            })
+        }
+        "input" => Ok(UiControl::Input {
             id,
             label: table.get("label")?,
             description: table.get("description")?,
-            danger: table.get::<Option<bool>>("danger")?.unwrap_or(false),
+            placeholder: table.get("placeholder")?,
+            value: table.get::<Option<String>>("value")?.unwrap_or_default(),
+            max_len: table.get::<Option<u16>>("max_len")?.unwrap_or(128),
             enabled: table.get::<Option<bool>>("enabled")?.unwrap_or(true),
         }),
+        "progress" => {
+            let tone = match table.get::<Option<String>>("tone")? {
+                Some(name) => UiBadgeTone::parse(&name).ok_or_else(|| {
+                    mlua::Error::runtime(format!("unknown progress tone: {name}"))
+                })?,
+                None => UiBadgeTone::Accent,
+            };
+            Ok(UiControl::Progress {
+                id,
+                label: table.get("label")?,
+                detail: table.get("detail")?,
+                value: table.get("value")?,
+                tone,
+            })
+        }
+        "directory_list" => {
+            let mut items = Vec::new();
+            if let Some(raw_items) = table.get::<Option<Table>>("items")? {
+                for entry in raw_items.sequence_values::<Value>() {
+                    match entry? {
+                        Value::String(path) => items.push(UiDirectoryEntry {
+                            path: path.to_str()?.to_string(),
+                            enabled: true,
+                        }),
+                        Value::Table(dir) => items.push(UiDirectoryEntry {
+                            path: dir.get("path")?,
+                            enabled: dir.get::<Option<bool>>("enabled")?.unwrap_or(true),
+                        }),
+                        _ => {
+                            return Err(mlua::Error::runtime(
+                                "directory_list item must be a path string or { path, enabled } table",
+                            ));
+                        }
+                    }
+                }
+            }
+            Ok(UiControl::DirectoryList {
+                id,
+                label: table.get("label")?,
+                description: table.get("description")?,
+                items,
+                enabled: table.get::<Option<bool>>("enabled")?.unwrap_or(true),
+            })
+        }
         "text" => Ok(UiControl::Text {
             id,
             label: table.get("label")?,

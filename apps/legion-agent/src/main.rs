@@ -326,16 +326,33 @@ mod windows {
                     control_id,
                     value,
                 } => {
-                    let mut plugins = self.plugins.lock().await;
-                    let result = plugins
-                        .dispatch_ui_action(
-                            &plugin_id,
-                            &view_id,
-                            &control_id,
-                            &value,
-                            &self.service.snapshot(),
-                        )
-                        .map_err(plugin_error)?;
+                    if let legion_common::plugin_ui::UiActionValue::DirectoryAdd(ref path) = value {
+                        let registry = self.discoveries.clone();
+                        let pid = plugin_id.clone();
+                        let dir = path.clone();
+                        if let Ok(Err(error)) = tokio::task::spawn_blocking(move || {
+                            registry.approve_user_directory(&pid, &dir)
+                        })
+                        .await
+                        {
+                            tracing::warn!(plugin = %plugin_id, %error, "failed to record user-picked directory grant");
+                        }
+                    }
+                    let (result, dirty_storage) = {
+                        let mut plugins = self.plugins.lock().await;
+                        let result = plugins
+                            .dispatch_ui_action(
+                                &plugin_id,
+                                &view_id,
+                                &control_id,
+                                &value,
+                                &self.service.snapshot(),
+                            )
+                            .map_err(plugin_error)?;
+                        let dirty = plugins.take_dirty_storage();
+                        (result, dirty)
+                    };
+                    persist_dirty_storage(&self.discoveries, dirty_storage).await;
                     if !result.disabled.is_empty() {
                         self.service.release_plugins(&result.disabled).await;
                     }
@@ -352,6 +369,7 @@ mod windows {
                             }
                         }
                     }
+                    let mut plugins = self.plugins.lock().await;
                     let samples = self.pipelines.lock().await.samples_temperature();
                     refresh_and_publish_plugins(&self.service, &mut plugins, samples).await;
                     if let Some(error) = first_error
@@ -482,6 +500,7 @@ mod windows {
         let (runtime, scheduler) = match GameRuntime::initialize(
             service.clone(),
             settings,
+            Some(discoveries.clone()),
             mock,
             options.mock_power.unwrap_or_default(),
         )
@@ -526,7 +545,7 @@ mod windows {
                 task_finished = true;
                 result.map_err(std::io::Error::other)
             }
-            result = server.run(Agent { service: service.clone(), plugins: plugins.clone(), pipelines: pipelines.clone(), games, automation_path, host: Mutex::new(host), scheduler: scheduler.clone(), overlay: overlay.clone(), session_stop: session_stop.clone(), discoveries }) => result,
+            result = server.run(Agent { service: service.clone(), plugins: plugins.clone(), pipelines: pipelines.clone(), games, automation_path, host: Mutex::new(host), scheduler: scheduler.clone(), overlay: overlay.clone(), session_stop: session_stop.clone(), discoveries: discoveries.clone() }) => result,
             () = session_stop.notified() => Ok(()),
             () = service.monitor(mock) => Ok(()),
             () = service.listen() => Ok(()),
@@ -535,7 +554,7 @@ mod windows {
             () = service.expire_leases() => Ok(()),
             () = service.watch_gpu_oc() => Ok(()),
             () = sync_plugin_ui_on_state_change(&service, plugins.clone(), pipelines.clone()) => Ok(()),
-            () = automate(&service, plugins, pipelines, events) => Ok(()),
+            () = automate(&service, plugins, pipelines, discoveries, events) => Ok(()),
             result = tokio::signal::ctrl_c() => result,
         };
         let _ = stop_overlay.send(());
@@ -554,6 +573,24 @@ mod windows {
             Ok(Err(error)) => tracing::warn!(%error, "discovery plugin audit failed"),
             Err(error) => tracing::warn!(%error, "discovery plugin audit worker stopped"),
         }
+    }
+
+    async fn persist_dirty_storage(
+        registry: &Arc<Registry>,
+        dirty: Vec<(String, legion_plugin::storage::PluginStorage)>,
+    ) {
+        if dirty.is_empty() {
+            return;
+        }
+        let registry = registry.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            for (id, storage) in dirty {
+                if let Err(error) = registry.save_storage(&id, &storage) {
+                    tracing::warn!(plugin = %id, %error, "failed to persist plugin storage");
+                }
+            }
+        })
+        .await;
     }
 
     async fn sync_packaged_event_plugins<H: Hardware>(
@@ -637,6 +674,7 @@ mod windows {
         service: &LegionService<H>,
         plugins: Arc<Mutex<Manager>>,
         pipelines: Arc<Mutex<Pipelines>>,
+        discoveries: Arc<Registry>,
         mut events: broadcast::Receiver<AutomationEvent>,
     ) {
         loop {
@@ -657,8 +695,13 @@ mod windows {
                     }
                 }
             }
-            let mut plugins = plugins.lock().await;
-            let result = plugins.run(event.trigger, &service.snapshot());
+            let (result, dirty_storage) = {
+                let mut plugins = plugins.lock().await;
+                let result = plugins.run(event.trigger, &service.snapshot());
+                let dirty = plugins.take_dirty_storage();
+                (result, dirty)
+            };
+            persist_dirty_storage(&discoveries, dirty_storage).await;
             if !result.disabled.is_empty() {
                 service.release_plugins(&result.disabled).await;
             }
@@ -667,6 +710,7 @@ mod windows {
                     tracing::debug!(%error, "plugin action was rejected");
                 }
             }
+            let mut plugins = plugins.lock().await;
             let samples = pipelines.lock().await.samples_temperature();
             refresh_and_publish_plugins(service, &mut plugins, samples).await;
         }

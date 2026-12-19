@@ -587,7 +587,7 @@ impl<S: SessionStore> GameScheduler<S> {
                             |i| self.config.profiles[i].name.clone(),
                         ),
                         executable: game.executable.clone(),
-                        source: game.source,
+                        source: game.source.clone(),
                     },
                     profile_index,
                     started: self

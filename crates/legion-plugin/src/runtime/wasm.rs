@@ -40,4 +40,8 @@ impl super::ExtensionRuntime for WasmExtensionRuntime {
     ) -> Result<Vec<ControlAction>, PluginError> {
         Err(PluginError::UnsupportedRuntime("wasm"))
     }
+
+    fn take_dirty_storage(&mut self) -> Option<crate::storage::PluginStorage> {
+        None
+    }
 }

@@ -37,6 +37,7 @@ pub(crate) enum Request {
     Discover {
         base: Box<Versioned>,
         draft: Box<GameSchedulerConfig>,
+        clear_ignored: bool,
     },
     Resume,
     Preview,
@@ -50,6 +51,8 @@ pub(crate) enum Response {
         report: ScanResult,
         added: usize,
         skipped: usize,
+        ignored_skipped: usize,
+        cleared_ignored: bool,
         current: Box<(Versioned, Box<Snapshot>)>,
     },
     Updated(Box<Snapshot>, &'static str),
@@ -166,17 +169,30 @@ pub(crate) async fn run(client: &Client, request: Request) -> Result<Response, I
             }
             Err(IpcError::Api(ApiError::AutomationChanged))
         }
-        Request::Discover { base, draft } => {
+        Request::Discover {
+            base,
+            draft,
+            clear_ignored,
+        } => {
             let report = client.discovery_report().await?;
             for _ in 0..3 {
                 let (current, snapshot) = read(client).await?;
                 let mut pending = (*draft).clone();
                 rebase_draft(&base, &current, &mut pending)?;
                 let mut config = current.config.clone();
+                let had_ignored = !config.ignored_discoveries.is_empty();
+                let ignored_skipped = if clear_ignored {
+                    config.ignored_discoveries.clear();
+                    pending.ignored_discoveries.clear();
+                    0
+                } else {
+                    count_ignored_candidates(&config, &pending, &report)
+                };
                 let count = config.profiles.len();
                 let skipped = merge_scan(&mut config, &pending, &report);
                 let added = config.profiles.len() - count;
-                let current = if added == 0 {
+                let changed = added > 0 || (clear_ignored && had_ignored);
+                let current = if !changed {
                     (current, snapshot)
                 } else {
                     match write(client, current.revision, config).await {
@@ -188,6 +204,8 @@ pub(crate) async fn run(client: &Client, request: Request) -> Result<Response, I
                     report,
                     added,
                     skipped,
+                    ignored_skipped,
+                    cleared_ignored: clear_ignored,
                     current: Box::new(current),
                 });
             }
@@ -202,6 +220,25 @@ pub(crate) async fn run(client: &Client, request: Request) -> Result<Response, I
             "已发送弹窗预览。",
         )),
     }
+}
+
+fn count_ignored_candidates(
+    saved: &GameSchedulerConfig,
+    draft: &GameSchedulerConfig,
+    report: &ScanResult,
+) -> usize {
+    report
+        .candidates
+        .iter()
+        .filter(|candidate| {
+            let game = &candidate.game;
+            saved
+                .ignored_discoveries
+                .iter()
+                .chain(&draft.ignored_discoveries)
+                .any(|target| target.matches(&game.executable, game.full_path.as_deref()))
+        })
+        .count()
 }
 
 fn merge_scan(
@@ -255,11 +292,12 @@ impl Editor {
             .is_some_and(|base| base.config != self.draft)
     }
 
-    fn discovery_request(&self) -> Option<Request> {
+    fn discovery_request(&self, clear_ignored: bool) -> Option<Request> {
         let base = self.base.as_ref().filter(|_| !self.stale)?;
         Some(Request::Discover {
             base: Box::new(base.clone()),
             draft: Box::new(self.draft.clone()),
+            clear_ignored,
         })
     }
 
@@ -374,18 +412,38 @@ impl Editor {
                 report,
                 added,
                 skipped,
+                ignored_skipped,
+                cleared_ignored,
                 current,
             }) => {
                 crate::release_controls::show_scan_details(device, &report);
                 device.set_library_scan_status("".into());
+                if cleared_ignored {
+                    if let Some(base) = &mut self.base {
+                        base.config.ignored_discoveries.clear();
+                    }
+                    self.draft.ignored_discoveries.clear();
+                }
                 let (value, latest) = *current;
                 let result = self.reconcile(value);
                 self.show_sync_result(device, result);
                 snapshot = Some(latest);
-                let mut summary = format!(
-                    "扫描到 {} 项，已新增并保存 {added} 项。",
-                    report.candidates.len()
-                );
+                let mut summary = if cleared_ignored {
+                    format!(
+                        "已恢复忽略列表，扫描到 {} 项，已新增并保存 {added} 项。",
+                        report.candidates.len()
+                    )
+                } else {
+                    format!(
+                        "扫描到 {} 项，已新增并保存 {added} 项。",
+                        report.candidates.len()
+                    )
+                };
+                if ignored_skipped > 0 {
+                    summary.push_str(&format!(
+                        " {ignored_skipped} 项位于已忽略列表，可点击「恢复忽略项并扫描」重新加入。"
+                    ));
+                }
                 if !report.pending_paths.is_empty() {
                     summary.push_str(&format!(" {} 个目录待确认。", report.pending_paths.len()));
                 }
@@ -431,6 +489,7 @@ impl Editor {
         device.set_game_loaded(self.base.is_some());
         device.set_game_dirty(self.dirty());
         device.set_game_stale(self.stale);
+        device.set_game_ignored_count(self.draft.ignored_discoveries.len() as i32);
         device.set_game_can_create(self.draft.profiles.len() < MAX_GAME_PROFILES);
     }
 
@@ -1031,8 +1090,9 @@ pub(crate) fn bind(
                 data.game_editor.render(&device, custom(&data));
                 return;
             }
-            GameAction::Discover => {
-                let Some(request) = editor.discovery_request() else {
+            GameAction::Discover | GameAction::DiscoverRestore => {
+                let clear_ignored = action == GameAction::DiscoverRestore;
+                let Some(request) = editor.discovery_request(clear_ignored) else {
                     return;
                 };
                 request
@@ -1043,11 +1103,6 @@ pub(crate) fn bind(
                 if action == GameAction::Create {
                     if let Err(error) = editor.create() {
                         message(&device, error, true);
-                    } else if device.get_library_enabled()
-                        && device.get_library_auto_scan()
-                        && let Some(request) = editor.discovery_request()
-                    {
-                        submit(&device, &send, request);
                     }
                 } else {
                     editor.remove();

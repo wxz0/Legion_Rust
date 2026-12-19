@@ -9,7 +9,7 @@ use std::{
 
 use legion_common::{
     game_scheduler::{DiscoveredGame, GameSource},
-    plugin_discovery::{RegisteredInstall, is_auxiliary_executable},
+    plugin_discovery::is_auxiliary_executable,
 };
 use windows_sys::{
     Win32::{
@@ -21,9 +21,8 @@ use windows_sys::{
         },
         System::{
             Registry::{
-                HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY,
-                RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegCloseKey, RegEnumKeyExW, RegGetValueW,
-                RegOpenCurrentUser, RegOpenKeyExW,
+                HKEY, KEY_READ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegCloseKey, RegEnumKeyExW,
+                RegGetValueW, RegOpenCurrentUser, RegOpenKeyExW,
             },
             SystemInformation::GetWindowsDirectoryW,
             WindowsProgramming::DRIVE_FIXED,
@@ -33,65 +32,6 @@ use windows_sys::{
 };
 
 use super::interactive_user;
-
-mod steam;
-pub use steam::steam_roots;
-
-pub fn ubisoft_installs() -> io::Result<Vec<RegisteredInstall>> {
-    let mut installs = BTreeMap::new();
-    for view in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
-        let Some(root) = Key::open_with(
-            HKEY_LOCAL_MACHINE,
-            w!("SOFTWARE\\Ubisoft\\Launcher\\Installs"),
-            KEY_READ | view,
-        )?
-        else {
-            continue;
-        };
-        for index in 0..256 {
-            let mut name = [0u16; 256];
-            let mut len = name.len() as u32;
-            let status_code = unsafe {
-                RegEnumKeyExW(
-                    root.0,
-                    index,
-                    name.as_mut_ptr(),
-                    &mut len,
-                    null(),
-                    null_mut(),
-                    null_mut(),
-                    null_mut(),
-                )
-            };
-            if status_code == ERROR_NO_MORE_ITEMS {
-                break;
-            }
-            status(status_code)?;
-            let id = String::from_utf16_lossy(&name[..len as usize]);
-            if id.is_empty() || !id.bytes().all(|ch| ch.is_ascii_digit()) {
-                continue;
-            }
-            let Some(key) = Key::open_with(root.0, name.as_ptr(), KEY_READ | view)? else {
-                continue;
-            };
-            let Some(directory) = key
-                .string(w!("InstallDir"))
-                .and_then(|path| normalize_local(&path))
-            else {
-                continue;
-            };
-            let executable = key.string(w!("Executable"));
-            installs
-                .entry((directory.clone(), id.clone()))
-                .or_insert(RegisteredInstall {
-                    id,
-                    directory,
-                    executable,
-                });
-        }
-    }
-    Ok(installs.into_values().collect())
-}
 
 const MAX_ENTRIES: u32 = 4096;
 const MAX_VERSION_INFO_BYTES: u32 = 4 * 1024 * 1024;

@@ -815,6 +815,57 @@ fn bind_commands(
         });
     });
     let send = submitter(window, queue.clone());
+    device.on_plugin_ui_input(move |plugin_id, view_id, control_id, value| {
+        send(Command::PluginUiAction {
+            plugin_id: plugin_id.into(),
+            view_id: view_id.into(),
+            control_id: control_id.into(),
+            value: UiActionValue::String(value.into()),
+        });
+    });
+    let send = Rc::new(submitter(window, queue.clone()));
+    let view = window.as_weak();
+    device.on_plugin_ui_directory_add(move |plugin_id, view_id, control_id| {
+        let view = view.clone();
+        let plugin_id: String = plugin_id.into();
+        let view_id: String = view_id.into();
+        let control_id: String = control_id.into();
+        let send = Rc::clone(&send);
+        slint::Timer::single_shot(Duration::ZERO, move || {
+            if let Some(window) = view.upgrade()
+                && let Some(path) = crate::release_controls::pick_directory(&window)
+            {
+                send(Command::PluginUiAction {
+                    plugin_id,
+                    view_id,
+                    control_id,
+                    value: UiActionValue::DirectoryAdd(path),
+                });
+            }
+        });
+    });
+    let send = submitter(window, queue.clone());
+    device.on_plugin_ui_directory_toggle(move |plugin_id, view_id, control_id, path, enabled| {
+        send(Command::PluginUiAction {
+            plugin_id: plugin_id.into(),
+            view_id: view_id.into(),
+            control_id: control_id.into(),
+            value: UiActionValue::DirectoryToggle {
+                path: path.into(),
+                enabled,
+            },
+        });
+    });
+    let send = submitter(window, queue.clone());
+    device.on_plugin_ui_directory_remove(move |plugin_id, view_id, control_id, path| {
+        send(Command::PluginUiAction {
+            plugin_id: plugin_id.into(),
+            view_id: view_id.into(),
+            control_id: control_id.into(),
+            value: UiActionValue::DirectoryRemove(path.into()),
+        });
+    });
+    let send = submitter(window, queue.clone());
     let view = window.as_weak();
     let data = state.clone();
     device.on_apply_automation(move || match data.borrow().editor.command() {

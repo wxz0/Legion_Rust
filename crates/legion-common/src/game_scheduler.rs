@@ -384,15 +384,33 @@ pub struct DiscoveredGame {
     pub source: GameSource,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GameSource {
     Profile,
     GameConfigStore,
     DiscreteGpu,
-    Steam,
-    Epic,
-    Ea,
-    Ubisoft,
-    CustomDir,
+    Plugin {
+        plugin_id: String,
+        provider_id: String,
+        provider_label: String,
+    },
+}
+
+impl GameSource {
+    pub fn plugin(
+        plugin_id: impl Into<String>,
+        provider_id: impl Into<String>,
+        provider_label: impl Into<String>,
+    ) -> Self {
+        Self::Plugin {
+            plugin_id: plugin_id.into(),
+            provider_id: provider_id.into(),
+            provider_label: provider_label.into(),
+        }
+    }
+
+    pub fn is_plugin(&self) -> bool {
+        matches!(self, Self::Plugin { .. })
+    }
 }

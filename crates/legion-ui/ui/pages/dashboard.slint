@@ -20,11 +20,17 @@ component FanReading inherits VerticalLayout {
 
 export component DashboardPage inherits VerticalLayout {
     spacing: Theme.gap;
-    if Device.conservation-supported || Device.rapid || Device.graphics >= 0 || Device.game-live.badge != "": HorizontalLayout {
+    if Device.gpu-oc-supported || Device.rapid || Device.graphics >= 0 || Device.game-live.badge != "": HorizontalLayout {
         spacing: 10px; alignment: start;
-        if Device.conservation-supported: Badge {
-            label: Device.conservation ? "电池养护开启" : "电池养护关闭";
-            tint: Device.conservation ? Theme.positive : Theme.muted; dot: true; subtle: true;
+        if Device.gpu-oc-supported: Badge {
+            label: Device.gpu-oc-asleep ? "GPU 超频休眠"
+                : !Device.connected || !Device.gpu-oc-confirmed ? "GPU 超频未确认"
+                : Device.gpu-oc-paused ? "GPU 超频已暂停"
+                : Device.gpu-oc-enabled ? "GPU 超频开启" : "GPU 超频关闭";
+            tint: Device.gpu-oc-asleep || !Device.connected || !Device.gpu-oc-confirmed ? Theme.muted
+                : Device.gpu-oc-paused ? Theme.warning
+                : Device.gpu-oc-enabled ? Theme.positive : Theme.muted;
+            dot: true; subtle: true;
         }
         if Device.graphics >= 0: Badge {
             label: Device.graphics == 1 ? "独显直连" : "混合显卡"; dot: true; subtle: true;

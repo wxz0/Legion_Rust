@@ -14,6 +14,7 @@ pub mod memory;
 pub mod notifications;
 mod nvapi;
 mod nvml;
+pub mod plugin_registry;
 pub mod power;
 mod power_setting;
 pub mod processes;

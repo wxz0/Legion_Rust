@@ -12,24 +12,33 @@ use std::{
 use legion_common::{
     game_scheduler::{DiscoveredGame, GameSource},
     plugin_discovery::{
-        Candidate, InstalledPlugin, PendingPath, RegisteredInstall, ScanResult, Settings, Source,
-        SourceError,
+        Candidate, InstalledPlugin, PendingPath, ProviderSpec, RegistryHint, RegistryHive,
+        RegistrySubkey, RegistryWow64, ScanResult, Settings, SourceError,
     },
 };
-use legion_hal::backends::{app_data, game_store, interactive_user};
+use legion_hal::backends::{app_data, game_store, interactive_user, plugin_registry};
 use legion_plugin::{
-    EventPackage, ExternalPlugin,
-    discovery::{Host, Script, local},
+    ExternalPlugin, PluginPackage,
+    discovery::{Host, local},
+    storage::{MAX_STORAGE_BYTES, PluginStorage},
 };
 use legion_trust::{Version, is_plugin_id, require_newer, verify_package};
 
 mod unsigned;
 use unsigned::Approvals;
 
-const STATE_LIMIT: u64 = 32 * 1024;
+const STATE_LIMIT: u64 = 64 * 1024;
 const MAX_PLUGINS: usize = 16;
 const MAX_ROOTS: usize = 24;
 const PERMISSION: &str = "game_discovery_read";
+const USER_PICKED_PROVIDER_KEY: &str = "*";
+
+/// Host-wide allowlist of read-only plain-text manifest/config extensions that discovery
+/// plugins may declare via `provider.file_extensions`. Binary/executable/secret formats
+/// are never permitted.
+const ALLOWED_TEXT_EXTENSIONS: &[&str] = &[
+    "acf", "cfg", "ini", "item", "json", "manifest", "toml", "txt", "vdf", "xml", "yaml", "yml",
+];
 
 pub struct Registry {
     isolated: Option<PathBuf>,
@@ -70,6 +79,53 @@ impl Registry {
 
     pub fn settings(&self, id: &str) -> Result<Settings, Error> {
         self.with_root(|root| read_settings(root, id))
+    }
+
+    pub fn save_storage(&self, id: &str, storage: &PluginStorage) -> Result<(), Error> {
+        if !is_plugin_id(id) {
+            return Err(Error::Invalid);
+        }
+        let bytes = storage.to_json_bytes().map_err(|_| Error::Invalid)?;
+        let _guard = self.access.lock().map_err(|_| Error::Invalid)?;
+        self.update(|root| {
+            let path = storage_path(root, id)?;
+            crate::user_config::save(&path, MAX_STORAGE_BYTES as u64, &bytes)?;
+            Ok(())
+        })
+    }
+
+    /// Grants read-only root access to a directory explicitly picked by the user via a
+    /// declarative `directory_list` control for a plugin holding `game_discovery_read`.
+    pub fn approve_user_directory(&self, id: &str, path: &str) -> Result<(), Error> {
+        if !is_plugin_id(id) {
+            return Err(Error::Invalid);
+        }
+        let normalized = display_path(&local::normalize(path).ok_or(Error::Invalid)?);
+        let _guard = self.access.lock().map_err(|_| Error::Invalid)?;
+        self.update(|root| {
+            let mut settings = read_settings(root, id)?;
+            if !settings.enabled
+                || !settings
+                    .approved_permissions
+                    .iter()
+                    .any(|p| p == PERMISSION)
+            {
+                return Ok(());
+            }
+            let entry = settings
+                .approved_roots
+                .entry(USER_PICKED_PROVIDER_KEY.into())
+                .or_default();
+            if entry.len() < MAX_ROOTS
+                && !entry
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&normalized))
+            {
+                entry.push(normalized);
+                write_settings(root, id, settings)?;
+            }
+            Ok(())
+        })
     }
 
     pub fn audit(&self) -> Result<(), Error> {
@@ -115,39 +171,45 @@ impl Registry {
                 require_newer(version, current)?;
             }
             let declared_permissions = loaded.permissions();
+            let declared_registry_canonical = loaded.declared_registry_canonical();
+            let declared_well_known = loaded.declared_well_known_roots();
+            let declared_slots = loaded.ui_slots();
+            let declared_providers = loaded.providers();
+            let known_providers: BTreeSet<&str> = settings
+                .providers
+                .iter()
+                .map(|provider| provider.id.as_str())
+                .collect();
             let scope_changed = settings.approved_permissions != declared_permissions
                 || settings.effective_kind() != loaded.kind()
-                || match &loaded {
-                    LoadedPackage::Discovery(script, _) => script
-                        .manifest()
-                        .sources
+                || settings.ui_slots != declared_slots
+                || declared_registry_canonical
+                    .iter()
+                    .any(|key| !settings.approved_registry_hints.contains(key))
+                || declared_well_known.iter().any(|root_tpl| {
+                    !settings
+                        .approved_well_known_roots
                         .iter()
-                        .any(|source| !settings.sources.contains_key(source)),
-                    LoadedPackage::Event(_, _) => settings.ui_slots != loaded.ui_slots(),
-                };
+                        .any(|approved| approved.eq_ignore_ascii_case(root_tpl))
+                })
+                || declared_providers
+                    .iter()
+                    .any(|provider| !known_providers.contains(provider.id.as_str()));
             // Approval from an old version applies only to its previously declared scope.
             if scope_changed {
                 settings.enabled = false;
                 settings.approved_permissions.clear();
+                settings.approved_registry_hints.clear();
+                settings.approved_well_known_roots.clear();
             }
             settings.kind = loaded.kind().into();
             settings.name = loaded.display_name().map(ToOwned::to_owned);
             settings.trust_tier = loaded.trust_tier().map(ToOwned::to_owned);
             settings.declared_permissions = declared_permissions;
-            settings.ui_slots = loaded.ui_slots();
-            match &loaded {
-                LoadedPackage::Discovery(script, _) => {
-                    settings
-                        .sources
-                        .retain(|source, _| script.manifest().sources.contains(source));
-                    for &source in &script.manifest().sources {
-                        settings.sources.entry(source).or_insert(false);
-                    }
-                }
-                LoadedPackage::Event(_, _) => {
-                    settings.sources.clear();
-                }
-            }
+            settings.declared_registry_hints = loaded.declared_registry_summaries();
+            settings.declared_well_known_roots = declared_well_known;
+            settings.ui_slots = declared_slots;
+            settings.providers = declared_providers;
             settings.version = Some(version.into());
             write_settings(root, id, settings)
         })?;
@@ -172,22 +234,19 @@ impl Registry {
                 settings.name = loaded.display_name().map(ToOwned::to_owned);
                 settings.trust_tier = loaded.trust_tier().map(ToOwned::to_owned);
                 settings.declared_permissions = permissions.clone();
+                settings.declared_registry_hints = loaded.declared_registry_summaries();
+                settings.declared_well_known_roots = loaded.declared_well_known_roots();
                 settings.ui_slots = loaded.ui_slots();
+                settings.providers = loaded.providers();
                 settings.approved_permissions = permissions;
+                settings.approved_registry_hints = loaded.declared_registry_canonical();
+                settings.approved_well_known_roots = loaded.declared_well_known_roots();
                 settings.enabled = true;
-                if let LoadedPackage::Discovery(script, _) = &loaded {
-                    for &source in &script.manifest().sources {
-                        settings.sources.entry(source).or_insert(false);
-                    }
-                    if settings.sources.values().all(|active| !active)
-                        && let Some(steam) = settings.sources.get_mut(&Source::Steam)
-                    {
-                        *steam = true;
-                    }
-                }
             } else {
                 settings.enabled = false;
                 settings.approved_permissions.clear();
+                settings.approved_registry_hints.clear();
+                settings.approved_well_known_roots.clear();
             }
             write_settings(root, id, settings)
         })
@@ -214,21 +273,23 @@ impl Registry {
                 let Ok(settings) = read_settings(root, id) else {
                     continue;
                 };
-                if !settings.enabled || settings.effective_kind() != "event" {
+                if !settings.enabled {
                     continue;
                 }
                 let Some(version) = settings.version.as_deref() else {
                     continue;
                 };
                 match read_selected_package(root, id, version, &settings, &approvals) {
-                    Ok((LoadedPackage::Event(package, _), revision_key)) => {
-                        if settings.approved_permissions == package.manifest.permission_names() {
-                            active.push(package.into_external(revision_key));
+                    Ok((loaded, revision_key)) => {
+                        if loaded.package.has_runtime()
+                            && settings.approved_permissions == loaded.permissions()
+                        {
+                            let storage = read_storage(root, id);
+                            active.push(loaded.package.into_external(revision_key, storage));
                         }
                     }
-                    Ok((LoadedPackage::Discovery(_, _), _)) => {}
                     Err(error) => {
-                        tracing::warn!(plugin = id, %error, "event plugin skipped during sync");
+                        tracing::warn!(plugin = id, %error, "packaged plugin skipped during UI/event sync");
                     }
                 }
             }
@@ -255,6 +316,7 @@ impl Registry {
                 Err(error) => return Err(error.into()),
             }
             crate::user_config::remove(&state_path(root, id)?)?;
+            crate::user_config::remove(&storage_path(root, id)?)?;
             Ok(())
         })
     }
@@ -270,20 +332,25 @@ impl Registry {
             let version = current.version.as_deref().ok_or(Error::Invalid)?;
             if settings.version != current.version
                 || settings.local_unsigned != current.local_unsigned
-                || (settings.enabled && settings.approved_permissions != [PERMISSION])
-                || settings.custom_directories.len() > MAX_ROOTS
             {
                 return Err(Error::Invalid);
             }
             if settings.enabled || !current.local_unsigned {
-                let script = read_selected(root, id, version, &current, &approvals)?;
-                if settings
-                    .sources
-                    .keys()
-                    .any(|source| !script.manifest().sources.contains(source))
-                {
+                let (loaded, _) = read_selected_package(root, id, version, &current, &approvals)?;
+                if settings.enabled && settings.approved_permissions != loaded.permissions() {
                     return Err(Error::Invalid);
                 }
+                // Keep authoritative manifest declarations owned by the host.
+                settings.kind = loaded.kind().into();
+                settings.name = loaded.display_name().map(ToOwned::to_owned);
+                settings.trust_tier = loaded.trust_tier().map(ToOwned::to_owned);
+                settings.declared_permissions = loaded.permissions();
+                settings.ui_slots = loaded.ui_slots();
+                settings.providers = loaded.providers();
+                settings.declared_registry_hints = loaded.declared_registry_summaries();
+                settings.declared_well_known_roots = loaded.declared_well_known_roots();
+                settings.approved_registry_hints = current.approved_registry_hints.clone();
+                settings.approved_well_known_roots = current.approved_well_known_roots.clone();
             }
             for paths in settings
                 .approved_roots
@@ -297,11 +364,10 @@ impl Registry {
                     *path = display_path(&local::normalize(path).ok_or(Error::Invalid)?);
                 }
             }
-            for custom in &mut settings.custom_directories {
-                custom.path = display_path(&local::normalize(&custom.path).ok_or(Error::Invalid)?);
-            }
             if !settings.enabled {
                 settings.approved_permissions.clear();
+                settings.approved_registry_hints.clear();
+                settings.approved_well_known_roots.clear();
             }
             settings.revision = current.revision;
             write_settings(root, id, settings)
@@ -309,14 +375,14 @@ impl Registry {
         Ok(())
     }
 
-    pub fn scan(&self, only_steam: bool) -> Result<ScanResult, Error> {
+    pub fn scan(&self, only_default_enabled: bool) -> Result<ScanResult, Error> {
         let generation = self.generation();
         if !generation.is_multiple_of(2) {
             return Ok(ScanResult::default());
         }
         let approvals = self.scan_approvals();
-        let scan =
-            self.with_root(|root| self.scan_root(root, only_steam, generation, &approvals))?;
+        let scan = self
+            .with_root(|root| self.scan_root(root, only_default_enabled, generation, &approvals))?;
         if self.generation.load(Ordering::Acquire) != generation {
             return Ok(ScanResult::default());
         }
@@ -330,7 +396,7 @@ impl Registry {
     fn scan_root(
         &self,
         root: &Path,
-        only_steam: bool,
+        only_default_enabled: bool,
         generation: u64,
         approvals: &Approvals,
     ) -> Result<ScanResult, Error> {
@@ -352,8 +418,10 @@ impl Registry {
             let settings = match read_settings(root, id) {
                 Ok(settings)
                     if settings.enabled
-                        && settings.effective_kind() == "game_discovery"
-                        && settings.approved_permissions == [PERMISSION] =>
+                        && settings
+                            .approved_permissions
+                            .iter()
+                            .any(|perm| perm == PERMISSION) =>
                 {
                     settings
                 }
@@ -362,33 +430,48 @@ impl Registry {
             let Some(version) = &settings.version else {
                 continue;
             };
-            let script = read_selected(root, id, version, &settings, approvals);
-            if let Err(error) = &script {
+            let loaded =
+                read_selected_package(root, id, version, &settings, approvals).map(|(pkg, _)| pkg);
+            if let Err(error) = &loaded {
                 tracing::warn!(plugin = id, %error, "plugin skipped during game discovery");
             }
-            for (&source, &enabled) in &settings.sources {
-                if !enabled
-                    || (only_steam && source != Source::Steam)
-                    || self.generation.load(Ordering::Acquire) != generation
-                {
+            let providers: Vec<ProviderSpec> = match &loaded {
+                Ok(pkg) => pkg.providers(),
+                Err(_) => settings.providers.clone(),
+            };
+            if providers.is_empty() {
+                continue;
+            }
+            let storage = read_storage(root, id);
+            for provider_spec in providers {
+                if self.generation.load(Ordering::Acquire) != generation {
+                    break;
+                }
+                if only_default_enabled && !provider_spec.default_enabled {
                     continue;
                 }
+                let provider_id = provider_spec.id.clone();
+                let provider_label = provider_spec.label.clone();
                 let result_for_source =
-                    script
+                    loaded
                         .as_ref()
                         .map_err(ToString::to_string)
-                        .and_then(|script| {
+                        .and_then(|pkg| {
+                            if settings.approved_permissions != pkg.permissions() {
+                                return Err("plugin permissions require re-approval".into());
+                            }
                             let mut host = Scanner::new(
                                 id,
-                                source,
+                                provider_spec,
                                 &settings,
+                                storage.clone(),
                                 self.mock,
                                 &self.generation,
                                 generation,
                             )
                             .map_err(|error| error.to_string())?;
-                            script
-                                .run(source, &mut host)
+                            pkg.package
+                                .run_discovery(&provider_id, &mut host)
                                 .map_err(|error| error.to_string())?;
                             host.budget().map_err(|error| error.to_string())?;
                             Ok(host.result)
@@ -402,7 +485,8 @@ impl Registry {
                     }
                     Err(message) => result.errors.push(SourceError {
                         plugin_id: id.into(),
-                        source,
+                        provider_id,
+                        provider_label,
                         message: message.chars().take(256).collect(),
                     }),
                 }
@@ -440,83 +524,58 @@ impl Registry {
     }
 }
 
-pub(super) enum LoadedPackage {
-    Discovery(Script, Option<String>),
-    Event(EventPackage, Option<String>),
+pub(super) struct LoadedPackage {
+    pub(super) package: PluginPackage,
+    pub(super) trust_tier: Option<String>,
 }
 
 impl LoadedPackage {
-    pub(super) fn kind(&self) -> &'static str {
-        match self {
-            Self::Discovery(_, _) => "game_discovery",
-            Self::Event(_, _) => "event",
-        }
+    pub(super) fn kind(&self) -> &str {
+        self.package.manifest.kind.as_str()
     }
 
     pub(super) fn id(&self) -> &str {
-        match self {
-            Self::Discovery(script, _) => &script.manifest().id,
-            Self::Event(package, _) => &package.manifest.id,
-        }
+        self.package.manifest.id.as_str()
     }
 
     pub(super) fn version(&self) -> &str {
-        match self {
-            Self::Discovery(script, _) => &script.manifest().version,
-            Self::Event(package, _) => &package.manifest.version,
-        }
+        self.package.manifest.version.as_str()
     }
 
     pub(super) fn display_name(&self) -> Option<&str> {
-        match self {
-            Self::Discovery(_, _) => None,
-            Self::Event(package, _) => package.manifest.display_name(),
-        }
+        self.package.manifest.display_name()
     }
 
     pub(super) fn trust_tier(&self) -> Option<&str> {
-        match self {
-            Self::Discovery(_, tier) | Self::Event(_, tier) => tier.as_deref(),
-        }
+        self.trust_tier.as_deref()
     }
 
     pub(super) fn permissions(&self) -> Vec<String> {
-        match self {
-            Self::Discovery(_, _) => vec![PERMISSION.into()],
-            Self::Event(package, _) => package.manifest.permission_names(),
-        }
+        self.package.manifest.permission_names()
     }
 
     pub(super) fn ui_slots(&self) -> Vec<String> {
-        match self {
-            Self::Discovery(script, _) => script
-                .manifest()
-                .effective_ui_slots()
-                .into_iter()
-                .map(|slot| slot.as_str().into())
-                .collect(),
-            Self::Event(package, _) => package.manifest.slot_names(),
-        }
+        self.package.manifest.slot_names()
+    }
+
+    pub(super) fn providers(&self) -> Vec<ProviderSpec> {
+        self.package.manifest.providers.clone()
+    }
+
+    pub(super) fn declared_registry_summaries(&self) -> Vec<String> {
+        self.package.manifest.declared_registry_summaries()
+    }
+
+    pub(super) fn declared_registry_canonical(&self) -> Vec<String> {
+        self.package.manifest.declared_registry_canonical()
+    }
+
+    pub(super) fn declared_well_known_roots(&self) -> Vec<String> {
+        self.package.manifest.declared_well_known_roots()
     }
 
     pub(super) fn validate(&self) -> Result<(), Error> {
-        match self {
-            Self::Discovery(script, _) => Ok(script.validate()?),
-            Self::Event(_, _) => Ok(()),
-        }
-    }
-}
-
-fn read_selected(
-    root: &Path,
-    id: &str,
-    version: &str,
-    settings: &Settings,
-    approvals: &Approvals,
-) -> Result<Script, Error> {
-    match read_selected_package(root, id, version, settings, approvals)? {
-        (LoadedPackage::Discovery(script, _), _) => Ok(script),
-        (LoadedPackage::Event(_, _), _) => Err(Error::Invalid),
+        Ok(self.package.validate()?)
     }
 }
 
@@ -539,34 +598,20 @@ fn read_verified_package(root: &Path, id: &str, version: &str) -> Result<LoadedP
         return Err(Error::Invalid);
     }
     let files = local::read_package(&root.join("installed").join(id).join(version))?;
-    let package = verify_package(
+    let verified = verify_package(
         files.metadata.as_deref().ok_or(Error::Invalid)?,
         files.signature.as_deref().ok_or(Error::Invalid)?,
         files.contents,
     )?;
-    if package.manifest().id != id || package.manifest().version != version {
+    if verified.manifest().id != id || verified.manifest().version != version {
         return Err(Error::Invalid);
     }
-    let trust_tier = Some(package.manifest().trust_tier.clone());
-    match package.manifest().kind.as_str() {
-        "game_discovery" => Ok(LoadedPackage::Discovery(
-            Script::verified(package)?,
-            trust_tier,
-        )),
-        "event" => {
-            let entry = package.manifest().entry.clone();
-            let declared = package.manifest().declared_permissions.clone();
-            let event_pkg = EventPackage::from_files(package.files(), Some(entry.as_str()))?;
-            if event_pkg.manifest.id != id
-                || event_pkg.manifest.version != version
-                || event_pkg.manifest.permission_names() != declared
-            {
-                return Err(Error::Invalid);
-            }
-            Ok(LoadedPackage::Event(event_pkg, trust_tier))
-        }
-        _ => Err(Error::Invalid),
-    }
+    let trust_tier = Some(verified.manifest().trust_tier.clone());
+    let package = PluginPackage::from_verified(verified)?;
+    Ok(LoadedPackage {
+        package,
+        trust_tier,
+    })
 }
 
 fn list_installed_signed(root: &Path) -> Result<Vec<InstalledPlugin>, Error> {
@@ -610,6 +655,8 @@ fn list_installed_signed(root: &Path) -> Result<Vec<InstalledPlugin>, Error> {
             } else {
                 settings.declared_permissions.clone()
             },
+            registry_hints: settings.declared_registry_hints.clone(),
+            well_known_roots: settings.declared_well_known_roots.clone(),
             ui_slots: if settings.ui_slots.is_empty()
                 && settings.effective_kind() == "game_discovery"
             {
@@ -630,6 +677,8 @@ fn list_installed_signed(root: &Path) -> Result<Vec<InstalledPlugin>, Error> {
                     row.trust_tier = tier.into();
                 }
                 row.permissions = loaded.permissions();
+                row.registry_hints = loaded.declared_registry_summaries();
+                row.well_known_roots = loaded.declared_well_known_roots();
                 row.ui_slots = loaded.ui_slots();
             }
             Err(error) => {
@@ -648,6 +697,26 @@ fn state_path(root: &Path, id: &str) -> Result<PathBuf, Error> {
         return Err(Error::Invalid);
     }
     Ok(root.join("settings").join(format!("{id}.toml")))
+}
+
+fn storage_path(root: &Path, id: &str) -> Result<PathBuf, Error> {
+    if !is_plugin_id(id) {
+        return Err(Error::Invalid);
+    }
+    Ok(root.join("storage").join(format!("{id}.json")))
+}
+
+fn read_storage(root: &Path, id: &str) -> PluginStorage {
+    let Ok(path) = storage_path(root, id) else {
+        return PluginStorage::default();
+    };
+    let Ok(Some(bytes)) = optional(local::read(&path, MAX_STORAGE_BYTES)) else {
+        return PluginStorage::default();
+    };
+    PluginStorage::from_json_bytes(&bytes).unwrap_or_else(|error| {
+        tracing::warn!(plugin = id, %error, "ignoring corrupted plugin storage");
+        PluginStorage::default()
+    })
 }
 
 fn read_settings(root: &Path, id: &str) -> Result<Settings, Error> {
@@ -675,9 +744,42 @@ fn optional<T>(value: io::Result<T>) -> io::Result<Option<T>> {
     }
 }
 
+fn expand_well_known_root(template: &str) -> io::Result<Option<PathBuf>> {
+    let trimmed = template.trim().replace('/', "\\");
+    if trimmed.is_empty() || trimmed.contains("..") {
+        return Ok(None);
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    type FolderResolver = fn() -> io::Result<PathBuf>;
+    let prefixes: [(&str, FolderResolver); 4] = [
+        ("%programdata%", app_data::program_data),
+        ("%localappdata%", app_data::local_app_data),
+        ("%appdata%", app_data::roaming_app_data),
+        ("%public%", app_data::public_data),
+    ];
+    for (prefix, resolver) in prefixes {
+        if let Some(rest) = lowered.strip_prefix(prefix) {
+            if !rest.is_empty() && !rest.starts_with('\\') {
+                return Ok(None);
+            }
+            let suffix = trimmed[prefix.len()..].trim_start_matches('\\');
+            let base = resolver()?;
+            return Ok(Some(if suffix.is_empty() {
+                base
+            } else {
+                base.join(suffix)
+            }));
+        }
+    }
+    Ok(local::normalize(&trimmed))
+}
+
 struct Scanner<'a> {
     id: &'a str,
-    source: Source,
+    provider: ProviderSpec,
+    allowed_registry_hints: Vec<RegistryHint>,
+    allowed_extensions: BTreeSet<String>,
+    storage: PluginStorage,
     roots: BTreeSet<PathBuf>,
     rejected: BTreeSet<PathBuf>,
     deadline: Instant,
@@ -692,42 +794,83 @@ struct Scanner<'a> {
 impl<'a> Scanner<'a> {
     fn new(
         id: &'a str,
-        source: Source,
+        provider: ProviderSpec,
         settings: &Settings,
+        storage: PluginStorage,
         mock: bool,
         generation: &'a AtomicU64,
         current: u64,
     ) -> io::Result<Self> {
-        let trusted = match source {
-            Source::Steam if !mock => game_store::steam_roots()?,
-            Source::Epic if !mock => vec![display_path(
-                &app_data::program_data()?.join("Epic/EpicGamesLauncher/Data/Manifests"),
-            )],
-            Source::CustomDir | Source::Ea => settings
-                .custom_directories
-                .iter()
-                .filter(|entry| entry.enabled)
-                .map(|entry| entry.path.clone())
-                .collect(),
-            _ => Vec::new(),
-        };
+        let mut trusted = Vec::new();
+        if !mock {
+            for template in &provider.well_known_roots {
+                let approved = settings
+                    .approved_well_known_roots
+                    .iter()
+                    .any(|item| item.eq_ignore_ascii_case(template));
+                if approved && let Some(expanded) = expand_well_known_root(template)? {
+                    trusted.push(display_path(&expanded));
+                }
+            }
+        }
         let rejected: BTreeSet<_> = settings
             .rejected_roots
-            .get(&source)
+            .get(&provider.id)
             .into_iter()
             .flatten()
+            .chain(
+                settings
+                    .rejected_roots
+                    .get(USER_PICKED_PROVIDER_KEY)
+                    .into_iter()
+                    .flatten(),
+            )
             .filter_map(|path| local::normalize(path))
             .collect();
         let roots = trusted
             .iter()
-            .chain(settings.approved_roots.get(&source).into_iter().flatten())
+            .chain(
+                settings
+                    .approved_roots
+                    .get(&provider.id)
+                    .into_iter()
+                    .flatten(),
+            )
+            .chain(
+                settings
+                    .approved_roots
+                    .get(USER_PICKED_PROVIDER_KEY)
+                    .into_iter()
+                    .flatten(),
+            )
             .filter_map(|path| local::normalize(path))
             .filter(|path| !rejected.contains(path))
             .take(MAX_ROOTS)
             .collect();
+
+        let allowed_registry_hints = provider
+            .all_registry_hints()
+            .into_iter()
+            .filter(|hint| {
+                settings
+                    .approved_registry_hints
+                    .contains(&hint.canonical_key())
+            })
+            .collect();
+
+        let allowed_extensions = provider
+            .file_extensions
+            .iter()
+            .map(|ext| ext.to_ascii_lowercase())
+            .filter(|ext| ALLOWED_TEXT_EXTENSIONS.contains(&ext.as_str()))
+            .collect();
+
         Ok(Self {
             id,
-            source,
+            provider,
+            allowed_registry_hints,
+            allowed_extensions,
+            storage,
             roots,
             rejected,
             generation,
@@ -774,15 +917,94 @@ impl<'a> Scanner<'a> {
         }
         Ok(path)
     }
+
+    fn match_registry_hint(
+        &self,
+        hive: RegistryHive,
+        path: &str,
+        values: &[&str],
+        wow64: RegistryWow64,
+        enumerate_subkeys: bool,
+    ) -> Option<RegistryHint> {
+        let normalized_path = path.trim().replace('/', "\\").trim_matches('\\').to_owned();
+        let matched = self.allowed_registry_hints.iter().find(|hint| {
+            hint.hive == hive
+                && hint.enumerate_subkeys == enumerate_subkeys
+                && hint
+                    .normalized_path()
+                    .eq_ignore_ascii_case(&normalized_path)
+                && wow64_allowed(hint.wow64, wow64)
+                && values.iter().all(|requested| {
+                    hint.values
+                        .iter()
+                        .any(|declared| declared.eq_ignore_ascii_case(requested))
+                })
+        })?;
+        Some(RegistryHint {
+            hive: matched.hive,
+            path: matched.normalized_path(),
+            values: values.iter().map(|v| (*v).to_owned()).collect(),
+            wow64,
+            enumerate_subkeys,
+        })
+    }
+}
+
+fn wow64_allowed(declared: RegistryWow64, requested: RegistryWow64) -> bool {
+    declared == requested || declared == RegistryWow64::Both
 }
 
 impl Host for Scanner<'_> {
-    fn registered_installs(&mut self) -> io::Result<Vec<RegisteredInstall>> {
+    fn read_registry(
+        &mut self,
+        hive: RegistryHive,
+        path: &str,
+        value: &str,
+        wow64: RegistryWow64,
+    ) -> io::Result<Option<String>> {
+        self.reads += 1;
         self.budget()?;
-        if self.source == Source::Ubisoft && !self.mock {
-            return game_store::ubisoft_installs();
+        let Some(query) = self.match_registry_hint(hive, path, &[value], wow64, false) else {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "registry key or value is not declared and approved",
+            ));
+        };
+        if self.mock {
+            return Ok(None);
         }
-        Ok(Vec::new())
+        let values = plugin_registry::read_values(&query)?;
+        Ok(values.into_iter().next().map(|(_, val)| val))
+    }
+
+    fn enum_registry(
+        &mut self,
+        hive: RegistryHive,
+        path: &str,
+        values: &[String],
+        wow64: RegistryWow64,
+    ) -> io::Result<Vec<RegistrySubkey>> {
+        self.reads += 1;
+        self.budget()?;
+        let refs: Vec<&str> = values.iter().map(String::as_str).collect();
+        let Some(query) = self.match_registry_hint(hive, path, &refs, wow64, true) else {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "registry subkey enumeration is not declared and approved",
+            ));
+        };
+        if self.mock {
+            return Ok(Vec::new());
+        }
+        plugin_registry::enum_subkeys(&query)
+    }
+
+    fn storage_get(&mut self, key: &str) -> Option<serde_json::Value> {
+        self.storage.get(key).cloned()
+    }
+
+    fn storage_keys(&mut self) -> Vec<String> {
+        self.storage.keys()
     }
 
     fn metadata_error(&mut self, path: &str, message: &str) {
@@ -795,7 +1017,8 @@ impl Host for Scanner<'_> {
             .unwrap_or_default();
         self.result.errors.push(SourceError {
             plugin_id: self.id.into(),
-            source: self.source,
+            provider_id: self.provider.id.clone(),
+            provider_label: self.provider.label.clone(),
             message: format!("{message}: {}", file.chars().take(96).collect::<String>()),
         });
     }
@@ -826,7 +1049,8 @@ impl Host for Scanner<'_> {
         {
             self.result.pending_paths.push(PendingPath {
                 plugin_id: self.id.into(),
-                source: self.source,
+                provider_id: self.provider.id.clone(),
+                provider_label: self.provider.label.clone(),
                 path,
             });
         }
@@ -835,16 +1059,10 @@ impl Host for Scanner<'_> {
 
     fn read_text(&mut self, path: &str) -> io::Result<Option<String>> {
         let path = self.allowed(path)?;
-        let extensions = match self.source {
-            Source::Steam => &["vdf", "acf"][..],
-            Source::Epic => &["item"],
-            Source::Ea => &["xml"],
-            Source::Ubisoft | Source::CustomDir => &[],
-        };
         if !path
             .extension()
             .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| extensions.contains(&ext))
+            .is_some_and(|ext| self.allowed_extensions.contains(&ext.to_ascii_lowercase()))
         {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -922,13 +1140,7 @@ impl Host for Scanner<'_> {
             .next()
             .unwrap_or(&normalized)
             .to_owned();
-        let source = match self.source {
-            Source::Steam => GameSource::Steam,
-            Source::Epic => GameSource::Epic,
-            Source::Ea => GameSource::Ea,
-            Source::Ubisoft => GameSource::Ubisoft,
-            Source::CustomDir => GameSource::CustomDir,
-        };
+        let source = GameSource::plugin(self.id, &self.provider.id, &self.provider.label);
         let display_name = title
             .chars()
             .filter(|ch| !ch.is_control())
@@ -962,52 +1174,168 @@ fn display_path(path: &Path) -> String {
 mod tests {
     use super::*;
 
+    fn provider(id: &str, label: &str) -> ProviderSpec {
+        ProviderSpec {
+            id: id.into(),
+            label: label.into(),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn expired_source_budget_leaves_other_sources_available() {
         let generation = AtomicU64::new(0);
         let settings = Settings::default();
-        let mut epic =
-            Scanner::new("scanner", Source::Epic, &settings, true, &generation, 0).unwrap();
-        epic.deadline = Instant::now();
-        assert_eq!(epic.roots().unwrap_err().kind(), io::ErrorKind::TimedOut);
+        let mut first = Scanner::new(
+            "scanner",
+            provider("gog", "GOG Galaxy"),
+            &settings,
+            PluginStorage::default(),
+            true,
+            &generation,
+            0,
+        )
+        .unwrap();
+        first.deadline = Instant::now();
+        assert_eq!(first.roots().unwrap_err().kind(), io::ErrorKind::TimedOut);
 
-        let mut ea = Scanner::new("scanner", Source::Ea, &settings, true, &generation, 0).unwrap();
-        assert!(ea.roots().unwrap().is_empty());
+        let mut second = Scanner::new(
+            "scanner",
+            provider("itch", "itch.io"),
+            &settings,
+            PluginStorage::default(),
+            true,
+            &generation,
+            0,
+        )
+        .unwrap();
+        assert!(second.roots().unwrap().is_empty());
+    }
+
+    #[test]
+    fn scanner_rejects_undeclared_registry_queries_and_allows_approved_ones() {
+        let generation = AtomicU64::new(0);
+        let hint = RegistryHint {
+            hive: RegistryHive::Hklm,
+            path: r"SOFTWARE\WOW6432Node\GOG.com\Games".into(),
+            values: vec!["path".into(), "exe".into()],
+            wow64: RegistryWow64::View32,
+            enumerate_subkeys: true,
+        };
+        let spec = ProviderSpec {
+            id: "gog".into(),
+            label: "GOG Galaxy".into(),
+            registry_enum_hints: vec![hint.clone()],
+            ..Default::default()
+        };
+        let settings = Settings {
+            approved_registry_hints: vec![hint.canonical_key()],
+            ..Default::default()
+        };
+        let mut scanner = Scanner::new(
+            "community-gog",
+            spec,
+            &settings,
+            PluginStorage::default(),
+            true,
+            &generation,
+            0,
+        )
+        .unwrap();
+
+        // Approved enum query succeeds in mock mode (returns empty list).
+        assert!(
+            scanner
+                .enum_registry(
+                    RegistryHive::Hklm,
+                    r"SOFTWARE\WOW6432Node\GOG.com\Games",
+                    &["path".into()],
+                    RegistryWow64::View32,
+                )
+                .unwrap()
+                .is_empty()
+        );
+        // Undeclared value name is rejected.
+        assert_eq!(
+            scanner
+                .enum_registry(
+                    RegistryHive::Hklm,
+                    r"SOFTWARE\WOW6432Node\GOG.com\Games",
+                    &["secretToken".into()],
+                    RegistryWow64::View32,
+                )
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        // Undeclared path is rejected.
+        assert_eq!(
+            scanner
+                .read_registry(
+                    RegistryHive::Hkcu,
+                    r"Software\Valve\Steam",
+                    "SteamPath",
+                    RegistryWow64::Default,
+                )
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
     }
 
     #[test]
     fn uninstall_removes_signed_plugin_files_and_settings() {
         let dir = tempfile::tempdir().unwrap();
-        let registry = Registry::new(true, Some(dir.path().to_path_buf()));
-        let plugin_dir = dir
-            .path()
-            .join("plugins")
-            .join("installed")
-            .join("game-library-scanner")
-            .join("1.0.0");
-        fs::create_dir_all(&plugin_dir).unwrap();
-        fs::write(
-            plugin_dir.join("manifest.toml"),
-            b"id = 'game-library-scanner'",
-        )
-        .unwrap();
+        let root = dir.path().join("plugins");
+        let installed = root.join("installed").join("sample-plugin").join("1.0.0");
+        fs::create_dir_all(&installed).unwrap();
+        fs::write(installed.join("plugin.lua"), "return function() end").unwrap();
         let settings = Settings {
-            enabled: true,
             version: Some("1.0.0".into()),
-            approved_permissions: vec![PERMISSION.into()],
+            enabled: true,
             ..Settings::default()
         };
-        write_settings(
-            &dir.path().join("plugins"),
-            "game-library-scanner",
-            settings,
-        )
-        .unwrap();
+        write_settings(&root, "sample-plugin", settings).unwrap();
+        let registry = Registry::new(true, Some(dir.path().to_path_buf()));
+        let mut storage = PluginStorage::default();
+        storage
+            .set("key".into(), serde_json::json!("value"))
+            .unwrap();
+        registry.save_storage("sample-plugin", &storage).unwrap();
+        assert!(storage_path(&root, "sample-plugin").unwrap().exists());
 
-        registry.uninstall("game-library-scanner").unwrap();
-        assert!(!plugin_dir.parent().unwrap().exists());
-        let after = registry.settings("game-library-scanner").unwrap();
-        assert!(!after.enabled);
-        assert!(after.version.is_none());
+        registry.uninstall("sample-plugin").unwrap();
+        assert!(!root.join("installed").join("sample-plugin").exists());
+        assert!(!state_path(&root, "sample-plugin").unwrap().exists());
+        assert!(!storage_path(&root, "sample-plugin").unwrap().exists());
+        assert!(
+            registry
+                .settings("sample-plugin")
+                .unwrap()
+                .version
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn legacy_settings_toml_with_removed_scan_fields_still_deserializes() {
+        let legacy = r#"
+revision = 3
+enabled = true
+version = "1.0.0"
+approved_permissions = ["game_discovery_read"]
+scan_on_open = true
+
+[sources]
+steam = true
+
+[[custom_directories]]
+path = "D:\\Games"
+enabled = true
+"#;
+        let parsed: Settings = toml::from_str(legacy).unwrap();
+        assert_eq!(parsed.revision, 3);
+        assert!(parsed.enabled);
+        assert_eq!(parsed.version.as_deref(), Some("1.0.0"));
     }
 }

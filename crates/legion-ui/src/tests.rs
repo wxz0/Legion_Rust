@@ -588,12 +588,13 @@ fn discovery_plugin_slot_lives_in_game_scheduler_and_hides_when_disabled() {
     let device = window.global::<Device>();
     device.set_connected(true);
     device.set_installed_plugins(crate::bindings::model([crate::InstalledPluginRow {
-        id: "game-library-scanner".into(),
-        name: "游戏库扫描".into(),
-        version: "1.0.0".into(),
+        id: "community-game-finder".into(),
+        name: "社区游戏发现".into(),
+        version: "1.2.0".into(),
         kind: "game_discovery".into(),
-        trust: "官方签名".into(),
+        trust: "社区审核签名".into(),
         permissions: "权限：只读访问已允许的游戏库".into(),
+        consent_summary: "权限：只读访问已允许的游戏库".into(),
         slot_hint: "自动化调度 → 游戏自动调度（扫描并保存）".into(),
         enabled: true,
         has_action: true,
@@ -601,17 +602,12 @@ fn discovery_plugin_slot_lives_in_game_scheduler_and_hides_when_disabled() {
         sidebar_view_id: "".into(),
         error: "".into(),
     }]));
-    device.set_official_scanner_version("1.0.0".into());
-    device.set_official_scanner_enabled(true);
-    device.set_library_version("1.0.0".into());
-    device.set_library_enabled(true);
-    device.set_library_slot_active(true);
 
     let find = |label| ElementHandle::find_by_accessible_label(&window, label).next();
 
     // PluginsPage manages lifecycle (enable/jump/uninstall), not scanner source controls.
     device.set_page(Page::Plugins);
-    assert!(find("启用游戏库扫描").is_some());
+    assert!(find("启用社区游戏发现").is_some());
     assert!(find("前往游戏调度").is_some());
     assert!(find("卸载").is_some());
     assert!(find("添加目录").is_none());
@@ -636,9 +632,25 @@ fn discovery_plugin_slot_lives_in_game_scheduler_and_hides_when_disabled() {
     find("确认卸载")
         .unwrap()
         .mock_single_click(PointerEventButton::Left);
-    assert_eq!(uninstalled.borrow().as_str(), "game-library-scanner");
+    assert_eq!(uninstalled.borrow().as_str(), "community-game-finder");
 
-    // GameSchedulerPage shows the discovery slot when enabled, and hides it when disabled.
+    // GameSchedulerPage retains only scan trigger + host-owned pending-directory approval queue.
+    let approved = Rc::new(RefCell::new(Vec::<(String, String, String, bool)>::new()));
+    let captured_path = approved.clone();
+    device.on_library_path(move |plugin, source, path, ok| {
+        captured_path.borrow_mut().push((
+            plugin.to_string(),
+            source.to_string(),
+            path.to_string(),
+            ok,
+        ));
+    });
+    device.set_library_pending(crate::bindings::model([crate::LibraryPath {
+        plugin: "community-game-finder".into(),
+        source: "gog".into(),
+        label: "community-game-finder · GOG Galaxy".into(),
+        path: r"D:\Games\GOG".into(),
+    }]));
     let mut live = device.get_game_live();
     live.supported = true;
     device.set_game_live(live);
@@ -648,15 +660,24 @@ fn discovery_plugin_slot_lives_in_game_scheduler_and_hides_when_disabled() {
     device.set_page(Page::Automation);
 
     assert!(find("扫描并保存").is_some());
-    find("扫描来源设置")
+    assert!(find("官方扫描器").is_none());
+    assert!(find("扫描来源设置").is_none());
+    find("授权此目录")
         .unwrap()
         .mock_single_click(PointerEventButton::Left);
-    assert!(find("添加目录").is_some());
+    assert_eq!(
+        approved.borrow().as_slice(),
+        [(
+            "community-game-finder".to_string(),
+            "gog".to_string(),
+            r"D:\Games\GOG".to_string(),
+            true
+        )]
+    );
 
-    device.set_library_slot_active(false);
+    device.set_library_pending(crate::bindings::model([]));
     assert!(find("扫描并保存").is_some());
-    assert!(find("扫描来源设置").is_none());
-    assert!(find("添加目录").is_none());
+    assert!(find("授权此目录").is_none());
 }
 
 #[test]
@@ -1196,6 +1217,7 @@ fn plugin_ui_sidebar_and_page_slots_appear_dispatch_and_fallback_when_disabled()
                         label: "一键安静".into(),
                         description: None,
                         danger: false,
+                        confirm_text: None,
                         enabled: true,
                     },
                     UiControl::Text {
@@ -1217,6 +1239,7 @@ fn plugin_ui_sidebar_and_page_slots_appear_dispatch_and_fallback_when_disabled()
                     label: "首页快捷按钮".into(),
                     description: None,
                     danger: false,
+                    confirm_text: None,
                     enabled: true,
                 }],
             },
@@ -1323,4 +1346,221 @@ fn plugin_ui_sidebar_and_page_slots_appear_dispatch_and_fallback_when_disabled()
     assert_eq!(device.get_page(), Page::Dashboard);
     assert!(find("快捷控制").is_none());
     assert!(find("首页快捷按钮").is_none());
+}
+
+#[test]
+fn declarative_v3_controls_and_new_slots_bind_and_confirm_inline() {
+    use legion_common::{
+        Extensions,
+        plugin_ui::{UiBadgeTone, UiContribution, UiControl, UiDirectoryEntry, UiSlot},
+    };
+
+    i_slint_backend_testing::init_no_event_loop();
+    let window = AppWindow::new().unwrap();
+    window.window().set_size(PhysicalSize::new(1120, 2600));
+    window.show().unwrap();
+    let device = window.global::<Device>();
+    let state = Rc::new(RefCell::new(ViewState::default()));
+
+    let button_event = Rc::new(RefCell::new(None::<(String, String, String)>));
+    let dir_remove_event = Rc::new(RefCell::new(None::<(String, String, String, String)>));
+    let captured_btn = button_event.clone();
+    device.on_plugin_ui_button(move |plugin_id, view_id, control_id| {
+        *captured_btn.borrow_mut() = Some((plugin_id.into(), view_id.into(), control_id.into()));
+    });
+    let captured_dir = dir_remove_event.clone();
+    device.on_plugin_ui_directory_remove(move |plugin_id, view_id, control_id, path| {
+        *captured_dir.borrow_mut() = Some((
+            plugin_id.into(),
+            view_id.into(),
+            control_id.into(),
+            path.into(),
+        ));
+    });
+
+    let mut snapshot: legion_common::Snapshot =
+        serde_json::from_str(r#"{"mock":true,"performance_modes":[]}"#).unwrap();
+    snapshot.active_plugins = vec!["custom-scanner".into()];
+    snapshot.extensions = Some(Extensions {
+        game_scheduler: Some(Default::default()),
+        plugin_ui: vec![
+            UiContribution {
+                plugin_id: "custom-scanner".into(),
+                id: "discovery-settings".into(),
+                slot: UiSlot::GameSchedulerDiscovery,
+                title: "自定义扫描配置".into(),
+                summary: Some("声明式目录与过滤配置".into()),
+                icon: Some("game".into()),
+                controls: vec![
+                    UiControl::Input {
+                        id: "filter".into(),
+                        label: "过滤规则".into(),
+                        description: None,
+                        placeholder: Some("输入关键字".into()),
+                        value: "rpg".into(),
+                        max_len: 64,
+                        enabled: true,
+                    },
+                    UiControl::Progress {
+                        id: "progress".into(),
+                        label: "索引进度".into(),
+                        detail: Some("75%".into()),
+                        value: 75,
+                        tone: UiBadgeTone::Accent,
+                    },
+                    UiControl::DirectoryList {
+                        id: "dirs".into(),
+                        label: "游戏目录".into(),
+                        description: None,
+                        items: vec![UiDirectoryEntry {
+                            path: r"D:\Games\GOG".into(),
+                            enabled: true,
+                        }],
+                        enabled: true,
+                    },
+                    UiControl::Button {
+                        id: "reset".into(),
+                        label: "重置配置".into(),
+                        description: Some("清除自定义设置".into()),
+                        danger: true,
+                        confirm_text: Some("确定要重置全部设置吗？".into()),
+                        enabled: true,
+                    },
+                ],
+            },
+            UiContribution {
+                plugin_id: "custom-scanner".into(),
+                id: "auto-card".into(),
+                slot: UiSlot::Automation,
+                title: "自动化扩展卡".into(),
+                summary: None,
+                icon: None,
+                controls: vec![UiControl::Badge {
+                    id: "state".into(),
+                    label: "已就绪".into(),
+                    tone: UiBadgeTone::Positive,
+                }],
+            },
+        ],
+        ..Default::default()
+    });
+    state.borrow_mut().update(&window, snapshot);
+    device.set_game_loaded(true);
+
+    assert_eq!(device.get_slot_game_discovery_sections().row_count(), 1);
+    assert_eq!(device.get_slot_automation_sections().row_count(), 1);
+    let discovery_section = device
+        .get_slot_game_discovery_sections()
+        .row_data(0)
+        .unwrap();
+    assert_eq!(discovery_section.controls.row_count(), 4);
+    assert_eq!(
+        discovery_section.controls.row_data(0).unwrap().placeholder,
+        "输入关键字"
+    );
+    assert_eq!(
+        discovery_section.controls.row_data(1).unwrap().int_value,
+        75
+    );
+    assert_eq!(
+        discovery_section
+            .controls
+            .row_data(2)
+            .unwrap()
+            .directories
+            .row_count(),
+        1
+    );
+    assert_eq!(
+        discovery_section.controls.row_data(3).unwrap().confirm_text,
+        "确定要重置全部设置吗？"
+    );
+
+    // Discovery slot sections default to collapsed and expand on demand.
+    device.set_page(Page::Automation);
+    device.set_game_tab(true);
+    let find = |label: &str| {
+        ElementHandle::find_by_accessible_label(&window, label)
+            .find(|el| el.size().width > 0.0 && el.size().height > 0.0)
+    };
+    assert!(find("重置配置").is_none());
+    find("展开")
+        .unwrap()
+        .mock_single_click(PointerEventButton::Left);
+
+    // Inline two-step confirmation for buttons with confirm_text.
+    find("重置配置")
+        .unwrap()
+        .mock_single_click(PointerEventButton::Left);
+    assert!(button_event.borrow().is_none());
+    find("确认执行")
+        .unwrap()
+        .mock_single_click(PointerEventButton::Left);
+    assert_eq!(
+        *button_event.borrow(),
+        Some((
+            "custom-scanner".into(),
+            "discovery-settings".into(),
+            "reset".into()
+        ))
+    );
+    find("移除")
+        .unwrap()
+        .mock_single_click(PointerEventButton::Left);
+    assert_eq!(
+        *dir_remove_event.borrow(),
+        Some((
+            "custom-scanner".into(),
+            "discovery-settings".into(),
+            "dirs".into(),
+            r"D:\Games\GOG".into(),
+        ))
+    );
+    find("收起")
+        .unwrap()
+        .mock_single_click(PointerEventButton::Left);
+    assert!(find("重置配置").is_none());
+}
+
+#[test]
+fn dashboard_shows_gpu_oc_badge_instead_of_conservation() {
+    i_slint_backend_testing::init_no_event_loop();
+    let window = AppWindow::new().unwrap();
+    window.window().set_size(PhysicalSize::new(900, 620));
+    window.show().unwrap();
+
+    let mut state = ViewState::default();
+    let mut snapshot = MockHardware::default().snapshot();
+    snapshot.battery_conservation = Some(true);
+    let gpu = snapshot.advanced.gpu_oc.as_mut().unwrap();
+    gpu.supported = true;
+    gpu.asleep = false;
+    gpu.paused = false;
+    gpu.enabled = true;
+    gpu.record_offsets([100, 200]);
+    state.update(&window, snapshot.clone());
+    let has = |label: &str| {
+        ElementHandle::find_by_accessible_label(&window, label)
+            .any(|el| el.size().width > 0.0 && el.size().height > 0.0)
+    };
+    assert!(!has("电池养护开启"));
+    assert!(!has("电池养护关闭"));
+    assert!(has("GPU 超频开启"));
+
+    let gpu = snapshot.advanced.gpu_oc.as_mut().unwrap();
+    gpu.enabled = false;
+    gpu.record_offsets([0, 0]);
+    state.update(&window, snapshot.clone());
+    assert!(has("GPU 超频关闭"));
+
+    let gpu = snapshot.advanced.gpu_oc.as_mut().unwrap();
+    gpu.paused = true;
+    state.update(&window, snapshot.clone());
+    assert!(has("GPU 超频已暂停"));
+
+    let gpu = snapshot.advanced.gpu_oc.as_mut().unwrap();
+    gpu.paused = false;
+    gpu.asleep = true;
+    state.update(&window, snapshot);
+    assert!(has("GPU 超频休眠"));
 }

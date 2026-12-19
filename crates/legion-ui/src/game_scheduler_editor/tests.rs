@@ -95,7 +95,11 @@ fn scanning_saves_both_sources_and_preserves_existing_match_policies() {
     saved.profiles[0].enabled = false;
     let report = ScanResult {
         candidates: vec![
-            candidate("Steam Game", r"C:\Games\A.exe", GameSource::Steam),
+            candidate(
+                "Steam Game",
+                r"C:\Games\A.exe",
+                GameSource::plugin("scanner", "steam", "Steam"),
+            ),
             candidate("Duplicate", "c:/games/A.EXE", GameSource::GameConfigStore),
             candidate(
                 "Windows Game",
@@ -140,7 +144,7 @@ fn scanning_stays_under_the_serialized_config_limit() {
                 candidate(
                     &name,
                     &format!(r"D:\{directory}\Game-{i}.exe"),
-                    GameSource::Steam,
+                    GameSource::plugin("scanner", "steam", "Steam"),
                 )
             })
             .collect(),
@@ -274,7 +278,7 @@ fn first_scan_and_rescan_of_thirteen_games_keep_the_profile_editor_and_draft_sta
                 candidate(
                     &format!("Game {i}"),
                     &format!(r"D:\Games\Example{i}\Example{i}.exe"),
-                    GameSource::Steam,
+                    GameSource::plugin("scanner", "steam", "Steam"),
                 )
             })
             .collect(),
@@ -287,9 +291,15 @@ fn first_scan_and_rescan_of_thirteen_games_keep_the_profile_editor_and_draft_sta
                 && device.get_game_browsable()
                 && !device.get_game_editable()
         );
-        let Some(Request::Discover { base, draft }) = requests.borrow_mut().pop() else {
+        let Some(Request::Discover {
+            base,
+            draft,
+            clear_ignored,
+        }) = requests.borrow_mut().pop()
+        else {
             panic!("expected a scan request");
         };
+        assert!(!clear_ignored);
         let mut saved = base.config;
         let first_added = saved.profiles.len();
         let merge_started = std::time::Instant::now();
@@ -305,6 +315,8 @@ fn first_scan_and_rescan_of_thirteen_games_keep_the_profile_editor_and_draft_sta
                 report: report.clone(),
                 added,
                 skipped: 0,
+                ignored_skipped: 0,
+                cleared_ignored: false,
                 current: Box::new((
                     Versioned {
                         revision,
@@ -381,17 +393,25 @@ fn scanned_game_can_be_edited_with_the_plugin_disabled_and_draft_intact() {
         })),
     );
     device.set_mock(false);
-    device.set_library_enabled(true);
-    device.set_library_slot_active(true);
     state.borrow_mut().game_editor.accept(fixture());
     device.invoke_game_action(GameAction::Create);
     device.invoke_game_action(GameAction::Discover);
-    let Some(Request::Discover { base, draft }) = requests.borrow_mut().pop() else {
+    let Some(Request::Discover {
+        base,
+        draft,
+        clear_ignored,
+    }) = requests.borrow_mut().pop()
+    else {
         panic!("expected a background scan request");
     };
+    assert!(!clear_ignored);
     let path = r"D:\Steam\Hunt Showdown\bin\win_x64\HuntGame.exe";
     let report = ScanResult {
-        candidates: vec![candidate("Hunt: Showdown 1896", path, GameSource::Steam)],
+        candidates: vec![candidate(
+            "Hunt: Showdown 1896",
+            path,
+            GameSource::plugin("scanner", "steam", "Steam"),
+        )],
         ..Default::default()
     };
     let mut saved = base.config.clone();
@@ -404,6 +424,8 @@ fn scanned_game_can_be_edited_with_the_plugin_disabled_and_draft_intact() {
             report,
             added: 1,
             skipped: 0,
+            ignored_skipped: 0,
+            cleared_ignored: false,
             current: Box::new((
                 Versioned {
                     revision: 8,
@@ -416,8 +438,6 @@ fn scanned_game_can_be_edited_with_the_plugin_disabled_and_draft_intact() {
             )),
         }),
     );
-    device.set_library_enabled(false);
-    device.set_library_slot_active(false);
     device.invoke_game_select(2);
     assert_eq!(device.get_game_profiles().row_count(), 3);
     assert_eq!(device.get_game_profile().executable, path);
@@ -582,7 +602,7 @@ fn removing_a_saved_game_excludes_it_from_manual_scans_even_before_apply() {
         candidates: vec![candidate(
             "Removed game",
             "d:/GAMES/Removed.EXE",
-            GameSource::Steam,
+            GameSource::plugin("scanner", "steam", "Steam"),
         )],
         ..Default::default()
     };
@@ -810,4 +830,93 @@ fn game_editor_mock_ipc() {
     device.invoke_game_action(GameAction::Preview);
     flush();
     assert!(!device.get_game_error());
+}
+
+#[test]
+fn discover_restore_clears_ignored_list_and_recovers_removed_games() {
+    let window = window();
+    let device = window.global::<Device>();
+    let state = Rc::new(RefCell::new(ViewState::default()));
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    let queue = requests.clone();
+    bind(&window, &state, move |request| {
+        queue.borrow_mut().push(request);
+        true
+    });
+    let live = GameSchedulerStatus {
+        config_revision: 10,
+        ..Default::default()
+    };
+    state
+        .borrow_mut()
+        .update(&window, snapshot(Some(live.clone())));
+
+    let mut initial = fixture();
+    initial.revision = 10;
+    initial.config.profiles.clear();
+    initial
+        .config
+        .ignored_discoveries
+        .push(GameMatchTarget::FullPath(r"D:\Games\Restored.exe".into()));
+    state.borrow_mut().game_editor.accept(initial);
+    state.borrow_mut().game_editor.render(&device, None);
+    assert_eq!(device.get_game_profiles().row_count(), 0);
+    assert_eq!(device.get_game_ignored_count(), 1);
+
+    // User also has an unsaved edit when triggering restore-scan.
+    device.invoke_game_option(GameOption::Delay, 12);
+    assert!(device.get_game_dirty());
+
+    device.invoke_game_action(GameAction::DiscoverRestore);
+    let Some(Request::Discover {
+        base,
+        mut draft,
+        clear_ignored,
+    }) = requests.borrow_mut().pop()
+    else {
+        panic!("expected a restore discovery request");
+    };
+    assert!(clear_ignored);
+
+    let report = ScanResult {
+        candidates: vec![candidate(
+            "Restored Game",
+            r"D:\Games\Restored.exe",
+            GameSource::plugin("scanner", "steam", "Steam"),
+        )],
+        ..Default::default()
+    };
+    let mut saved = base.config.clone();
+    saved.ignored_discoveries.clear();
+    draft.ignored_discoveries.clear();
+    assert_eq!(merge_scan(&mut saved, &draft, &report), 0);
+    assert_eq!(saved.profiles.len(), 1);
+
+    state.borrow_mut().game_editor.finish(
+        &device,
+        None,
+        Ok(Response::Discover {
+            report,
+            added: 1,
+            skipped: 0,
+            ignored_skipped: 0,
+            cleared_ignored: true,
+            current: Box::new((
+                Versioned {
+                    revision: 11,
+                    config: saved,
+                },
+                Box::new(snapshot(Some(GameSchedulerStatus {
+                    config_revision: 11,
+                    ..live
+                }))),
+            )),
+        }),
+    );
+
+    assert!(!device.get_game_stale());
+    assert_eq!(device.get_game_ignored_count(), 0);
+    assert_eq!(device.get_game_profiles().row_count(), 1);
+    assert_eq!(device.get_game_policy().delay, 12);
+    assert!(device.get_game_scan_message().contains("已恢复忽略列表"));
 }

@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 pub const MAX_VIEWS_PER_PLUGIN: usize = 4;
 pub const MAX_CONTROLS_PER_VIEW: usize = 16;
 pub const MAX_SELECT_OPTIONS: usize = 12;
+pub const MAX_DIRECTORIES_PER_CONTROL: usize = 32;
+pub const MAX_INPUT_LEN: usize = 256;
 pub const MAX_ID_LEN: usize = 48;
 pub const MAX_LABEL_LEN: usize = 64;
 pub const MAX_TEXT_LEN: usize = 256;
@@ -16,6 +18,7 @@ pub enum UiSlot {
     Gpu,
     Battery,
     Keyboard,
+    Automation,
     #[serde(rename = "game_scheduler.discovery")]
     GameSchedulerDiscovery,
 }
@@ -29,6 +32,7 @@ impl UiSlot {
             Self::Gpu => "gpu",
             Self::Battery => "battery",
             Self::Keyboard => "keyboard",
+            Self::Automation => "automation",
             Self::GameSchedulerDiscovery => "game_scheduler.discovery",
         }
     }
@@ -41,6 +45,7 @@ impl UiSlot {
             "gpu" => Some(Self::Gpu),
             "battery" => Some(Self::Battery),
             "keyboard" => Some(Self::Keyboard),
+            "automation" => Some(Self::Automation),
             "game_scheduler.discovery" => Some(Self::GameSchedulerDiscovery),
             _ => None,
         }
@@ -82,6 +87,13 @@ impl UiBadgeTone {
 pub struct UiOption {
     pub value: String,
     pub label: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct UiDirectoryEntry {
+    pub path: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -128,6 +140,41 @@ pub enum UiControl {
         description: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         danger: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirm_text: Option<String>,
+        #[serde(default = "default_true")]
+        enabled: bool,
+    },
+    Input {
+        id: String,
+        label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        placeholder: Option<String>,
+        #[serde(default)]
+        value: String,
+        #[serde(default = "default_input_max_len")]
+        max_len: u16,
+        #[serde(default = "default_true")]
+        enabled: bool,
+    },
+    Progress {
+        id: String,
+        label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+        value: u8,
+        #[serde(default)]
+        tone: UiBadgeTone,
+    },
+    DirectoryList {
+        id: String,
+        label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        #[serde(default)]
+        items: Vec<UiDirectoryEntry>,
         #[serde(default = "default_true")]
         enabled: bool,
     },
@@ -152,6 +199,9 @@ impl UiControl {
             | Self::Select { id, .. }
             | Self::Slider { id, .. }
             | Self::Button { id, .. }
+            | Self::Input { id, .. }
+            | Self::Progress { id, .. }
+            | Self::DirectoryList { id, .. }
             | Self::Text { id, .. }
             | Self::Badge { id, .. } => id,
         }
@@ -165,6 +215,9 @@ pub enum UiActionValue {
     Bool(bool),
     String(String),
     Int(i32),
+    DirectoryAdd(String),
+    DirectoryRemove(String),
+    DirectoryToggle { path: String, enabled: bool },
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -243,9 +296,6 @@ pub fn validate_contribution(contribution: &UiContribution) -> Result<(), &'stat
         match control {
             UiControl::Toggle {
                 label, description, ..
-            }
-            | UiControl::Button {
-                label, description, ..
             } => {
                 if !valid_label(label) {
                     return Err("invalid control label");
@@ -254,6 +304,102 @@ pub fn validate_contribution(contribution: &UiContribution) -> Result<(), &'stat
                     && !valid_text(description)
                 {
                     return Err("invalid control description");
+                }
+            }
+            UiControl::Button {
+                label,
+                description,
+                confirm_text,
+                ..
+            } => {
+                if !valid_label(label) {
+                    return Err("invalid control label");
+                }
+                if let Some(description) = description
+                    && !valid_text(description)
+                {
+                    return Err("invalid control description");
+                }
+                if let Some(confirm_text) = confirm_text
+                    && (confirm_text.trim().is_empty() || !valid_text(confirm_text))
+                {
+                    return Err("invalid button confirm text");
+                }
+            }
+            UiControl::Input {
+                label,
+                description,
+                placeholder,
+                value,
+                max_len,
+                ..
+            } => {
+                if !valid_label(label) {
+                    return Err("invalid input label");
+                }
+                if let Some(description) = description
+                    && !valid_text(description)
+                {
+                    return Err("invalid input description");
+                }
+                if let Some(placeholder) = placeholder
+                    && !valid_label(placeholder)
+                {
+                    return Err("invalid input placeholder");
+                }
+                let max_len = usize::from(*max_len);
+                if max_len == 0 || max_len > MAX_INPUT_LEN {
+                    return Err("invalid input max_len");
+                }
+                if value.chars().count() > max_len || value.chars().any(char::is_control) {
+                    return Err("invalid input value");
+                }
+            }
+            UiControl::Progress {
+                label,
+                detail,
+                value,
+                ..
+            } => {
+                if !valid_label(label) {
+                    return Err("invalid progress label");
+                }
+                if let Some(detail) = detail
+                    && !valid_text(detail)
+                {
+                    return Err("invalid progress detail");
+                }
+                if *value > 100 {
+                    return Err("invalid progress value");
+                }
+            }
+            UiControl::DirectoryList {
+                label,
+                description,
+                items,
+                ..
+            } => {
+                if !valid_label(label) {
+                    return Err("invalid directory list label");
+                }
+                if let Some(description) = description
+                    && !valid_text(description)
+                {
+                    return Err("invalid directory list description");
+                }
+                if items.len() > MAX_DIRECTORIES_PER_CONTROL {
+                    return Err("too many directories");
+                }
+                let mut seen_paths = std::collections::BTreeSet::new();
+                for item in items {
+                    let trimmed = item.path.trim();
+                    if trimmed.is_empty()
+                        || trimmed.len() > 1024
+                        || trimmed.chars().any(char::is_control)
+                        || !seen_paths.insert(trimmed.replace('/', "\\").to_lowercase())
+                    {
+                        return Err("invalid or duplicate directory entry");
+                    }
                 }
             }
             UiControl::Select {
@@ -344,6 +490,10 @@ const fn default_step() -> i32 {
     1
 }
 
+const fn default_input_max_len() -> u16 {
+    128
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -403,6 +553,33 @@ mod tests {
                     label: "立即切换安静".into(),
                     description: None,
                     danger: false,
+                    confirm_text: Some("确认切换至安静模式？".into()),
+                    enabled: true,
+                },
+                UiControl::Input {
+                    id: "filter".into(),
+                    label: "过滤关键字".into(),
+                    description: Some("按名称过滤".into()),
+                    placeholder: Some("输入关键词".into()),
+                    value: "demo".into(),
+                    max_len: 64,
+                    enabled: true,
+                },
+                UiControl::Progress {
+                    id: "scan-progress".into(),
+                    label: "扫描进度".into(),
+                    detail: Some("正在索引 65%".into()),
+                    value: 65,
+                    tone: UiBadgeTone::Accent,
+                },
+                UiControl::DirectoryList {
+                    id: "dirs".into(),
+                    label: "额外目录".into(),
+                    description: Some("选择自定义扫描目录".into()),
+                    items: vec![UiDirectoryEntry {
+                        path: r"D:\Games".into(),
+                        enabled: true,
+                    }],
                     enabled: true,
                 },
                 UiControl::Text {
@@ -415,6 +592,7 @@ mod tests {
         validate_contribution(&view).unwrap();
         assert_eq!(UiSlot::parse("sidebar"), Some(UiSlot::Sidebar));
         assert_eq!(UiSlot::parse("dashboard"), Some(UiSlot::Dashboard));
+        assert_eq!(UiSlot::parse("automation"), Some(UiSlot::Automation));
         assert_eq!(
             UiSlot::parse("game_scheduler.discovery"),
             Some(UiSlot::GameSchedulerDiscovery)

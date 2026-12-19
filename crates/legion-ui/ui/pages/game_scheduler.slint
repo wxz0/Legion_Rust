@@ -1,8 +1,9 @@
 import { ComboBox, LineEdit, SpinBox } from "std-widgets.slint";
 import { OverlaySettingsPage } from "overlay_settings.slint";
-import { Device, GameOption, GameAction, GameText, ReleaseAction } from "../model.slint";
+import { Device, GameOption, GameAction, GameText } from "../model.slint";
 import { Theme } from "../theme/tokens.slint";
-import { Action, Badge, Detail, Heading, Panel, ToggleRow, ToggleSwitch } from "../components/controls.slint";
+import { Action, Badge, Detail, Heading, Panel, ToggleSwitch } from "../components/controls.slint";
+import { PluginSlotHost } from "../components/plugin_ui.slint";
 
 component SwitchRow inherits HorizontalLayout {
     in property <string> label;
@@ -239,32 +240,13 @@ component GlobalPolicyCard inherits Panel {
     }
 }
 
-component DiscoveryPluginSlot inherits Rectangle {
-    property <bool> expanded: false;
+component DiscoveryHostFeedback inherits Rectangle {
     background: Theme.window;
     border-radius: Theme.control-radius;
     border-width: 1px;
     border-color: Theme.border;
     VerticalLayout {
         padding: 12px; spacing: 8px;
-        HorizontalLayout {
-            spacing: 8px;
-            Text {
-                text: (Device.library-target == "game-library-scanner" ? "游戏库扫描" : Device.library-target) + (Device.library-version != "" ? " · " + Device.library-version : "");
-                color: Theme.primary; font-size: Theme.font-detail; font-weight: 650;
-                vertical-alignment: center; horizontal-stretch: 1;
-            }
-            Badge { label: "插件扩展"; tint: Theme.accent; horizontal-stretch: 0; }
-            if Device.library-target != "game-library-scanner" && Device.official-scanner-enabled: Action {
-                label: "官方扫描器"; enabled: Device.connected && !Device.registry-busy;
-                activated => { Device.library-configure("game-library-scanner"); }
-            }
-            Action {
-                label: root.expanded ? "收起来源设置" : "扫描来源设置";
-                enabled: Device.connected && !Device.registry-busy;
-                activated => { root.expanded = !root.expanded; }
-            }
-        }
         if Device.library-scan-status != "": Detail { text: Device.library-scan-status; wrap: word-wrap; }
         for row in Device.library-pending: VerticalLayout {
             spacing: 3px;
@@ -273,7 +255,7 @@ component DiscoveryPluginSlot inherits Rectangle {
             HorizontalLayout {
                 alignment: start; spacing: 8px;
                 Action {
-                    label: "授权此目录"; enabled: Device.connected && Device.library-enabled && !Device.registry-busy;
+                    label: "授权此目录"; enabled: Device.connected && !Device.registry-busy;
                     activated => { Device.library-path(row.plugin, row.source, row.path, true); }
                 }
                 Action {
@@ -283,44 +265,6 @@ component DiscoveryPluginSlot inherits Rectangle {
             }
         }
         for error in Device.library-errors: Detail { text: error; color: Theme.warning; wrap: word-wrap; }
-        if root.expanded: VerticalLayout {
-            spacing: 8px;
-            Rectangle { height: 1px; background: Theme.border; }
-            Detail { text: "扫描时从已启用的平台和已授权的目录补充游戏。"; wrap: word-wrap; }
-            ToggleRow {
-                title: "手动添加游戏时自动扫描并保存"; checked: Device.library-auto-scan;
-                enabled: Device.connected && !Device.registry-busy;
-                toggled(value) => { Device.library-auto(value); }
-            }
-            for source in Device.library-sources: ToggleRow {
-                title: source.name; checked: source.enabled;
-                enabled: Device.connected && Device.library-enabled && !Device.registry-busy;
-                toggled(value) => { Device.library-source(source.id, value); }
-            }
-            for directory in Device.library-directories: HorizontalLayout {
-                spacing: 8px;
-                Detail { text: directory.path; wrap: char-wrap; horizontal-stretch: 1; }
-                ToggleSwitch {
-                    label: "扫描"; checked: directory.enabled; enabled: Device.connected && !Device.registry-busy;
-                    toggled(value) => { Device.library-directory(directory.path, value); }
-                }
-                Action {
-                    label: "移除"; enabled: Device.connected && !Device.registry-busy;
-                    activated => { Device.library-remove-directory(directory.path); }
-                }
-            }
-            HorizontalLayout {
-                alignment: start; spacing: 8px;
-                Action {
-                    label: "添加目录"; enabled: Device.connected && !Device.registry-busy;
-                    activated => { Device.release-action(ReleaseAction.add-directory); }
-                }
-                Action {
-                    label: "重新读取"; enabled: Device.connected && !Device.registry-busy;
-                    activated => { Device.release-action(ReleaseAction.library-refresh); }
-                }
-            }
-        }
     }
 }
 
@@ -330,8 +274,8 @@ component ProfilesCard inherits Panel {
         Heading { text: "游戏清单"; }
         Detail {
             text: Device.game-policy.game-store
-                ? "后台会定期检查 Windows 游戏记录，自动添加新发现的游戏。"
-                : "Windows 自动添加已关闭，可以立即扫描或手动添加。";
+                ? "后台会定期检查 Windows 游戏记录与已启用的扫描插件，自动添加新发现的游戏。"
+                : "自动添加已关闭，可以立即扫描或手动添加。";
             wrap: word-wrap;
         }
         HorizontalLayout {
@@ -342,14 +286,29 @@ component ProfilesCard inherits Panel {
                 enabled: Device.game-editable && !Device.game-stale;
                 activated => { Device.game-action(GameAction.discover); }
             }
+            if Device.game-ignored-count > 0: Action {
+                label: "恢复忽略项并扫描 (" + Device.game-ignored-count + ")";
+                enabled: Device.game-editable && !Device.game-stale;
+                activated => { Device.game-action(GameAction.discover-restore); }
+            }
         }
-        if Device.library-slot-active: DiscoveryPluginSlot {}
+        if Device.library-scan-status != "" || Device.library-pending.length > 0 || Device.library-errors.length > 0: DiscoveryHostFeedback {}
+        if Device.slot-game-discovery-sections.length > 0: PluginSlotHost {
+            sections: Device.slot-game-discovery-sections;
+            collapsible: true;
+            default-expanded: false;
+        }
         if Device.game-scan-message != "": Detail {
             text: Device.game-scan-message;
             color: Device.game-scan-warning ? Theme.warning : Theme.muted;
             wrap: word-wrap;
         }
-        if Device.game-profiles.length == 0: Detail { text: "清单为空"; }
+        if Device.game-profiles.length == 0: Detail {
+            text: Device.game-ignored-count > 0
+                ? "清单为空（有 " + Device.game-ignored-count + " 项已忽略的扫描记录，可点击上方「恢复忽略项并扫描」重新加入）"
+                : "清单为空";
+            wrap: word-wrap;
+        }
         if Device.game-profiles.length > 0: HorizontalLayout {
             spacing: 8px;
             profile := ComboBox {

@@ -31,6 +31,7 @@ use legion_service::{
         PowerProvider,
         detection::{self, Detection},
     },
+    plugin_discovery::Registry,
 };
 use tokio::{
     sync::{broadcast, mpsc, oneshot},
@@ -39,6 +40,7 @@ use tokio::{
 };
 
 const LIBRARY_SCAN_INTERVAL: Duration = Duration::from_secs(30);
+const PLUGIN_SCAN_INTERVAL: Duration = Duration::from_secs(180);
 
 #[derive(Clone)]
 pub(super) struct SchedulerHandle(mpsc::Sender<Command>);
@@ -62,6 +64,7 @@ struct Command {
 pub(super) struct Runtime<H> {
     service: Arc<LegionService<H>>,
     settings: InteractiveGameFiles,
+    discoveries: Option<Arc<Registry>>,
     scheduler: GameScheduler<InteractiveGameFiles>,
     game_store: Arc<Mutex<GameStoreCache>>,
     catalog: Arc<[DiscoveredGame]>,
@@ -73,6 +76,8 @@ pub(super) struct Runtime<H> {
     overrides: broadcast::Receiver<ManualOverrideEvent>,
     next_poll: Option<Instant>,
     next_library_scan: Instant,
+    next_plugin_scan: Instant,
+    last_plugin_generation: Option<u64>,
     library_writes_allowed: bool,
     power_epoch: u64,
     detection_failed: bool,
@@ -83,6 +88,7 @@ impl<H: Hardware> Runtime<H> {
     pub(super) async fn initialize(
         service: Arc<LegionService<H>>,
         settings: InteractiveGameFiles,
+        discoveries: Option<Arc<Registry>>,
         mock: bool,
         mock_power: MockPower,
     ) -> io::Result<(Self, SchedulerHandle)> {
@@ -120,6 +126,7 @@ impl<H: Hardware> Runtime<H> {
             overrides: service.game_manual_overrides(),
             service,
             settings,
+            discoveries,
             scheduler,
             game_store: Arc::new(Mutex::new(GameStoreCache::default())),
             catalog: Arc::default(),
@@ -133,6 +140,8 @@ impl<H: Hardware> Runtime<H> {
             commands,
             next_poll: Some(Instant::now()),
             next_library_scan: Instant::now(),
+            next_plugin_scan: Instant::now(),
+            last_plugin_generation: None,
             library_writes_allowed,
             power_epoch: 0,
             detection_failed: false,
@@ -175,23 +184,68 @@ impl<H: Hardware> Runtime<H> {
                 () = sleep_until(self.next_library_scan), if self.monitors_library() && scans.is_empty() => {
                     self.drain_events();
                     if self.monitors_library() {
-                        self.next_library_scan = Instant::now() + LIBRARY_SCAN_INTERVAL;
+                        let now = Instant::now();
+                        self.next_library_scan = now + LIBRARY_SCAN_INTERVAL;
+                        let plugin_scan = self.discoveries.as_ref().and_then(|registry| {
+                            let generation = registry.generation();
+                            let due = now >= self.next_plugin_scan
+                                || self.last_plugin_generation != Some(generation);
+                            due.then(|| (registry.clone(), generation))
+                        });
+                        if let Some((_, generation)) = &plugin_scan {
+                            self.next_plugin_scan = now + PLUGIN_SCAN_INTERVAL;
+                            self.last_plugin_generation = Some(*generation);
+                        }
                         let store = self.game_store.clone();
                         let mock = self.mock;
                         let epoch = self.power_epoch;
-                        scans.spawn_blocking(move || (epoch, discover_library(mock, &store, true)));
+                        scans.spawn_blocking(move || {
+                            let windows = discover_library(mock, &store, true);
+                            let plugins = match plugin_scan {
+                                Some((registry, generation)) => match registry.scan(false) {
+                                    Ok(result) if registry.generation() == generation => Some(result),
+                                    Ok(_) => None,
+                                    Err(error) => {
+                                        tracing::debug!(%error, "background discovery plugin scan unavailable");
+                                        None
+                                    }
+                                },
+                                None => None,
+                            };
+                            (epoch, windows, plugins)
+                        });
                     }
                 }
                 Some(result) = scans.join_next(), if !scans.is_empty() => {
                     self.drain_events();
                     match result {
-                        Ok((epoch, Ok(games))) if epoch == self.power_epoch && self.monitors_library() => {
-                            if let Err(error) = self.save_discovered_games(&games).await {
+                        Ok((epoch, windows, plugins)) if epoch == self.power_epoch && self.monitors_library() => {
+                            let windows = match windows {
+                                Ok(games) => {
+                                    self.catalog = games.clone().into();
+                                    games
+                                }
+                                Err(error) => {
+                                    tracing::debug!(%error, "Windows game catalog unavailable");
+                                    Vec::new()
+                                }
+                            };
+                            let combined: Vec<DiscoveredGame> = match plugins {
+                                Some(plugin_scan) if !plugin_scan.candidates.is_empty() => {
+                                    detection::merge_discovery(windows, plugin_scan, MAX_FRAME)
+                                        .candidates
+                                        .into_iter()
+                                        .map(|item| item.game)
+                                        .collect()
+                                }
+                                _ => windows,
+                            };
+                            if !combined.is_empty()
+                                && let Err(error) = self.save_discovered_games(&combined).await
+                            {
                                 tracing::warn!(%error, "could not save newly discovered games");
                             }
-                            self.catalog = games.into();
                         }
-                        Ok((_, Err(error))) => tracing::debug!(%error, "Windows game catalog unavailable"),
                         Err(error) => tracing::warn!(%error, "Windows game discovery worker stopped"),
                         Ok(_) => {}
                     }
@@ -257,6 +311,7 @@ impl<H: Hardware> Runtime<H> {
                 self.scheduler.wake();
                 self.next_poll = Some(Instant::now());
                 self.next_library_scan = Instant::now();
+                self.next_plugin_scan = Instant::now();
             }
             Ok(Trigger::OnAc | Trigger::OnBattery)
             | Err(broadcast::error::RecvError::Lagged(_)) => {
@@ -415,6 +470,7 @@ impl<H: Hardware> Runtime<H> {
                 self.library_writes_allowed = true;
                 if !was_monitoring && self.monitors_library() {
                     self.next_library_scan = Instant::now();
+                    self.next_plugin_scan = Instant::now();
                 }
                 self.tick().await;
             }

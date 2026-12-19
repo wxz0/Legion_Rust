@@ -1,16 +1,16 @@
 use std::cell::RefCell;
 
-use legion_common::plugin_discovery::Source;
-use mlua::{ChunkMode, Function, StdLib, Value};
+use legion_common::plugin_discovery::{RegistryHive, RegistryWow64};
+use mlua::{ChunkMode, Function, StdLib, Table, Value};
 
-use crate::{PluginError, runtime::sandbox};
+use crate::{PluginError, parse::install_lua_parse, runtime::sandbox, storage::json_to_lua};
 
-use super::{Files, Host, metadata};
+use super::{Files, Host};
 
 pub(super) fn run(
     entry: &str,
     files: &Files,
-    source: Source,
+    provider_id: &str,
     host: &mut dyn Host,
 ) -> Result<(), PluginError> {
     let (lua, _) = sandbox(
@@ -52,58 +52,18 @@ pub(super) fn run(
             })?,
         )?;
         api.set(
-            "install_metadata",
-            scope.create_function(|lua, path: String| {
-                if !matches!(source, Source::Epic | Source::Ea) {
-                    return Ok(None);
-                }
-                let mut host = host.borrow_mut();
-                let Some(text) = host.read_text(&path).map_err(mlua::Error::external)? else {
-                    return Ok(None);
-                };
-                match metadata::parse(source, &text) {
-                    Ok(Some(install)) => {
-                        let row = lua.create_table()?;
-                        row.set("id", install.id)?;
-                        row.set("title", install.title)?;
-                        row.set("directory", install.directory)?;
-                        row.set("executables", install.executables)?;
-                        Ok(Some(row))
-                    }
-                    Ok(None) => Ok(None),
-                    Err(message) => {
-                        host.metadata_error(&path, message);
-                        Ok(None)
-                    }
-                }
-            })?,
-        )?;
-        api.set(
-            "registered_installs",
-            scope.create_function(|lua, ()| {
-                let mut rows = Vec::new();
-                if source == Source::Ubisoft {
-                    for install in host
-                        .borrow_mut()
-                        .registered_installs()
-                        .map_err(mlua::Error::external)?
-                    {
-                        let row = lua.create_table()?;
-                        row.set("id", install.id)?;
-                        row.set("directory", install.directory)?;
-                        row.set("executable", install.executable)?;
-                        rows.push(row);
-                    }
-                }
-                Ok(rows)
-            })?,
-        )?;
-        api.set(
             "candidate",
             scope.create_function(|_, (path, title, id): (String, String, Option<String>)| {
                 host.borrow_mut()
                     .candidate(&path, &title, id.as_deref())
                     .map_err(mlua::Error::external)
+            })?,
+        )?;
+        api.set(
+            "metadata_error",
+            scope.create_function(|_, (path, message): (String, String)| {
+                host.borrow_mut().metadata_error(&path, &message);
+                Ok(())
             })?,
         )?;
         api.set(
@@ -121,13 +81,120 @@ pub(super) fn run(
                     .eval::<Value>()
             })?,
         )?;
+
+        // Generic safe JSON / XML parsers (`legion.parse.json`, `legion.parse.xml`).
+        api.set("parse", install_lua_parse(&lua)?)?;
+
+        // Constrained read-only registry primitives (`legion.registry.read_string`, `enum_subkeys`).
+        let registry = lua.create_table()?;
+        registry.set(
+            "read_string",
+            scope.create_function(
+                |_, (hive, path, value, wow64): (String, String, String, Option<String>)| {
+                    let hive = RegistryHive::parse(&hive)
+                        .ok_or_else(|| mlua::Error::runtime("unsupported registry hive"))?;
+                    let wow64 = match wow64.as_deref() {
+                        Some(raw) => RegistryWow64::parse(raw)
+                            .ok_or_else(|| mlua::Error::runtime("unsupported wow64 view"))?,
+                        None => RegistryWow64::Default,
+                    };
+                    host.borrow_mut()
+                        .read_registry(hive, &path, &value, wow64)
+                        .map_err(mlua::Error::external)
+                },
+            )?,
+        )?;
+        registry.set(
+            "enum_subkeys",
+            scope.create_function(
+                |lua, (hive, path, values, wow64): (String, String, Table, Option<String>)| {
+                    let hive = RegistryHive::parse(&hive)
+                        .ok_or_else(|| mlua::Error::runtime("unsupported registry hive"))?;
+                    let wow64 = match wow64.as_deref() {
+                        Some(raw) => RegistryWow64::parse(raw)
+                            .ok_or_else(|| mlua::Error::runtime("unsupported wow64 view"))?,
+                        None => RegistryWow64::Default,
+                    };
+                    let mut requested = Vec::new();
+                    for item in values.sequence_values::<String>() {
+                        requested.push(item?);
+                    }
+                    let entries = host
+                        .borrow_mut()
+                        .enum_registry(hive, &path, &requested, wow64)
+                        .map_err(mlua::Error::external)?;
+                    let out = lua.create_table()?;
+                    for (idx, entry) in entries.into_iter().enumerate() {
+                        let row = lua.create_table()?;
+                        row.set("name", entry.name)?;
+                        let vals = lua.create_table()?;
+                        for (k, v) in entry.values {
+                            vals.set(k, v)?;
+                        }
+                        row.set("values", vals)?;
+                        out.set(idx + 1, row)?;
+                    }
+                    Ok(out)
+                },
+            )?,
+        )?;
+        api.set("registry", registry)?;
+
+        // Read-only view of plugin private KV storage during discovery.
+        let storage = lua.create_table()?;
+        storage.set(
+            "get",
+            scope.create_function(|lua, key: String| {
+                match host.borrow_mut().storage_get(&key) {
+                    Some(value) => json_to_lua(lua, &value),
+                    None => Ok(Value::Nil),
+                }
+            })?,
+        )?;
+        storage.set(
+            "keys",
+            scope.create_function(|lua, ()| {
+                let out = lua.create_table()?;
+                for (idx, key) in host.borrow_mut().storage_keys().into_iter().enumerate() {
+                    out.set(idx + 1, key)?;
+                }
+                Ok(out)
+            })?,
+        )?;
+        storage.set(
+            "set",
+            scope.create_function(|_, (_k, _v): (String, Value)| -> mlua::Result<()> {
+                Err(mlua::Error::runtime(
+                    "legion.storage.set is not permitted during discovery",
+                ))
+            })?,
+        )?;
+        storage.set(
+            "delete",
+            scope.create_function(|_, _k: String| -> mlua::Result<()> {
+                Err(mlua::Error::runtime(
+                    "legion.storage.delete is not permitted during discovery",
+                ))
+            })?,
+        )?;
+        api.set("storage", storage)?;
+
         lua.globals().raw_set("legion", api)?;
-        let callback: Function = lua
+        let exported: Value = lua
             .load(files[entry].as_slice())
             .set_mode(ChunkMode::Text)
             .set_name(entry)
             .eval()?;
-        callback.call::<()>(source.as_str())
+        let callback: Function = match exported {
+            Value::Function(func) => func,
+            Value::Table(module) => module.get("discover")?,
+            _ => {
+                return Err(mlua::Error::runtime(
+                    "discovery plugin must return a function or a module table with discover",
+                ));
+            }
+        };
+        callback.call::<()>(provider_id)
     })?;
     Ok(())
 }

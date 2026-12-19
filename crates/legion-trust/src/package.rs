@@ -167,7 +167,10 @@ fn parse_manifest(bytes: &[u8]) -> Result<PackageManifest, TrustError> {
     if manifest.schema_version != 1
         || manifest.product != "LegionRust"
         || !is_plugin_id(&manifest.id)
-        || !matches!(manifest.kind.as_str(), "event" | "game_discovery")
+        || !matches!(
+            manifest.kind.as_str(),
+            "plugin" | "event" | "game_discovery"
+        )
         || !matches!(manifest.trust_tier.as_str(), "official" | "community")
         || manifest.publisher.trim().is_empty()
         || !valid_entry

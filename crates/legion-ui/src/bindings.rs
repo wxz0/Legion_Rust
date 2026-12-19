@@ -757,6 +757,18 @@ fn sync_plugin_ui(device: &Device<'_>, contributions: &[UiContribution]) {
         UiSlot::Keyboard,
         |next| device.set_slot_keyboard_sections(next),
     );
+    sync_sections_model(
+        &device.get_slot_automation_sections(),
+        contributions,
+        UiSlot::Automation,
+        |next| device.set_slot_automation_sections(next),
+    );
+    sync_sections_model(
+        &device.get_slot_game_discovery_sections(),
+        contributions,
+        UiSlot::GameSchedulerDiscovery,
+        |next| device.set_slot_game_discovery_sections(next),
+    );
 
     let active_plugin = device.get_active_plugin_id();
     let active_view = device.get_active_plugin_view_id();
@@ -854,12 +866,16 @@ fn sync_section_in_place(existing: &PluginSectionItem, contribution: &UiContribu
     for (index, next_control) in contribution.controls.iter().take(common).enumerate() {
         let mut next = to_control_item(next_control);
         if let Some(prev) = controls.row_data(index) {
-            if prev.kind == next.kind
-                && prev.options.iter().eq(next.options.iter())
-                && prev.option_values.iter().eq(next.option_values.iter())
-            {
-                next.options = prev.options.clone();
-                next.option_values = prev.option_values.clone();
+            if prev.kind == next.kind {
+                if prev.options.iter().eq(next.options.iter())
+                    && prev.option_values.iter().eq(next.option_values.iter())
+                {
+                    next.options = prev.options.clone();
+                    next.option_values = prev.option_values.clone();
+                }
+                if prev.directories.iter().eq(next.directories.iter()) {
+                    next.directories = prev.directories.clone();
+                }
             }
             if prev == next {
                 continue;
@@ -958,13 +974,68 @@ fn to_control_item(control: &UiControl) -> PluginControlItem {
             label,
             description,
             danger,
+            confirm_text,
             enabled,
         } => PluginControlItem {
             id: id.as_str().into(),
             kind: "button".into(),
             label: label.as_str().into(),
             description: description.as_deref().unwrap_or_default().into(),
+            confirm_text: confirm_text.as_deref().unwrap_or_default().into(),
             danger: *danger,
+            enabled: *enabled,
+            ..Default::default()
+        },
+        UiControl::Input {
+            id,
+            label,
+            description,
+            placeholder,
+            value,
+            max_len,
+            enabled,
+        } => PluginControlItem {
+            id: id.as_str().into(),
+            kind: "input".into(),
+            label: label.as_str().into(),
+            description: description.as_deref().unwrap_or_default().into(),
+            text_value: value.as_str().into(),
+            placeholder: placeholder.as_deref().unwrap_or_default().into(),
+            max_len: i32::from(*max_len),
+            enabled: *enabled,
+            ..Default::default()
+        },
+        UiControl::Progress {
+            id,
+            label,
+            detail,
+            value,
+            tone,
+        } => PluginControlItem {
+            id: id.as_str().into(),
+            kind: "progress".into(),
+            label: label.as_str().into(),
+            text_value: detail.as_deref().unwrap_or_default().into(),
+            int_value: i32::from(*value),
+            tone: tone.as_str().into(),
+            enabled: true,
+            ..Default::default()
+        },
+        UiControl::DirectoryList {
+            id,
+            label,
+            description,
+            items,
+            enabled,
+        } => PluginControlItem {
+            id: id.as_str().into(),
+            kind: "directory_list".into(),
+            label: label.as_str().into(),
+            description: description.as_deref().unwrap_or_default().into(),
+            directories: model(items.iter().map(|entry| crate::LibraryDirectory {
+                path: entry.path.as_str().into(),
+                enabled: entry.enabled,
+            })),
             enabled: *enabled,
             ..Default::default()
         },

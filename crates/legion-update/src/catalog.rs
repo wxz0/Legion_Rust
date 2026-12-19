@@ -85,7 +85,7 @@ impl Catalog {
         for plugin in &self.plugins {
             if !is_plugin_id(&plugin.id)
                 || !ids.insert(&plugin.id)
-                || !matches!(plugin.kind.as_str(), "event" | "game_discovery")
+                || !matches!(plugin.kind.as_str(), "plugin" | "event" | "game_discovery")
                 || !matches!(plugin.trust_tier.as_str(), "official" | "community")
                 || plugin.publisher.trim().is_empty()
                 || plugin.name.trim().is_empty()

@@ -245,11 +245,13 @@ mod tests {
             platform_id: None,
             additional_sources: Vec::new(),
         };
+        let epic = GameSource::plugin("game-library-scanner", "epic", "Epic Games");
+        let ubisoft = GameSource::plugin("game-library-scanner", "ubisoft", "Ubisoft Connect");
         let scan = ScanResult {
             candidates: vec![
-                candidate(r"D:\Games\Example\Game.exe", GameSource::Epic),
-                candidate("d:/games/example/game.exe", GameSource::Ubisoft),
-                candidate(r"D:\Games\Example\GameDX12.exe", GameSource::Ubisoft),
+                candidate(r"D:\Games\Example\Game.exe", epic.clone()),
+                candidate("d:/games/example/game.exe", ubisoft.clone()),
+                candidate(r"D:\Games\Example\GameDX12.exe", ubisoft.clone()),
             ],
             ..ScanResult::default()
         };
@@ -263,10 +265,10 @@ mod tests {
         );
         assert!(!result.truncated);
         assert_eq!(result.candidates.len(), 2);
-        assert_eq!(result.candidates[0].game.source, GameSource::Epic);
+        assert_eq!(result.candidates[0].game.source, epic);
         assert_eq!(
             result.candidates[0].additional_sources,
-            [GameSource::Ubisoft, GameSource::GameConfigStore]
+            [ubisoft, GameSource::GameConfigStore]
         );
         assert_eq!(result.candidates[1].game.executable, "GameDX12.exe");
     }

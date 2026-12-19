@@ -3,11 +3,11 @@
 use serde::{Deserialize, Serialize};
 
 pub use legion_common::plugin_ui::{
-    UiActionValue, UiBadgeTone, UiContribution, UiControl, UiOption, UiSlot,
+    UiActionValue, UiBadgeTone, UiContribution, UiControl, UiDirectoryEntry, UiOption, UiSlot,
 };
 pub use legion_common::{ControlAction, Trigger};
 
-pub const HOST_VERSION: u16 = 2;
+pub const HOST_VERSION: u16 = 3;
 pub const ACTION_LIMIT: usize = 4;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

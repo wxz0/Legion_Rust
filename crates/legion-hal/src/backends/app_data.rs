@@ -26,7 +26,8 @@ use windows_sys::{
         },
         UI::Shell::{
             FOLDERID_LocalAppData, FOLDERID_ProgramData, FOLDERID_ProgramFiles,
-            FOLDERID_ProgramFilesX86, SHGetKnownFolderPath,
+            FOLDERID_ProgramFilesX86, FOLDERID_Public, FOLDERID_RoamingAppData,
+            SHGetKnownFolderPath,
         },
     },
     w,
@@ -42,6 +43,18 @@ pub fn machine_data() -> io::Result<PathBuf> {
 
 pub fn program_data() -> io::Result<PathBuf> {
     known_folder(&FOLDERID_ProgramData)
+}
+
+pub fn local_app_data() -> io::Result<PathBuf> {
+    known_folder(&FOLDERID_LocalAppData)
+}
+
+pub fn roaming_app_data() -> io::Result<PathBuf> {
+    known_folder(&FOLDERID_RoamingAppData)
+}
+
+pub fn public_data() -> io::Result<PathBuf> {
+    known_folder(&FOLDERID_Public)
 }
 
 pub fn install_agent() -> io::Result<PathBuf> {

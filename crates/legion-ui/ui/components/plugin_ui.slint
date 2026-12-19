@@ -1,7 +1,7 @@
-import { ComboBox, Slider } from "std-widgets.slint";
+import { ComboBox, LineEdit, Slider } from "std-widgets.slint";
 import { Device, PluginControlItem, PluginSectionItem } from "../model.slint";
 import { Theme } from "../theme/tokens.slint";
-import { Action, Badge, Detail, Divider, Heading, InfoRow, Panel, SettingRow, ToggleRow } from "controls.slint";
+import { Action, Badge, Detail, Divider, Heading, InfoRow, Panel, SettingRow, ToggleRow, ToggleSwitch } from "controls.slint";
 
 component PluginSliderControl inherits VerticalLayout {
     in property <string> plugin-id;
@@ -40,6 +40,194 @@ component PluginSliderControl inherits VerticalLayout {
             enabled: slider.enabled && root.draft-value != root.control.int-value;
             activated => {
                 Device.plugin-ui-slider(root.plugin-id, root.view-id, root.control.id, root.draft-value);
+            }
+        }
+    }
+}
+
+component PluginInputControl inherits VerticalLayout {
+    in property <string> plugin-id;
+    in property <string> view-id;
+    in property <PluginControlItem> control;
+    spacing: 6px;
+    Text {
+        text: root.control.label;
+        color: Theme.primary;
+        font-size: Theme.font-body;
+    }
+    if root.control.description != "": Detail { text: root.control.description; wrap: word-wrap; }
+    HorizontalLayout {
+        spacing: 8px;
+        edit := LineEdit {
+            text: root.control.text-value;
+            placeholder-text: root.control.placeholder;
+            enabled: Device.connected && !Device.busy && root.control.enabled;
+            accessible-label: root.control.label;
+            horizontal-stretch: 1;
+            accepted(value) => {
+                if (Device.connected && !Device.busy && root.control.enabled) {
+                    Device.plugin-ui-input(root.plugin-id, root.view-id, root.control.id, value);
+                }
+            }
+        }
+        Action {
+            label: "应用";
+            enabled: edit.enabled && edit.text != root.control.text-value;
+            activated => {
+                Device.plugin-ui-input(root.plugin-id, root.view-id, root.control.id, edit.text);
+            }
+        }
+    }
+}
+
+component PluginProgressControl inherits VerticalLayout {
+    in property <PluginControlItem> control;
+    property <float> ratio: max(0.0, min(1.0, root.control.int-value / 100.0));
+    property <color> fill-color: root.control.tone == "positive" ? Theme.positive
+        : root.control.tone == "warning" ? Theme.warning
+        : root.control.tone == "neutral" ? Theme.muted
+        : Theme.accent;
+    spacing: 6px;
+    HorizontalLayout {
+        spacing: 8px;
+        Text {
+            text: root.control.label;
+            color: Theme.primary;
+            font-size: Theme.font-body;
+            horizontal-stretch: 1;
+            vertical-alignment: center;
+        }
+        Detail {
+            text: root.control.text-value != "" ? root.control.text-value : root.control.int-value + "%";
+            color: Theme.primary;
+            vertical-alignment: center;
+        }
+    }
+    Rectangle {
+        height: 6px;
+        border-radius: 3px;
+        background: Theme.border;
+        clip: true;
+        Rectangle {
+            x: 0px;
+            y: 0px;
+            height: parent.height;
+            width: parent.width * root.ratio;
+            border-radius: 3px;
+            background: root.fill-color;
+        }
+    }
+}
+
+component PluginDirectoryListControl inherits VerticalLayout {
+    in property <string> plugin-id;
+    in property <string> view-id;
+    in property <PluginControlItem> control;
+    spacing: 6px;
+    HorizontalLayout {
+        spacing: 8px;
+        Text {
+            text: root.control.label;
+            color: Theme.primary;
+            font-size: Theme.font-body;
+            horizontal-stretch: 1;
+            vertical-alignment: center;
+        }
+        Action {
+            label: "添加目录";
+            enabled: Device.connected && !Device.busy && root.control.enabled;
+            activated => {
+                Device.plugin-ui-directory-add(root.plugin-id, root.view-id, root.control.id);
+            }
+        }
+    }
+    if root.control.description != "": Detail { text: root.control.description; wrap: word-wrap; }
+    if root.control.directories.length == 0: Detail { text: "暂无目录"; }
+    for dir in root.control.directories: HorizontalLayout {
+        spacing: 8px;
+        Detail {
+            text: dir.path;
+            wrap: char-wrap;
+            horizontal-stretch: 1;
+            vertical-alignment: center;
+        }
+        ToggleSwitch {
+            label: "启用";
+            checked: dir.enabled;
+            enabled: Device.connected && !Device.busy && root.control.enabled;
+            toggled(value) => {
+                Device.plugin-ui-directory-toggle(root.plugin-id, root.view-id, root.control.id, dir.path, value);
+            }
+        }
+        Action {
+            label: "移除";
+            enabled: Device.connected && !Device.busy && root.control.enabled;
+            activated => {
+                Device.plugin-ui-directory-remove(root.plugin-id, root.view-id, root.control.id, dir.path);
+            }
+        }
+    }
+}
+
+component PluginButtonControl inherits VerticalLayout {
+    in property <string> plugin-id;
+    in property <string> view-id;
+    in property <PluginControlItem> control;
+    property <bool> confirming: false;
+    spacing: 6px;
+    HorizontalLayout {
+        spacing: 12px;
+        alignment: root.control.description != "" ? space-between : start;
+        if root.control.description != "": Detail {
+            text: root.control.description;
+            horizontal-stretch: 1;
+            vertical-alignment: center;
+            wrap: word-wrap;
+        }
+        Action {
+            label: root.control.label;
+            danger: root.control.danger;
+            enabled: Device.connected && !Device.busy && root.control.enabled && !root.confirming;
+            activated => {
+                if (root.control.confirm-text != "") {
+                    root.confirming = true;
+                } else {
+                    Device.plugin-ui-button(root.plugin-id, root.view-id, root.control.id);
+                }
+            }
+        }
+    }
+    if root.confirming: Rectangle {
+        background: Theme.window;
+        border-radius: Theme.control-radius;
+        border-width: 1px;
+        border-color: Theme.warning;
+        VerticalLayout {
+            padding: 10px;
+            spacing: 8px;
+            Detail {
+                text: root.control.confirm-text;
+                color: Theme.warning;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                alignment: start;
+                spacing: 8px;
+                Action {
+                    label: "确认执行";
+                    danger: root.control.danger;
+                    enabled: Device.connected && !Device.busy && root.control.enabled;
+                    activated => {
+                        root.confirming = false;
+                        Device.plugin-ui-button(root.plugin-id, root.view-id, root.control.id);
+                    }
+                }
+                Action {
+                    label: "取消";
+                    activated => {
+                        root.confirming = false;
+                    }
+                }
             }
         }
     }
@@ -94,25 +282,26 @@ component PluginControlRow inherits VerticalLayout {
         control: root.control;
     }
 
-    if root.control.kind == "button": VerticalLayout {
-        spacing: 4px;
-        HorizontalLayout {
-            spacing: 12px;
-            alignment: root.control.description != "" ? space-between : start;
-            if root.control.description != "": Detail {
-                text: root.control.description;
-                horizontal-stretch: 1;
-                vertical-alignment: center;
-            }
-            Action {
-                label: root.control.label;
-                danger: root.control.danger;
-                enabled: Device.connected && !Device.busy && root.control.enabled;
-                activated => {
-                    Device.plugin-ui-button(root.plugin-id, root.view-id, root.control.id);
-                }
-            }
-        }
+    if root.control.kind == "button": PluginButtonControl {
+        plugin-id: root.plugin-id;
+        view-id: root.view-id;
+        control: root.control;
+    }
+
+    if root.control.kind == "input": PluginInputControl {
+        plugin-id: root.plugin-id;
+        view-id: root.view-id;
+        control: root.control;
+    }
+
+    if root.control.kind == "progress": PluginProgressControl {
+        control: root.control;
+    }
+
+    if root.control.kind == "directory_list": PluginDirectoryListControl {
+        plugin-id: root.plugin-id;
+        view-id: root.view-id;
+        control: root.control;
     }
 
     if root.control.kind == "text" && root.control.label != "": InfoRow {
@@ -140,6 +329,9 @@ component PluginControlRow inherits VerticalLayout {
 export component PluginSectionPanel inherits Panel {
     in property <PluginSectionItem> section;
     in property <bool> show-plugin-badge: true;
+    in property <bool> collapsible: false;
+    in property <bool> default-expanded: true;
+    property <bool> expanded: root.default-expanded;
     VerticalLayout {
         padding: 16px;
         spacing: 10px;
@@ -154,15 +346,22 @@ export component PluginSectionPanel inherits Panel {
                 label: "扩展 · " + root.section.plugin-id;
                 tint: Theme.accent;
             }
+            if root.collapsible: Action {
+                label: root.expanded ? "收起" : "展开";
+                activated => { root.expanded = !root.expanded; }
+            }
         }
-        if root.section.summary != "": Detail { text: root.section.summary; }
-        for control[index] in root.section.controls: VerticalLayout {
+        if root.section.summary != "": Detail { text: root.section.summary; wrap: word-wrap; }
+        if !root.collapsible || root.expanded: VerticalLayout {
             spacing: 10px;
-            if index > 0: Divider {}
-            PluginControlRow {
-                plugin-id: root.section.plugin-id;
-                view-id: root.section.view-id;
-                control: control;
+            for control[index] in root.section.controls: VerticalLayout {
+                spacing: 10px;
+                if index > 0: Divider {}
+                PluginControlRow {
+                    plugin-id: root.section.plugin-id;
+                    view-id: root.section.view-id;
+                    control: control;
+                }
             }
         }
     }
@@ -170,8 +369,12 @@ export component PluginSectionPanel inherits Panel {
 
 export component PluginSlotHost inherits VerticalLayout {
     in property <[PluginSectionItem]> sections;
+    in property <bool> collapsible: false;
+    in property <bool> default-expanded: true;
     spacing: Theme.gap;
     for section in root.sections: PluginSectionPanel {
         section: section;
+        collapsible: root.collapsible;
+        default-expanded: root.default-expanded;
     }
 }

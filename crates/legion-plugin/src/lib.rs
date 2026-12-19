@@ -1,7 +1,9 @@
 //! Lifecycle and execution of script plugins.
 
 pub mod discovery;
+pub mod parse;
 mod runtime;
+pub mod storage;
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -11,10 +13,15 @@ use std::{
 
 use legion_common::{
     PluginInfo, Snapshot,
+    plugin_discovery::{ProviderSpec, RegistryHint},
     plugin_ui::{UiActionValue, UiContribution, UiSlot},
 };
-use legion_plugin_sdk::{ControlAction, HOST_VERSION, Permission, RuntimeKind, Trigger, TrustTier};
-use serde::Deserialize;
+use legion_plugin_sdk::{
+    ControlAction, HOST_VERSION, Permission, RuntimeKind, Trigger, TrustTier,
+    default_slots_for_kind,
+};
+use legion_trust::VerifiedPackage;
+use serde::{Deserialize, Serialize};
 
 use runtime::ExtensionRuntime;
 
@@ -60,34 +67,55 @@ struct Manifest {
     trust_tier: TrustTier,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+fn default_plugin_kind() -> String {
+    "plugin".into()
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct EventPackageManifest {
+pub struct PluginPackageManifest {
     pub id: String,
     pub version: String,
     pub host_version: u16,
+    #[serde(default = "default_plugin_kind")]
     pub kind: String,
     #[serde(default)]
     pub runtime: RuntimeKind,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub events: Vec<Trigger>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ui_slots: Vec<UiSlot>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub permissions: Vec<Permission>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub providers: Vec<ProviderSpec>,
     #[serde(default)]
     pub trust_tier: TrustTier,
 }
 
-impl EventPackageManifest {
+impl PluginPackageManifest {
     pub fn display_name(&self) -> Option<&str> {
         self.name.as_deref().or(self.title.as_deref())
+    }
+
+    pub fn entry_path(&self) -> &str {
+        self.entry
+            .as_deref()
+            .unwrap_or_else(|| self.runtime.default_entry())
+    }
+
+    pub fn effective_ui_slots(&self) -> Vec<UiSlot> {
+        if self.ui_slots.is_empty() {
+            default_slots_for_kind(&self.kind)
+        } else {
+            self.ui_slots.clone()
+        }
     }
 
     pub fn permission_names(&self) -> Vec<String> {
@@ -98,20 +126,92 @@ impl EventPackageManifest {
     }
 
     pub fn slot_names(&self) -> Vec<String> {
-        self.ui_slots
-            .iter()
+        self.effective_ui_slots()
+            .into_iter()
             .map(|slot| slot.as_str().into())
             .collect()
+    }
+
+    pub fn provider(&self, id: &str) -> Option<&ProviderSpec> {
+        self.providers.iter().find(|provider| provider.id == id)
+    }
+
+    pub fn all_registry_hints(&self) -> Vec<RegistryHint> {
+        self.providers
+            .iter()
+            .flat_map(ProviderSpec::all_registry_hints)
+            .collect()
+    }
+
+    pub fn declared_registry_summaries(&self) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for hint in self.all_registry_hints() {
+            if seen.insert(hint.canonical_key()) {
+                out.push(hint.display_summary());
+            }
+        }
+        out
+    }
+
+    pub fn declared_registry_canonical(&self) -> Vec<String> {
+        let mut keys = self
+            .all_registry_hints()
+            .into_iter()
+            .map(|hint| hint.canonical_key())
+            .collect::<Vec<_>>();
+        keys.sort();
+        keys.dedup();
+        keys
+    }
+
+    pub fn declared_well_known_roots(&self) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for provider in &self.providers {
+            for root in &provider.well_known_roots {
+                let normalized = root.trim().replace('/', "\\");
+                if seen.insert(normalized.to_ascii_lowercase()) {
+                    out.push(normalized);
+                }
+            }
+        }
+        out
     }
 }
 
 #[derive(Clone, Debug)]
-pub struct EventPackage {
-    pub manifest: EventPackageManifest,
-    pub source: String,
+pub struct PluginPackage {
+    pub manifest: PluginPackageManifest,
+    pub entry: String,
+    pub source: Option<String>,
+    pub files: discovery::Files,
+    has_runtime: bool,
 }
 
-impl EventPackage {
+impl PluginPackage {
+    pub fn from_verified(package: VerifiedPackage) -> Result<Self, PluginError> {
+        let metadata = package.manifest();
+        let loaded = Self::from_files(package.files(), Some(metadata.entry.as_str()))?;
+        let manifest = &loaded.manifest;
+        let tier = match manifest.trust_tier {
+            TrustTier::Official => "official",
+            TrustTier::Community => "community",
+            TrustTier::Development => return Err(PluginError::InvalidManifest),
+        };
+        if metadata.id != manifest.id
+            || metadata.version != manifest.version
+            || metadata.host_version != u32::from(manifest.host_version)
+            || metadata.kind != manifest.kind
+            || metadata.runtime_kind() != manifest.runtime.as_str()
+            || metadata.trust_tier != tier
+            || metadata.declared_permissions != manifest.permission_names()
+        {
+            return Err(PluginError::InvalidManifest);
+        }
+        Ok(loaded)
+    }
+
     pub fn from_files(
         files: &discovery::Files,
         entry_override: Option<&str>,
@@ -121,53 +221,160 @@ impl EventPackage {
             .ok_or(PluginError::InvalidManifest)?;
         let manifest_text =
             std::str::from_utf8(raw_manifest).map_err(|_| PluginError::InvalidManifest)?;
-        let manifest: EventPackageManifest = toml::from_str(manifest_text)?;
-        if manifest.runtime != RuntimeKind::Lua {
-            return Err(PluginError::UnsupportedRuntime(manifest.runtime.as_str()));
-        }
-        if manifest.kind != "event"
-            || !matches!(manifest.host_version, 1 | HOST_VERSION)
+        let manifest: PluginPackageManifest = toml::from_str(manifest_text)?;
+        if !matches!(
+            manifest.kind.as_str(),
+            "plugin" | "event" | "game_discovery"
+        ) || manifest.host_version != HOST_VERSION
             || !valid_id(&manifest.id)
+            || manifest.version.len() > 64
             || legion_trust::Version::parse(&manifest.version).is_err()
-            || (manifest.events.is_empty() && manifest.ui_slots.is_empty())
+            || (manifest.events.is_empty()
+                && manifest.ui_slots.is_empty()
+                && manifest.providers.is_empty())
             || manifest.events.len() > 16
             || manifest.ui_slots.len() > 8
-            || manifest.ui_slots.contains(&UiSlot::GameSchedulerDiscovery)
-            || manifest.permissions.len() > 3
-            || manifest
-                .permissions
-                .contains(&Permission::GameDiscoveryRead)
+            || manifest.permissions.len() > 8
             || manifest
                 .display_name()
                 .is_some_and(|label| !legion_common::plugin_ui::valid_label(label))
         {
             return Err(PluginError::InvalidManifest);
         }
+        let mut unique_permissions = BTreeSet::new();
+        for permission in &manifest.permissions {
+            if !unique_permissions.insert(permission_key(*permission)) {
+                return Err(PluginError::InvalidManifest);
+            }
+        }
+        if !manifest.providers.is_empty() {
+            if !manifest
+                .permissions
+                .contains(&Permission::GameDiscoveryRead)
+            {
+                return Err(PluginError::InvalidManifest);
+            }
+            discovery::validate_providers(&manifest.providers)?;
+        }
         let entry = entry_override
-            .or(manifest.entry.as_deref())
-            .unwrap_or_else(|| manifest.runtime.default_entry());
-        let raw_source = files.get(entry).ok_or(PluginError::InvalidManifest)?;
-        if raw_source.len() as u64 > FILE_LIMIT {
+            .unwrap_or_else(|| manifest.entry_path())
+            .to_owned();
+        let expected_ext = match manifest.runtime {
+            RuntimeKind::Lua => ".lua",
+            RuntimeKind::Wasm => ".wasm",
+        };
+        if !entry.ends_with(expected_ext)
+            || manifest
+                .entry
+                .as_deref()
+                .is_some_and(|declared| declared != entry)
+        {
             return Err(PluginError::InvalidManifest);
         }
-        let source = std::str::from_utf8(raw_source)
-            .map_err(|_| PluginError::InvalidManifest)?
-            .to_string();
-        // Validate syntax and sandbox loading up front.
-        let _ = runtime::load(
-            manifest.runtime,
-            &manifest.id,
-            &source,
-            &manifest.permissions,
-            &manifest.ui_slots,
-        )?;
-        Ok(Self { manifest, source })
+        let raw_source = files.get(&entry).ok_or(PluginError::InvalidManifest)?;
+        let ui_slots = manifest.effective_ui_slots();
+        let (source, has_runtime) = match manifest.runtime {
+            RuntimeKind::Lua => {
+                if raw_source.len() as u64 > FILE_LIMIT {
+                    return Err(PluginError::InvalidManifest);
+                }
+                let text = std::str::from_utf8(raw_source)
+                    .map_err(|_| PluginError::InvalidManifest)?
+                    .to_string();
+                let wants_runtime = if manifest.providers.is_empty() || !manifest.events.is_empty()
+                {
+                    true
+                } else if !ui_slots.is_empty() {
+                    runtime::script_exports_ui(
+                        manifest.runtime,
+                        &manifest.id,
+                        &text,
+                        &manifest.permissions,
+                        &ui_slots,
+                        Some(files),
+                    )?
+                } else {
+                    false
+                };
+                if wants_runtime {
+                    // Validate syntax and sandbox loading up front.
+                    let _ = runtime::load(
+                        manifest.runtime,
+                        &manifest.id,
+                        &text,
+                        &manifest.permissions,
+                        &ui_slots,
+                        storage::PluginStorage::default(),
+                        Some(files.clone()),
+                    )?;
+                }
+                (Some(text), wants_runtime)
+            }
+            RuntimeKind::Wasm => {
+                if !manifest.events.is_empty() || !manifest.ui_slots.is_empty() {
+                    return Err(PluginError::UnsupportedRuntime(manifest.runtime.as_str()));
+                }
+                (None, false)
+            }
+        };
+        Ok(Self {
+            manifest,
+            entry,
+            source,
+            files: files.clone(),
+            has_runtime,
+        })
     }
 
-    pub fn into_external(self, revision_key: String) -> ExternalPlugin {
+    #[cfg(windows)]
+    pub fn validate_directory(path: &Path) -> Result<PluginPackageManifest, PluginError> {
+        let files = discovery::local::read_package(path)?;
+        let package = Self::from_files(&files.contents, None)?;
+        package.validate()?;
+        Ok(package.manifest)
+    }
+
+    pub fn has_discovery(&self) -> bool {
+        !self.manifest.providers.is_empty()
+    }
+
+    pub fn has_runtime(&self) -> bool {
+        self.has_runtime
+    }
+
+    pub fn validate(&self) -> Result<(), PluginError> {
+        for provider in &self.manifest.providers {
+            self.run_discovery(&provider.id, &mut discovery::EmptyHost)?;
+        }
+        Ok(())
+    }
+
+    pub fn run_discovery(
+        &self,
+        provider_id: &str,
+        host: &mut dyn discovery::Host,
+    ) -> Result<(), PluginError> {
+        if self.manifest.provider(provider_id).is_none() {
+            return Err(PluginError::InvalidManifest);
+        }
+        discovery::run_entry(
+            self.manifest.runtime,
+            &self.entry,
+            &self.files,
+            provider_id,
+            host,
+        )
+    }
+
+    pub fn into_external(
+        self,
+        revision_key: String,
+        storage: storage::PluginStorage,
+    ) -> ExternalPlugin {
         ExternalPlugin {
             revision_key,
             package: self,
+            storage,
         }
     }
 }
@@ -175,7 +382,8 @@ impl EventPackage {
 #[derive(Clone, Debug)]
 pub struct ExternalPlugin {
     pub revision_key: String,
-    pub package: EventPackage,
+    pub package: PluginPackage,
+    pub storage: storage::PluginStorage,
 }
 
 struct LoadedPlugin {
@@ -241,6 +449,8 @@ impl Manager {
                     &source,
                     &manifest.permissions,
                     &manifest.ui_slots,
+                    storage::PluginStorage::default(),
+                    None,
                 )?;
                 updated.insert(
                     manifest.id.clone(),
@@ -292,6 +502,9 @@ impl Manager {
             if self.loaded.contains_key(&id) {
                 continue;
             }
+            let Some(source) = plugin.package.source else {
+                continue;
+            };
             let manifest = Manifest {
                 id: plugin.package.manifest.id.clone(),
                 host_version: plugin.package.manifest.host_version,
@@ -302,7 +515,7 @@ impl Manager {
                     .display_name()
                     .map(ToOwned::to_owned),
                 events: plugin.package.manifest.events.clone(),
-                ui_slots: plugin.package.manifest.ui_slots.clone(),
+                ui_slots: plugin.package.manifest.effective_ui_slots(),
                 permissions: plugin.package.manifest.permissions.clone(),
                 enabled: true,
                 trust_tier: plugin.package.manifest.trust_tier,
@@ -310,9 +523,11 @@ impl Manager {
             match runtime::load(
                 manifest.runtime,
                 &manifest.id,
-                &plugin.package.source,
+                &source,
                 &manifest.permissions,
                 &manifest.ui_slots,
+                plugin.storage,
+                Some(plugin.package.files),
             ) {
                 Ok(runtime) => {
                     self.loaded.insert(
@@ -358,6 +573,8 @@ impl Manager {
                 &source,
                 &manifest.permissions,
                 &manifest.ui_slots,
+                storage::PluginStorage::default(),
+                None,
             )?;
             self.catalog.insert(id.into(), manifest.clone());
             self.disabled.remove(id);
@@ -385,6 +602,16 @@ impl Manager {
             self.note(format!("{id} 已停用"));
             Ok(vec![id.into()])
         }
+    }
+
+    pub fn take_dirty_storage(&mut self) -> Vec<(String, storage::PluginStorage)> {
+        let mut dirty = Vec::new();
+        for (id, plugin) in &mut self.loaded {
+            if let Some(snapshot) = plugin.runtime.take_dirty_storage() {
+                dirty.push((id.clone(), snapshot));
+            }
+        }
+        dirty
     }
 
     pub fn enabled(&self) -> Vec<String> {
@@ -574,17 +801,13 @@ fn read_manifest(path: &Path) -> Result<Manifest, PluginError> {
     if manifest.runtime != RuntimeKind::Lua {
         return Err(PluginError::UnsupportedRuntime(manifest.runtime.as_str()));
     }
-    if !matches!(manifest.host_version, 1 | HOST_VERSION)
+    if manifest.host_version != HOST_VERSION
         || !valid_id(&manifest.id)
         || path.file_stem().and_then(|stem| stem.to_str()) != Some(manifest.id.as_str())
         || (manifest.events.is_empty() && manifest.ui_slots.is_empty())
         || manifest.events.len() > 16
         || manifest.ui_slots.len() > 8
-        || manifest.ui_slots.contains(&UiSlot::GameSchedulerDiscovery)
-        || manifest.permissions.len() > 3
-        || manifest
-            .permissions
-            .contains(&Permission::GameDiscoveryRead)
+        || manifest.permissions.len() > 4
         || manifest.trust_tier != TrustTier::Development
         || manifest
             .title
@@ -644,7 +867,7 @@ mod tests {
             dir.join("quick-ui.toml"),
             r#"
 id = "quick-ui"
-host_version = 2
+host_version = 3
 enabled = true
 ui_slots = ["sidebar", "dashboard"]
 permissions = ["read_state", "set_performance"]
@@ -744,7 +967,7 @@ return {
             r#"
 id = "packaged-quick"
 version = "1.0.0"
-host_version = 2
+host_version = 3
 kind = "event"
 title = "快捷控制"
 ui_slots = ["sidebar"]
@@ -772,9 +995,11 @@ return {
             .as_bytes()
             .to_vec(),
         );
-        let package = EventPackage::from_files(&files, None).unwrap();
+        let package = PluginPackage::from_files(&files, None).unwrap();
         assert_eq!(package.manifest.id, "packaged-quick");
         assert_eq!(package.manifest.display_name(), Some("快捷控制"));
+        assert!(package.has_runtime());
+        assert!(!package.has_discovery());
 
         let state = Snapshot {
             mock: true,
@@ -792,7 +1017,9 @@ return {
         let mut manager = Manager::new(None).unwrap();
         assert!(
             manager
-                .sync_external(vec![package.into_external("rev1".into())])
+                .sync_external(vec![
+                    package.into_external("rev1".into(), storage::PluginStorage::default())
+                ])
                 .is_empty()
         );
         assert!(manager.refresh_ui(&state).is_empty());
@@ -802,5 +1029,90 @@ return {
         let released = manager.sync_external(Vec::new());
         assert_eq!(released, vec!["packaged-quick".to_string()]);
         assert!(manager.ui_contributions().is_empty());
+    }
+
+    #[test]
+    fn unified_plugin_package_supports_discovery_ui_and_events_together() {
+        let mut files = discovery::Files::new();
+        files.insert(
+            "manifest.toml".into(),
+            r#"
+id = "hybrid-scanner"
+version = "1.0.0"
+host_version = 3
+kind = "plugin"
+name = "全能发现与控制"
+events = ["startup"]
+ui_slots = ["game_scheduler.discovery", "automation"]
+permissions = ["read_state", "game_discovery_read"]
+
+[[providers]]
+id = "gog"
+label = "GOG Galaxy"
+default_enabled = true
+file_extensions = ["json"]
+"#
+            .as_bytes()
+            .to_vec(),
+        );
+        files.insert(
+            "plugin.lua".into(),
+            r#"
+return {
+    discover = function(provider_id)
+        if provider_id ~= "gog" then return end
+        local enabled = legion.storage.get("gog_enabled")
+        if enabled == false then return end
+    end,
+    render_ui = function()
+        return {
+            id = "scanner-settings",
+            slot = "game_scheduler.discovery",
+            title = "GOG 扫描设置",
+            controls = {
+                { kind = "toggle", id = "gog_enabled", label = "启用 GOG 扫描", value = legion.storage.get("gog_enabled") ~= false },
+            }
+        }
+    end,
+    on_ui_action = function(control_id, value)
+        if control_id == "gog_enabled" then
+            legion.storage.set("gog_enabled", value)
+        end
+    end,
+    on_event = function() end,
+}
+"#
+            .as_bytes()
+            .to_vec(),
+        );
+
+        let package = PluginPackage::from_files(&files, None).unwrap();
+        assert!(package.has_discovery());
+        assert!(package.has_runtime());
+        package.validate().unwrap();
+
+        let state = Snapshot {
+            mock: true,
+            agent_version: None,
+            performance_mode: Some(PerformanceMode::Balanced),
+            performance_modes: Vec::new(),
+            battery_conservation: None,
+            machine: None,
+            conflicts: None,
+            telemetry: Default::default(),
+            advanced: Default::default(),
+            active_plugins: Vec::new(),
+            extensions: None,
+        };
+        let mut manager = Manager::new(None).unwrap();
+        manager.sync_external(vec![
+            package.into_external("hybrid:1".into(), storage::PluginStorage::default()),
+        ]);
+        assert!(manager.refresh_ui(&state).is_empty());
+        assert_eq!(manager.ui_contributions().len(), 1);
+        assert_eq!(
+            manager.ui_contributions()[0].slot,
+            UiSlot::GameSchedulerDiscovery
+        );
     }
 }

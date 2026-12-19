@@ -82,6 +82,8 @@ impl Registry {
                     } else {
                         settings.declared_permissions.clone()
                     },
+                    registry_hints: settings.declared_registry_hints.clone(),
+                    well_known_roots: settings.declared_well_known_roots.clone(),
                     ui_slots: settings.ui_slots.clone(),
                     file_count: 0,
                     fingerprint: None,
@@ -94,6 +96,8 @@ impl Registry {
                             row.name = Some(display.into());
                         }
                         row.permissions = actual.permissions.clone();
+                        row.registry_hints = loaded.declared_registry_summaries();
+                        row.well_known_roots = loaded.declared_well_known_roots();
                         row.ui_slots = loaded.ui_slots();
                         row.file_count = actual.files.len();
                         row.fingerprint = Some(actual.digest()?);
@@ -161,24 +165,17 @@ impl Registry {
             }
             let target = store.join(&id);
             fs::rename(payload, &target)?;
-            let sources = match &loaded {
-                LoadedPackage::Discovery(script, _) => script
-                    .manifest()
-                    .sources
-                    .iter()
-                    .map(|source| (*source, false))
-                    .collect(),
-                LoadedPackage::Event(_, _) => Default::default(),
-            };
             let settings = Settings {
                 local_unsigned: true,
                 kind: loaded.kind().into(),
                 name: loaded.display_name().map(ToOwned::to_owned),
                 trust_tier: Some("development".into()),
                 declared_permissions: loaded.permissions(),
+                declared_registry_hints: loaded.declared_registry_summaries(),
+                declared_well_known_roots: loaded.declared_well_known_roots(),
                 ui_slots: loaded.ui_slots(),
+                providers: loaded.providers(),
                 version: Some(loaded.version().into()),
-                sources,
                 ..Settings::default()
             };
             if let Err(error) = write_settings(root, &id, settings) {
@@ -236,8 +233,13 @@ impl Registry {
                 settings.kind = loaded.kind().into();
                 settings.name = loaded.display_name().map(ToOwned::to_owned);
                 settings.declared_permissions = actual.permissions.clone();
+                settings.declared_registry_hints = loaded.declared_registry_summaries();
+                settings.declared_well_known_roots = loaded.declared_well_known_roots();
                 settings.ui_slots = loaded.ui_slots();
+                settings.providers = loaded.providers();
                 settings.approved_permissions = actual.permissions;
+                settings.approved_registry_hints = loaded.declared_registry_canonical();
+                settings.approved_well_known_roots = loaded.declared_well_known_roots();
                 Ok(settings)
             })?;
             approvals.items.insert(id.into(), preview);
@@ -270,9 +272,12 @@ impl Registry {
                         Err(error) => return Err(error.into()),
                     }
                     crate::user_config::remove(&state_path(root, id)?)?;
+                    crate::user_config::remove(&storage_path(root, id)?)?;
                 } else {
                     settings.enabled = false;
                     settings.approved_permissions.clear();
+                    settings.approved_registry_hints.clear();
+                    settings.approved_well_known_roots.clear();
                     write_settings(root, id, settings)?;
                 }
                 Ok(())
@@ -344,21 +349,11 @@ fn unsigned_files(path: &Path) -> Result<Files, Error> {
 }
 
 fn parse_unsigned(files: Files) -> Result<LoadedPackage, Error> {
-    #[derive(Deserialize)]
-    struct KindPeek {
-        #[serde(default)]
-        kind: String,
-    }
-    let manifest_bytes = files.get("manifest.toml").ok_or(Error::Invalid)?;
-    let manifest_text = std::str::from_utf8(manifest_bytes).map_err(|_| Error::Invalid)?;
-    let peek: KindPeek = toml::from_str(manifest_text).map_err(|_| Error::Invalid)?;
-    if peek.kind == "event" {
-        let package = EventPackage::from_files(&files, None)?;
-        Ok(LoadedPackage::Event(package, Some("development".into())))
-    } else {
-        let script = Script::from_files_auto(files)?;
-        Ok(LoadedPackage::Discovery(script, Some("development".into())))
-    }
+    let package = PluginPackage::from_files(&files, None)?;
+    Ok(LoadedPackage {
+        package,
+        trust_tier: Some("development".into()),
+    })
 }
 
 fn inspect(path: &Path) -> Result<(LoadedPackage, Fingerprint), Error> {
@@ -412,11 +407,14 @@ mod tests {
             r#"
 id = "local-test"
 version = "1.0.0"
-host_version = 2
+host_version = 3
 kind = "game_discovery"
 trust_tier = "development"
 permissions = ["game_discovery_read"]
-sources = ["custom_dir"]
+
+[[providers]]
+id = "custom_dir"
+label = "自选目录"
 "#,
         )
         .unwrap();
@@ -447,16 +445,8 @@ end"#;
         registry.approve_unsigned("local-test", digest).unwrap();
         let registry = Registry::new(true, Some(installed.clone()));
         assert!(registry.local_status().unwrap().items[0].enabled);
-        let mut settings = registry.settings("local-test").unwrap();
-        settings.sources.insert(Source::CustomDir, true);
-        settings
-            .custom_directories
-            .push(legion_common::plugin_discovery::CustomDirectory {
-                path: library.to_str().unwrap().into(),
-                enabled: true,
-            });
         registry
-            .replace("local-test", settings.revision, settings)
+            .approve_user_directory("local-test", library.to_str().unwrap())
             .unwrap();
         let scan = registry.scan(false).unwrap();
         assert_eq!(scan.candidates.len(), 1, "{scan:?}");
@@ -484,7 +474,7 @@ end"#;
             r#"
 id = "quick-local"
 version = "1.0.0"
-host_version = 2
+host_version = 3
 kind = "event"
 title = "快捷本地扩展"
 trust_tier = "development"
