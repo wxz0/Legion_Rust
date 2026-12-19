@@ -7,7 +7,7 @@ param(
     [string]$Title = '',
     [string]$Body = '',
     [string]$TargetCommitish = 'main',
-    [string[]]$Assets = @('Legion-Setup.exe', 'update.json', 'update.sig', 'SHA256SUMS.txt')
+    [string[]]$Assets = @('Legion-Setup.exe', 'SHA256SUMS.txt', 'update.sig', 'update.json')
 )
 
 $ErrorActionPreference = 'Stop'
@@ -29,15 +29,19 @@ try {
     }
     $api = "https://gitee.com/api/v5/repos/$GiteeRepository"
     $encodedTag = [Uri]::EscapeDataString($Tag)
+    $limits = @{ ConnectionTimeoutSeconds = 20; OperationTimeoutSeconds = 45 }
+    $read = $limits + @{ MaximumRetryCount = 2; RetryIntervalSec = 3 }
 
+    Write-Output "Looking up Gitee release $GiteeRepository/$Tag."
     try {
-        $release = Invoke-RestMethod -Uri "$api/releases/tags/$encodedTag" -Headers $headers
+        $release = Invoke-RestMethod -Uri "$api/releases/tags/$encodedTag" -Headers $headers @read
     } catch {
         if ([int]$_.Exception.Response.StatusCode -ne 404) { throw }
         $release = $null
     }
     # Gitee also returns HTTP 200 with a JSON null for an existing tag without a release.
     if ($null -eq $release) {
+        Write-Output "Creating Gitee release $Tag."
         $payload = @{
             access_token = $Token
             tag_name = $Tag
@@ -46,7 +50,7 @@ try {
             target_commitish = $TargetCommitish
             prerelease = $false
         } | ConvertTo-Json -Compress
-        $release = Invoke-RestMethod -Method Post -Uri "$api/releases" -Headers $headers `
+        $release = Invoke-RestMethod -Method Post -Uri "$api/releases" -Headers $headers @limits `
             -ContentType 'application/json; charset=utf-8' -Body $payload
     }
 
@@ -56,32 +60,32 @@ try {
     Write-Output "Using Gitee release id $($release.id) for $Tag."
 
     $files = "$api/releases/$($release.id)/attach_files"
-    $attachments = Invoke-RestMethod -Uri $files -Headers $headers
+    $attachments = Invoke-RestMethod -Uri $files -Headers $headers @read
     foreach ($name in $Assets) {
         $path = Join-Path $directoryPath $name
         $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
         $url = "https://gitee.com/$GiteeRepository/releases/download/$encodedTag/$name"
         $existing = $attachments | Where-Object name -CEQ $name
         if ($existing) {
-            $download = Invoke-WebRequest -Uri $url
+            $download = Invoke-WebRequest -Uri $url @read
             if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($download.RawContentStream)) -eq $hash) {
                 Write-Output "Already synchronized $name."
                 continue
             }
             if ($Tag -cne 'catalog' -or !$existing.id) { throw "Refusing to replace $Tag/$name." }
-            Invoke-RestMethod -Method Delete -Uri "$files/$($existing.id)" -Headers $headers | Out-Null
+            Invoke-RestMethod -Method Delete -Uri "$files/$($existing.id)" -Headers $headers @limits | Out-Null
         }
         Write-Output "Uploading $name."
         # Bound stalled transfers on the cross-region runner. Do not log the response body or credentials.
         $sink = if ($IsWindows) { 'NUL' } else { '/dev/null' }
         $status = "form-string = `"access_token=$Token`"" | & curl --config - `
-            --silent --show-error --connect-timeout 20 --max-time 300 `
+            --http1.1 --header 'Expect:' --silent --show-error --connect-timeout 20 --max-time 300 `
             --output $sink --write-out "%{http_code}" --form "file=@$path" $files
         if ($LASTEXITCODE -ne 0 -or $status -notmatch '^2[0-9][0-9]$') {
             throw "Upload of $name failed (curl $LASTEXITCODE, HTTP $status)."
         }
         Write-Output "Verifying $name."
-        $download = Invoke-WebRequest -Uri $url -MaximumRetryCount 3 -RetryIntervalSec 3
+        $download = Invoke-WebRequest -Uri $url @read
         if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($download.RawContentStream)) -ne $hash) {
             throw "Gitee SHA-256 mismatch for $Tag/$name."
         }
