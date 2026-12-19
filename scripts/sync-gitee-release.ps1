@@ -46,6 +46,11 @@ try {
         }
     }
 
+    if (!$release.id) {
+        throw "Gitee did not return a release id for $Tag."
+    }
+    Write-Output "Using Gitee release id $($release.id) for $Tag."
+
     $attachments = @()
     try {
         $attachments = @(Invoke-RestMethod -Method Get -Uri "$api/releases/$($release.id)/attach_files?$query" -Headers $headers)
@@ -57,7 +62,7 @@ try {
             Invoke-RestMethod -Method Delete -Uri "$api/releases/$($release.id)/attach_files/$($attachment.id)?$query" -Headers $headers | Out-Null
         }
         $path = Join-Path $directoryPath $name
-        Invoke-RestMethod -Method Post -Uri "$api/releases/$($release.id)/attach_files" -Headers $headers `
+        Invoke-RestMethod -Method Post -Uri "$api/releases/$($release.id)/attach_files?$query" -Headers $headers `
             -Form @{ access_token = $Token; file = Get-Item -LiteralPath $path } | Out-Null
     }
 
