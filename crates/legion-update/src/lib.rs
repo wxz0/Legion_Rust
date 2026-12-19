@@ -88,13 +88,18 @@ fn mirror_url(source: UpdateSource, repo: &str, canonical: &str) -> Result<Strin
         return Err(TrustError::Url.into());
     }
     if source == UpdateSource::Gitee {
-        url.set_host(Some(source.host())).map_err(|_| TrustError::Url)?;
+        url.set_host(Some(source.host()))
+            .map_err(|_| TrustError::Url)?;
         let path = url.path();
         let github_prefix = format!("/{repo}/");
         if !path.starts_with(&github_prefix) {
             return Err(TrustError::Url.into());
         }
-        url.set_path(&format!("/{}{}", source.repository(repo), &path[github_prefix.len()..]));
+        url.set_path(&format!(
+            "/{}{}",
+            source.repository(repo),
+            &path[github_prefix.len()..]
+        ));
     }
     Ok(url.to_string())
 }
@@ -405,7 +410,13 @@ impl Downloads {
     ) -> Result<(Vec<u8>, Vec<u8>), Error> {
         let base = format!("{}{prefix}", source.base(repo));
         let manifest = self
-            .fetch(source, repo, prefix, &format!("{base}{payload}"), MAX_FILE_SIZE)
+            .fetch(
+                source,
+                repo,
+                prefix,
+                &format!("{base}{payload}"),
+                MAX_FILE_SIZE,
+            )
             .await?;
         let signature = self
             .fetch(source, repo, prefix, &format!("{base}{signature}"), 64)
@@ -516,8 +527,7 @@ fn validate_source_url(
                 || !url[expected.len()..].split('/').all(|part| {
                     !matches!(part, "" | "." | "..")
                         && part.bytes().all(|ch| {
-                            ch.is_ascii_alphanumeric()
-                                || matches!(ch, b'-' | b'_' | b'.' | b'+')
+                            ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_' | b'.' | b'+')
                         })
                 })
             {
@@ -673,13 +683,7 @@ mod tests {
         ] {
             let url = Url::parse(target).unwrap();
             assert!(
-                check_redirect(
-                    UpdateSource::Gitee,
-                    &url,
-                    RELEASE_REPO,
-                    "Legion-Setup.exe"
-                )
-                .is_ok(),
+                check_redirect(UpdateSource::Gitee, &url, RELEASE_REPO, "Legion-Setup.exe").is_ok(),
                 "{url}"
             );
         }
@@ -694,13 +698,8 @@ mod tests {
         ] {
             let url = Url::parse(target).unwrap();
             assert!(
-                check_redirect(
-                    UpdateSource::Gitee,
-                    &url,
-                    RELEASE_REPO,
-                    "Legion-Setup.exe"
-                )
-                .is_err(),
+                check_redirect(UpdateSource::Gitee, &url, RELEASE_REPO, "Legion-Setup.exe")
+                    .is_err(),
                 "{url}"
             );
         }
