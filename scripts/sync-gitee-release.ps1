@@ -78,11 +78,14 @@ try {
         Write-Output "Uploading $name."
         # Bound stalled transfers on the cross-region runner. Do not log the response body or credentials.
         $sink = if ($IsWindows) { 'NUL' } else { '/dev/null' }
-        $status = "form-string = `"access_token=$Token`"" | & curl --config - `
-            --http1.1 --header 'Expect:' --silent --show-error --connect-timeout 20 --max-time 300 `
-            --output $sink --write-out "%{http_code}" --form "file=@$path" $files
-        if ($LASTEXITCODE -ne 0 -or $status -notmatch '^2[0-9][0-9]$') {
-            throw "Upload of $name failed (curl $LASTEXITCODE, HTTP $status)."
+        $timeout = if ((Get-Item -LiteralPath $path).Length -gt 1MB) { 1200 } else { 120 }
+        $report = "form-string = `"access_token=$Token`"" | & curl --config - `
+            --http1.1 --header 'Expect:' --silent --show-error --connect-timeout 20 --max-time $timeout `
+            --speed-limit 1024 --speed-time 90 --output $sink --form "file=@$path" `
+            --write-out "%{http_code} %{size_upload} bytes sent in %{time_total}s" $files
+        Write-Output "Gitee HTTP $report"
+        if ($LASTEXITCODE -ne 0 -or $report -notmatch '^2[0-9][0-9] ') {
+            throw "Upload of $name failed (curl $LASTEXITCODE, HTTP $report)."
         }
         Write-Output "Verifying $name."
         $download = Invoke-WebRequest -Uri $url @read

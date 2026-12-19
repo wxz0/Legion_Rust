@@ -62,7 +62,7 @@ Legion Rust 强制区分**应用发布签名**与**官方插件签名**两套独
 
 正式 Release 会先发布到 GitHub，再由 `scripts/sync-gitee-release.ps1` 将相同附件同步到 Gitee Release。主程序和官方插件都使用相同的同步方式，附件内容和 SHA-256 必须一致。
 
-客户端按照 Windows 区域设置选择首选更新源。`zh-CN` 优先 Gitee，其他区域优先 GitHub。首选源请求失败时会自动尝试另一个源。调试时可以设置 `LEGION_UPDATE_SOURCE=github` 或 `LEGION_UPDATE_SOURCE=gitee` 强制选择源。
+客户端按照 Windows 区域设置选择首选更新源。区域名以 `-CN` 结尾时优先 Gitee，其他区域优先 GitHub。调试时可以设置 `LEGION_UPDATE_SOURCE=github` 或 `LEGION_UPDATE_SOURCE=gitee` 指定优先顺序。清单、安装包、插件目录和插件包下载失败时会尝试另一个源。Gitee 通过仓库的 `releases/latest` API 解析稳定版标签，再从对应的 Release 下载清单。两端共用同一套签名文件和校验规则。
 
 Gitee 同步需要在 GitHub 仓库配置：
 
@@ -72,4 +72,18 @@ Gitee 同步需要在 GitHub 仓库配置：
 | `GITEE_PLUGIN_REPOSITORY` | 官方插件 Gitee 仓库，默认使用 `cxzwn/legion-rust-plugins` |
 | `GITEE_TOKEN` | 具备对应 Gitee 仓库 Release 写入权限的 Personal Access Token |
 
-主程序发布工作流会在缺少 `GITEE_TOKEN` 时停止，避免出现 GitHub 已发布而 Gitee 未同步的半完成版本。插件仓库发布后，可以通过 `sync-plugin-gitee.yml` 手动触发同步，也可以由插件仓库向主仓库发送 `repository_dispatch` 类型 `plugin-release` 的事件。
+两个 GitHub 仓库均需设置 `GITEE_TOKEN`。主程序发版工作流和插件仓库的发布工作流均在发布前检查令牌是否存在。插件仓库在发布后自动同步插件包和 `catalog`。主程序正式发布仍需使用允许部署到 `release` 环境的版本标签。
+
+### 补传已发布的附件
+
+在主仓库 Actions 中选择 **Mirror published releases to Gitee**，从 `main` 手动运行。此流程仅下载 GitHub 已发布的文件，不使用签名私钥，不改动 GitHub 标签和发行版。
+
+| `tag` 参数 | 同步内容 |
+| --- | --- |
+| `all` | 最新主程序和整个插件库，两项任务独立运行 |
+| `v0.1.4` 等稳定版标签 | 指定主程序版本 |
+| `plugins` | 所有正式插件包及目录 |
+| `game-library-scanner-v1.0.0` 等插件标签 | 指定插件版本 |
+| `catalog` | 官方插件目录和签名 |
+
+同步脚本会回下载 Gitee 文件并检查 SHA-256。网络中断后可重试同一标签。已匹配的附件会跳过，正式版本的同名附件不一致时会停止。仅滚动更新的 `catalog` 允许替换内容。同步既有安装包不会改变其中的客户端代码。
