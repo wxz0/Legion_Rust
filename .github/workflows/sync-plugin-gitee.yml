@@ -15,7 +15,7 @@ on:
       target_repository:
         description: Gitee plugin repository
         required: false
-        default: wxz0/legion-rust-plugins
+        default: cxzwn/legion-rust-plugins
         type: string
   repository_dispatch:
     types: [plugin-release]
