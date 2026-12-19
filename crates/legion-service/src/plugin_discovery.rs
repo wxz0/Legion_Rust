@@ -507,7 +507,6 @@ impl Registry {
     }
 
     fn with_root<T>(&self, action: impl FnOnce(&Path) -> Result<T, Error>) -> Result<T, Error> {
-        #[cfg(test)]
         if self.mock
             && let Some(dir) = &self.isolated
         {
