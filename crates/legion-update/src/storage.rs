@@ -27,8 +27,8 @@ pub fn stage_installer(
 ) -> Result<PreparedInstaller, Error> {
     verify_sha256(
         bytes,
-        update.0.installer.size as u64,
-        &update.0.installer.sha256,
+        update.manifest.installer.size as u64,
+        &update.manifest.installer.sha256,
     )?;
     let (parent, _parents) = create_directories(root, &["updates"])?;
     let directory = Builder::new().prefix("setup-").tempdir_in(parent)?;
@@ -57,8 +57,8 @@ impl PreparedInstaller {
             .ok_or(Error::Metadata("installer has no open handle"))?;
         verify_sha256(
             file,
-            self.update.0.installer.size as u64,
-            &self.update.0.installer.sha256,
+            self.update.manifest.installer.size as u64,
+            &self.update.manifest.installer.sha256,
         )?;
         let executable = path
             .as_os_str()

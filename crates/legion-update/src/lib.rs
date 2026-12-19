@@ -16,8 +16,88 @@ pub use storage::{PreparedInstaller, install_plugin, stage_installer};
 
 pub const RELEASE_REPO: &str = "wxz0/Legion_Rust";
 pub const PLUGIN_REPO: &str = "wxz0/legion-rust-plugins";
+pub const GITEE_RELEASE_REPO: &str = "cxzwn/Legion_Rust";
+pub const GITEE_PLUGIN_REPO: &str = "cxzwn/legion-rust-plugins";
 const INSTALLER_NAME: &str = "Legion-Setup.exe";
 const MAX_INSTALLER: usize = 128 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UpdateSource {
+    #[default]
+    GitHub,
+    Gitee,
+}
+
+impl UpdateSource {
+    fn host(self) -> &'static str {
+        match self {
+            Self::GitHub => "github.com",
+            Self::Gitee => "gitee.com",
+        }
+    }
+
+    fn repository(self, repo: &str) -> &str {
+        match (self, repo) {
+            (Self::Gitee, RELEASE_REPO) => GITEE_RELEASE_REPO,
+            (Self::Gitee, PLUGIN_REPO) => GITEE_PLUGIN_REPO,
+            _ => repo,
+        }
+    }
+
+    fn base(self, repo: &str) -> String {
+        format!("https://{}/{}", self.host(), self.repository(repo))
+    }
+}
+
+fn source_order() -> [UpdateSource; 2] {
+    match std::env::var("LEGION_UPDATE_SOURCE")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "github" => [UpdateSource::GitHub, UpdateSource::Gitee],
+        "gitee" => [UpdateSource::Gitee, UpdateSource::GitHub],
+        _ if mainland_china_locale() => [UpdateSource::Gitee, UpdateSource::GitHub],
+        _ => [UpdateSource::GitHub, UpdateSource::Gitee],
+    }
+}
+
+#[cfg(windows)]
+fn mainland_china_locale() -> bool {
+    use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
+
+    let mut locale = [0u16; 85];
+    let length = unsafe { GetUserDefaultLocaleName(locale.as_mut_ptr(), locale.len() as i32) };
+    if length <= 1 {
+        return false;
+    }
+    String::from_utf16_lossy(&locale[..length as usize - 1])
+        .to_ascii_lowercase()
+        .ends_with("-cn")
+}
+
+#[cfg(not(windows))]
+fn mainland_china_locale() -> bool {
+    false
+}
+
+fn mirror_url(source: UpdateSource, repo: &str, canonical: &str) -> Result<String, Error> {
+    let mut url = Url::parse(canonical).map_err(|_| TrustError::Url)?;
+    if url.scheme() != "https" || url.host_str() != Some("github.com") {
+        return Err(TrustError::Url.into());
+    }
+    if source == UpdateSource::Gitee {
+        url.set_host(Some(source.host())).map_err(|_| TrustError::Url)?;
+        let path = url.path();
+        let github_prefix = format!("/{repo}/");
+        if !path.starts_with(&github_prefix) {
+            return Err(TrustError::Url.into());
+        }
+        url.set_path(&format!("/{}{}", source.repository(repo), &path[github_prefix.len()..]));
+    }
+    Ok(url.to_string())
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -45,7 +125,10 @@ struct Asset {
 }
 
 #[derive(Clone, Debug)]
-pub struct Update(UpdateManifest);
+pub struct Update {
+    manifest: UpdateManifest,
+    source: UpdateSource,
+}
 
 #[derive(Clone, Debug, Deserialize)]
 struct UpdateManifest {
@@ -65,27 +148,27 @@ struct UpdateManifest {
 
 impl Update {
     pub fn version(&self) -> &str {
-        &self.0.version
+        &self.manifest.version
     }
 
     pub fn published_at(&self) -> &str {
-        &self.0.published_at
+        &self.manifest.published_at
     }
 
     pub fn summary(&self) -> &str {
-        &self.0.summary
+        &self.manifest.summary
     }
 
     pub fn highlights(&self) -> &[String] {
-        &self.0.highlights
+        &self.manifest.highlights
     }
 
     pub fn notes_url(&self) -> &str {
-        &self.0.notes_url
+        &self.manifest.notes_url
     }
 
     pub fn installer_size(&self) -> usize {
-        self.0.installer.size
+        self.manifest.installer.size
     }
 }
 
@@ -161,13 +244,32 @@ impl Downloads {
     }
 
     pub async fn check_update(&self, current: &str) -> Result<Option<Update>, Error> {
+        let mut last_error = None;
+        for source in source_order() {
+            match self.check_update_from(source, current).await {
+                Ok(update) => return Ok(update),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error.expect("the update source list is non-empty"))
+    }
+
+    async fn check_update_from(
+        &self,
+        source: UpdateSource,
+        current: &str,
+    ) -> Result<Option<Update>, Error> {
         let prefix = "releases/latest/download/";
-        let (manifest, signature) = self
-            .pair(RELEASE_REPO, prefix, "update.json", "update.sig")
+        let (manifest_bytes, signature) = self
+            .pair(source, RELEASE_REPO, prefix, "update.json", "update.sig")
             .await?;
-        let mut update: UpdateManifest = serde_json::from_slice(&manifest)?;
-        SigningDomain::Release.verify(&update.key_id, &manifest, &signature)?;
-        Ok(update.validate(current)?.then_some(Update(update)))
+        let mut manifest: UpdateManifest = serde_json::from_slice(&manifest_bytes)?;
+        SigningDomain::Release.verify(&manifest.key_id, &manifest_bytes, &signature)?;
+        if !manifest.validate(current)? {
+            return Ok(None);
+        }
+        manifest.notes_url = mirror_url(source, RELEASE_REPO, &manifest.notes_url)?;
+        Ok(Some(Update { manifest, source }))
     }
 
     pub async fn download_installer(
@@ -189,12 +291,14 @@ impl Downloads {
         F: FnMut(usize, usize),
     {
         require_newer(update.version(), current)?;
-        let asset = &update.0.installer;
+        let asset = &update.manifest.installer;
+        let url = mirror_url(update.source, RELEASE_REPO, &asset.url)?;
         let installer = self
             .fetch_with_progress(
+                update.source,
                 RELEASE_REPO,
                 "releases/download/",
-                &asset.url,
+                &url,
                 asset.size,
                 |received| {
                     on_progress(received, asset.size);
@@ -206,17 +310,30 @@ impl Downloads {
     }
 
     pub async fn plugin_catalog(&self) -> Result<Catalog, Error> {
+        let mut last_error = None;
+        for source in source_order() {
+            match self.plugin_catalog_from(source).await {
+                Ok(catalog) => return Ok(catalog),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error.expect("the update source list is non-empty"))
+    }
+
+    async fn plugin_catalog_from(&self, source: UpdateSource) -> Result<Catalog, Error> {
         let (manifest, signature) = self
             .pair(
+                source,
                 PLUGIN_REPO,
                 "releases/download/catalog/",
                 "catalog.json",
                 "catalog.sig",
             )
             .await?;
-        let catalog: Catalog = serde_json::from_slice(&manifest)?;
+        let mut catalog: Catalog = serde_json::from_slice(&manifest)?;
         SigningDomain::Plugin.verify(&catalog.key_id, &manifest, &signature)?;
         catalog.validate()?;
+        catalog.source = source;
         Ok(catalog)
     }
 
@@ -231,24 +348,30 @@ impl Downloads {
             .compatible(id, host, app_version)
             .ok_or(Error::Metadata("no compatible plugin version"))?;
         let prefix = release.prefix(id);
+        let source = catalog.source;
+        let archive_url = mirror_url(source, PLUGIN_REPO, &release.archive_url)?;
+        let package_manifest_url = mirror_url(source, PLUGIN_REPO, &release.package_manifest_url)?;
+        let package_sig_url = mirror_url(source, PLUGIN_REPO, &release.package_sig_url)?;
         let archive = self
             .fetch(
+                source,
                 PLUGIN_REPO,
                 &prefix,
-                &release.archive_url,
+                &archive_url,
                 release.archive_size,
             )
             .await?;
         let manifest = self
             .fetch(
+                source,
                 PLUGIN_REPO,
                 &prefix,
-                &release.package_manifest_url,
+                &package_manifest_url,
                 MAX_FILE_SIZE,
             )
             .await?;
         let signature = self
-            .fetch(PLUGIN_REPO, &prefix, &release.package_sig_url, 64)
+            .fetch(source, PLUGIN_REPO, &prefix, &package_sig_url, 64)
             .await?;
         verify_sha256(
             archive.as_slice(),
@@ -274,41 +397,44 @@ impl Downloads {
 
     async fn pair(
         &self,
+        source: UpdateSource,
         repo: &str,
         prefix: &str,
         payload: &str,
         signature: &str,
     ) -> Result<(Vec<u8>, Vec<u8>), Error> {
-        let base = format!("https://github.com/{repo}/{prefix}");
+        let base = format!("{}{prefix}", source.base(repo));
         let manifest = self
-            .fetch(repo, prefix, &format!("{base}{payload}"), MAX_FILE_SIZE)
+            .fetch(source, repo, prefix, &format!("{base}{payload}"), MAX_FILE_SIZE)
             .await?;
         let signature = self
-            .fetch(repo, prefix, &format!("{base}{signature}"), 64)
+            .fetch(source, repo, prefix, &format!("{base}{signature}"), 64)
             .await?;
         Ok((manifest, signature))
     }
 
     async fn fetch(
         &self,
+        source: UpdateSource,
         repo: &str,
         prefix: &str,
         asset: &str,
         max: usize,
     ) -> Result<Vec<u8>, Error> {
-        self.fetch_with_progress(repo, prefix, asset, max, |_| {})
+        self.fetch_with_progress(source, repo, prefix, asset, max, |_| {})
             .await
     }
 
     async fn fetch_with_progress(
         &self,
+        source: UpdateSource,
         repo: &str,
         prefix: &str,
         asset: &str,
         max: usize,
         mut on_progress: impl FnMut(usize),
     ) -> Result<Vec<u8>, Error> {
-        validate_github_url(asset, repo, prefix)?;
+        validate_source_url(source, asset, repo, prefix)?;
         let mut url = Url::parse(asset).map_err(|_| TrustError::Url)?;
         let asset_name = url
             .path()
@@ -331,7 +457,7 @@ impl Downloads {
                 url = url
                     .join(location.ok_or(TrustError::Url)?)
                     .map_err(|_| TrustError::Url)?;
-                check_redirect(&url, repo, &asset_name)?;
+                check_redirect(source, &url, repo, &asset_name)?;
                 continue;
             }
             if response.status() != StatusCode::OK {
@@ -373,7 +499,41 @@ fn check_asset(hash: &str, size: usize, max: usize) -> Result<(), Error> {
     Ok(())
 }
 
-fn check_redirect(url: &Url, repo: &str, asset_name: &str) -> Result<(), Error> {
+fn validate_source_url(
+    source: UpdateSource,
+    url: &str,
+    repo: &str,
+    prefix: &str,
+) -> Result<(), Error> {
+    match source {
+        UpdateSource::GitHub => legion_trust::validate_github_url(url, repo, prefix),
+        UpdateSource::Gitee => {
+            let expected = format!("{}{prefix}", source.base(repo));
+            if !url.starts_with(&expected)
+                || url[expected.len()..].is_empty()
+                || url.contains('?')
+                || url.contains('#')
+                || !url[expected.len()..].split('/').all(|part| {
+                    !matches!(part, "" | "." | "..")
+                        && part.bytes().all(|ch| {
+                            ch.is_ascii_alphanumeric()
+                                || matches!(ch, b'-' | b'_' | b'.' | b'+')
+                        })
+                })
+            {
+                return Err(TrustError::Url.into());
+            }
+            Ok(())
+        }
+    }
+}
+
+fn check_redirect(
+    source: UpdateSource,
+    url: &Url,
+    repo: &str,
+    asset_name: &str,
+) -> Result<(), Error> {
     if url.scheme() != "https"
         || url.port().is_some()
         || url.fragment().is_some()
@@ -382,14 +542,24 @@ fn check_redirect(url: &Url, repo: &str, asset_name: &str) -> Result<(), Error> 
     {
         return Err(TrustError::Url.into());
     }
-    match url.host_str() {
-        Some("github.com") if url.path().rsplit('/').next() == Some(asset_name) => {
-            validate_github_url(url.as_str(), repo, "releases/download/")?;
+    match source {
+        UpdateSource::GitHub => match url.host_str() {
+            Some("github.com") if url.path().rsplit('/').next() == Some(asset_name) => {
+                validate_github_url(url.as_str(), repo, "releases/download/")?;
+            }
+            Some("release-assets.githubusercontent.com" | "objects.githubusercontent.com")
+                if url.path().starts_with("/github-production-release-asset/")
+                    || url.path().starts_with("/github-production-release-asset-") => {}
+            _ => return Err(TrustError::Url.into()),
+        },
+        UpdateSource::Gitee => {
+            let host = url.host_str().ok_or(TrustError::Url)?;
+            if !(host == "gitee.com" || host.ends_with(".gitee.com"))
+                || url.path().rsplit('/').next() != Some(asset_name)
+            {
+                return Err(TrustError::Url.into());
+            }
         }
-        Some("release-assets.githubusercontent.com" | "objects.githubusercontent.com")
-            if url.path().starts_with("/github-production-release-asset/")
-                || url.path().starts_with("/github-production-release-asset-") => {}
-        _ => return Err(TrustError::Url.into()),
     }
     Ok(())
 }
@@ -425,7 +595,10 @@ mod tests {
         value["future"] = json!({"enabled": true});
         let mut manifest: UpdateManifest = serde_json::from_value(value).unwrap();
         assert!(manifest.validate("0.1.0").unwrap());
-        let update = Update(manifest);
+        let update = Update {
+            manifest,
+            source: UpdateSource::GitHub,
+        };
         assert_eq!(update.published_at(), "2026-12-17");
         assert_eq!(update.summary(), "新增功能\n修复问题");
         assert_eq!(update.highlights(), ["更快的启动"]);
@@ -472,7 +645,62 @@ mod tests {
         ] {
             let url = Url::parse(target).unwrap();
             assert!(
-                check_redirect(&url, PLUGIN_REPO, "catalog.json").is_ok(),
+                check_redirect(UpdateSource::GitHub, &url, PLUGIN_REPO, "catalog.json").is_ok(),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn mirrors_canonical_release_urls_to_gitee() {
+        let url = mirror_url(
+            UpdateSource::Gitee,
+            RELEASE_REPO,
+            "https://github.com/wxz0/Legion_Rust/releases/download/v0.1.4/Legion-Setup.exe",
+        )
+        .unwrap();
+        assert_eq!(
+            url,
+            "https://gitee.com/wxz0/Legion_Rust/releases/download/v0.1.4/Legion-Setup.exe"
+        );
+    }
+
+    #[test]
+    fn accepts_gitee_release_asset_redirects() {
+        for target in [
+            "https://gitee.com/wxz0/Legion_Rust/releases/download/v0.1.4/Legion-Setup.exe",
+            "https://assets.gitee.com/releases/Legion-Setup.exe",
+        ] {
+            let url = Url::parse(target).unwrap();
+            assert!(
+                check_redirect(
+                    UpdateSource::Gitee,
+                    &url,
+                    RELEASE_REPO,
+                    "Legion-Setup.exe"
+                )
+                .is_ok(),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_redirects_outside_gitee_domains() {
+        for target in [
+            "https://gitee.com.example.org/releases/Legion-Setup.exe",
+            "https://evil.example.org/releases/Legion-Setup.exe",
+            "http://gitee.com/releases/Legion-Setup.exe",
+        ] {
+            let url = Url::parse(target).unwrap();
+            assert!(
+                check_redirect(
+                    UpdateSource::Gitee,
+                    &url,
+                    RELEASE_REPO,
+                    "Legion-Setup.exe"
+                )
+                .is_err(),
                 "{url}"
             );
         }
@@ -488,7 +716,7 @@ mod tests {
         ] {
             let url = Url::parse(target).unwrap();
             assert!(
-                check_redirect(&url, PLUGIN_REPO, "catalog.json").is_err(),
+                check_redirect(UpdateSource::GitHub, &url, PLUGIN_REPO, "catalog.json").is_err(),
                 "{url}"
             );
         }

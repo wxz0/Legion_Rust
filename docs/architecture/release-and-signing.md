@@ -57,3 +57,19 @@ Legion Rust 强制区分**应用发布签名**与**官方插件签名**两套独
 2. **安装包验证**：执行 `./scripts/build.ps1` 与 `./scripts/package.ps1` 验证安装包可正常构建。
 
 > 官方插件仓库的独立打包与验签流程见 [legion-rust-plugins](https://github.com/wxz0/legion-rust-plugins)。主仓库仅维护宿主、SDK 和插件安装校验逻辑。
+
+## 5. GitHub 与 Gitee 双源发布
+
+正式 Release 会先发布到 GitHub，再由 `scripts/sync-gitee-release.ps1` 将相同附件同步到 Gitee Release。主程序和官方插件都使用相同的同步方式，附件内容和 SHA-256 必须一致。
+
+客户端按照 Windows 区域设置选择首选更新源。`zh-CN` 优先 Gitee，其他区域优先 GitHub。首选源请求失败时会自动尝试另一个源。调试时可以设置 `LEGION_UPDATE_SOURCE=github` 或 `LEGION_UPDATE_SOURCE=gitee` 强制选择源。
+
+Gitee 同步需要在 GitHub 仓库配置：
+
+| 变量 / Secret | 用途 |
+| --- | --- |
+| `GITEE_REPOSITORY` | 主程序 Gitee 仓库，默认使用 `cxzwn/Legion_Rust` |
+| `GITEE_PLUGIN_REPOSITORY` | 官方插件 Gitee 仓库，默认使用 `cxzwn/legion-rust-plugins` |
+| `GITEE_TOKEN` | 具备对应 Gitee 仓库 Release 写入权限的 Personal Access Token |
+
+主程序发布工作流会在缺少 `GITEE_TOKEN` 时停止，避免出现 GitHub 已发布而 Gitee 未同步的半完成版本。插件仓库发布后，可以通过 `sync-plugin-gitee.yml` 手动触发同步，也可以由插件仓库向主仓库发送 `repository_dispatch` 类型 `plugin-release` 的事件。

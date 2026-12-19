@@ -1,0 +1,55 @@
+name: Sync Legion Rust plugins to Gitee
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Plugin GitHub Release tag to mirror
+        required: true
+        type: string
+      source_repository:
+        description: GitHub plugin repository
+        required: false
+        default: wxz0/legion-rust-plugins
+        type: string
+      target_repository:
+        description: Gitee plugin repository
+        required: false
+        default: wxz0/legion-rust-plugins
+        type: string
+  repository_dispatch:
+    types: [plugin-release]
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    runs-on: windows-2025
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+      PLUGIN_TAG: ${{ inputs.tag || github.event.client_payload.tag }}
+      PLUGIN_SOURCE_REPOSITORY: ${{ inputs.source_repository || github.event.client_payload.repository || 'wxz0/legion-rust-plugins' }}
+      PLUGIN_TARGET_REPOSITORY: ${{ inputs.target_repository || vars.GITEE_PLUGIN_REPOSITORY || 'cxzwn/legion-rust-plugins' }}
+    steps:
+      - uses: actions/checkout@v6.0.3
+        with:
+          persist-credentials: false
+      - name: Check sync inputs
+        shell: pwsh
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:PLUGIN_TAG)) { throw 'A plugin release tag is required.' }
+          if ([string]::IsNullOrWhiteSpace($env:GITEE_TOKEN)) { throw 'Configure the GITEE_TOKEN secret.' }
+      - name: Download plugin release
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path target/dist | Out-Null
+          gh release download $env:PLUGIN_TAG --repo $env:PLUGIN_SOURCE_REPOSITORY --dir target/dist --clobber
+          if ($LASTEXITCODE -ne 0) { throw 'Could not download the plugin release.' }
+      - name: Sync plugin release to Gitee
+        shell: pwsh
+        run: |
+          $assets = @(Get-ChildItem -LiteralPath target/dist -File | ForEach-Object Name)
+          if ($assets.Count -eq 0) { throw 'The plugin release contains no downloadable assets.' }
+          ./scripts/sync-gitee-release.ps1 -Tag $env:PLUGIN_TAG -GiteeRepository $env:PLUGIN_TARGET_REPOSITORY -Token $env:GITEE_TOKEN -Assets $assets

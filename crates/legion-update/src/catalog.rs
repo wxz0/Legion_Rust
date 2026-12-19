@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use legion_trust::{MAX_ARCHIVE_SIZE, TrustError, Version, is_plugin_id, validate_github_url};
 use serde::Deserialize;
 
-use crate::{Error, PLUGIN_REPO, check_asset, stable_version};
+use crate::{Error, PLUGIN_REPO, UpdateSource, check_asset, stable_version};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -13,6 +13,8 @@ pub struct Catalog {
     generated_at: String,
     pub(crate) key_id: String,
     plugins: Vec<CatalogPlugin>,
+    #[serde(skip, default)]
+    pub(crate) source: UpdateSource,
 }
 
 #[derive(Debug, Deserialize)]
