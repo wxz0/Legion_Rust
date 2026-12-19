@@ -54,7 +54,7 @@ Legion Rust 强制区分**应用发布签名**与**官方插件签名**两套独
 
 `.github/workflows/ci.yml` 在每次 Push 和 PR 上运行两个任务（`windows-2025`）：
 1. **Rust 质量检查**：`cargo fmt --all -- --check`、`cargo clippy --locked --workspace --all-targets -- -D warnings`、`cargo test --locked --workspace`。
-2. **安装包验证**：执行 `./scripts/build.ps1` 与 `./scripts/package.ps1` 验证安装包可正常构建。
+2. **安装包验证**：执行 `./scripts/build.ps1` 与 `./scripts/package.ps1` 验证安装包可正常构建。推送至 `main` 后，Windows CI 会在 Artifacts 中保留 7 天的 `Legion-Windows-x64-test-*` 测试包。构建只使用仓库变量中的两把验签公钥，不读取签名私钥。测试包不会覆盖已发布的同版本安装包。
 
 > 官方插件仓库的独立打包与验签流程见 [legion-rust-plugins](https://github.com/wxz0/legion-rust-plugins)。主仓库仅维护宿主、SDK 和插件安装校验逻辑。
 

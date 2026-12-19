@@ -40,6 +40,18 @@ jobs:
       - name: Prepare Rust
         run: rustup toolchain install stable --profile minimal
       - name: Compile the Windows installer
+        env:
+          LEGION_RELEASE_PUBLIC_KEY: ${{ vars.LEGION_RELEASE_PUBLIC_KEY }}
+          LEGION_PLUGIN_PUBLIC_KEY: ${{ vars.LEGION_PLUGIN_PUBLIC_KEY }}
         run: |
           ./scripts/build.ps1
-          ./scripts/package.ps1
+          ./scripts/package.ps1 -Output target/githurb_realease_test
+      - name: Save the main branch test installer
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: Legion-Windows-x64-test-${{ github.run_number }}
+          path: target/githurb_realease_test/Legion-Setup.exe
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
