@@ -96,7 +96,7 @@ fn mirror_url(source: UpdateSource, repo: &str, canonical: &str) -> Result<Strin
             return Err(TrustError::Url.into());
         }
         url.set_path(&format!(
-            "/{}{}",
+            "/{}/{}",
             source.repository(repo),
             &path[github_prefix.len()..]
         ));
@@ -517,7 +517,9 @@ fn validate_source_url(
     prefix: &str,
 ) -> Result<(), Error> {
     match source {
-        UpdateSource::GitHub => legion_trust::validate_github_url(url, repo, prefix),
+        UpdateSource::GitHub => {
+            legion_trust::validate_github_url(url, repo, prefix).map_err(Error::from)
+        }
         UpdateSource::Gitee => {
             let expected = format!("{}{prefix}", source.base(repo));
             if !url.starts_with(&expected)
@@ -671,14 +673,14 @@ mod tests {
         .unwrap();
         assert_eq!(
             url,
-            "https://gitee.com/wxz0/Legion_Rust/releases/download/v0.1.4/Legion-Setup.exe"
+            "https://gitee.com/cxzwn/Legion_Rust/releases/download/v0.1.4/Legion-Setup.exe"
         );
     }
 
     #[test]
     fn accepts_gitee_release_asset_redirects() {
         for target in [
-            "https://gitee.com/wxz0/Legion_Rust/releases/download/v0.1.4/Legion-Setup.exe",
+            "https://gitee.com/cxzwn/Legion_Rust/releases/download/v0.1.4/Legion-Setup.exe",
             "https://assets.gitee.com/releases/Legion-Setup.exe",
         ] {
             let url = Url::parse(target).unwrap();
