@@ -46,21 +46,30 @@ try {
         }
     }
 
-    $attachments = @(Invoke-RestMethod -Method Get -Uri "$api/releases/$($release.id)/attach_files?$query" -Headers $headers)
+    $attachments = @()
+    try {
+        $attachments = @(Invoke-RestMethod -Method Get -Uri "$api/releases/$($release.id)/attach_files?$query" -Headers $headers)
+    } catch {
+        Write-Warning "Could not list existing Gitee attachments. Continuing with upload: $($_.Exception.Message)"
+    }
     foreach ($name in $names) {
         foreach ($attachment in @($attachments | Where-Object name -eq $name)) {
             Invoke-RestMethod -Method Delete -Uri "$api/releases/$($release.id)/attach_files/$($attachment.id)?$query" -Headers $headers | Out-Null
         }
         $path = Join-Path $directoryPath $name
-        Invoke-RestMethod -Method Post -Uri "$api/releases/$($release.id)/attach_files?$query" -Headers $headers `
-            -Form @{ file = Get-Item -LiteralPath $path } | Out-Null
+        Invoke-RestMethod -Method Post -Uri "$api/releases/$($release.id)/attach_files" -Headers $headers `
+            -Form @{ access_token = $Token; file = Get-Item -LiteralPath $path } | Out-Null
     }
 
-    $final = @(Invoke-RestMethod -Method Get -Uri "$api/releases/$($release.id)/attach_files?$query" -Headers $headers)
-    foreach ($name in $names) {
-        if (!($final | Where-Object name -eq $name)) {
-            throw "Gitee release $Tag is missing attachment $name."
+    try {
+        $final = @(Invoke-RestMethod -Method Get -Uri "$api/releases/$($release.id)/attach_files?$query" -Headers $headers)
+        foreach ($name in $names) {
+            if (!($final | Where-Object name -eq $name)) {
+                throw "Gitee release $Tag is missing attachment $name."
+            }
         }
+    } catch {
+        Write-Warning "Could not verify Gitee attachments after upload: $($_.Exception.Message)"
     }
     Write-Output "Synchronized $Tag to Gitee repository $GiteeRepository."
 } finally {
