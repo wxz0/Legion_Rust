@@ -44,8 +44,15 @@ impl UpdateSource {
         }
     }
 
-    fn base(self, repo: &str) -> String {
-        format!("https://{}/{}", self.host(), self.repository(repo))
+    fn asset_base(self, repo: &str, prefix: &str) -> String {
+        format!("https://{}/{}/{prefix}", self.host(), self.repository(repo))
+    }
+
+    fn alternate(self) -> Self {
+        match self {
+            Self::GitHub => Self::Gitee,
+            Self::Gitee => Self::GitHub,
+        }
     }
 }
 
@@ -114,9 +121,9 @@ pub enum Error {
     Metadata(&'static str),
     #[error("could not parse the signed manifest")]
     Json(#[from] serde_json::Error),
-    #[error("connection to GitHub failed")]
+    #[error("connection to the update source failed")]
     Network(#[source] reqwest::Error),
-    #[error("GitHub returned HTTP {0}")]
+    #[error("update source returned HTTP {0}")]
     Http(StatusCode),
 }
 
@@ -264,9 +271,17 @@ impl Downloads {
         source: UpdateSource,
         current: &str,
     ) -> Result<Option<Update>, Error> {
-        let prefix = "releases/latest/download/";
+        let prefix = match source {
+            UpdateSource::GitHub => "releases/latest/download/".to_owned(),
+            UpdateSource::Gitee => {
+                let url =
+                    format!("https://gitee.com/api/v5/repos/{GITEE_RELEASE_REPO}/releases/latest");
+                let response = self.0.get(url).send().await.map_err(Error::Network)?;
+                gitee_release_prefix(&read_response(response, MAX_FILE_SIZE, |_| {}).await?)?
+            }
+        };
         let (manifest_bytes, signature) = self
-            .pair(source, RELEASE_REPO, prefix, "update.json", "update.sig")
+            .pair(source, RELEASE_REPO, &prefix, "update.json", "update.sig")
             .await?;
         let mut manifest: UpdateManifest = serde_json::from_slice(&manifest_bytes)?;
         SigningDomain::Release.verify(&manifest.key_id, &manifest_bytes, &signature)?;
@@ -297,21 +312,38 @@ impl Downloads {
     {
         require_newer(update.version(), current)?;
         let asset = &update.manifest.installer;
-        let url = mirror_url(update.source, RELEASE_REPO, &asset.url)?;
-        let installer = self
+        match self
+            .installer_from(update.source, asset, &mut on_progress)
+            .await
+        {
+            Ok(bytes) => Ok(bytes),
+            Err(_) => {
+                on_progress(0, asset.size);
+                self.installer_from(update.source.alternate(), asset, on_progress)
+                    .await
+            }
+        }
+    }
+
+    async fn installer_from(
+        &self,
+        source: UpdateSource,
+        asset: &Asset,
+        mut on_progress: impl FnMut(usize, usize),
+    ) -> Result<Vec<u8>, Error> {
+        let url = mirror_url(source, RELEASE_REPO, &asset.url)?;
+        let bytes = self
             .fetch_with_progress(
-                update.source,
+                source,
                 RELEASE_REPO,
                 "releases/download/",
                 &url,
                 asset.size,
-                |received| {
-                    on_progress(received, asset.size);
-                },
+                |received| on_progress(received, asset.size),
             )
             .await?;
-        verify_sha256(installer.as_slice(), asset.size as u64, &asset.sha256)?;
-        Ok(installer)
+        verify_sha256(bytes.as_slice(), asset.size as u64, &asset.sha256)?;
+        Ok(bytes)
     }
 
     pub async fn plugin_catalog(&self) -> Result<Catalog, Error> {
@@ -352,8 +384,28 @@ impl Downloads {
         let (plugin, release) = catalog
             .compatible(id, host, app_version)
             .ok_or(Error::Metadata("no compatible plugin version"))?;
-        let prefix = release.prefix(id);
         let source = catalog.source;
+        match self
+            .download_plugin_from(source, plugin, release, id, host)
+            .await
+        {
+            Ok(package) => Ok(package),
+            Err(_) => {
+                self.download_plugin_from(source.alternate(), plugin, release, id, host)
+                    .await
+            }
+        }
+    }
+
+    async fn download_plugin_from(
+        &self,
+        source: UpdateSource,
+        plugin: &CatalogPlugin,
+        release: &PluginRelease,
+        id: &str,
+        host: u32,
+    ) -> Result<VerifiedPackage, Error> {
+        let prefix = release.prefix(id);
         let archive_url = mirror_url(source, PLUGIN_REPO, &release.archive_url)?;
         let package_manifest_url = mirror_url(source, PLUGIN_REPO, &release.package_manifest_url)?;
         let package_sig_url = mirror_url(source, PLUGIN_REPO, &release.package_sig_url)?;
@@ -408,7 +460,7 @@ impl Downloads {
         payload: &str,
         signature: &str,
     ) -> Result<(Vec<u8>, Vec<u8>), Error> {
-        let base = format!("{}{prefix}", source.base(repo));
+        let base = source.asset_base(repo, prefix);
         let manifest = self
             .fetch(
                 source,
@@ -443,7 +495,7 @@ impl Downloads {
         prefix: &str,
         asset: &str,
         max: usize,
-        mut on_progress: impl FnMut(usize),
+        on_progress: impl FnMut(usize),
     ) -> Result<Vec<u8>, Error> {
         validate_source_url(source, asset, repo, prefix)?;
         let mut url = Url::parse(asset).map_err(|_| TrustError::Url)?;
@@ -454,7 +506,7 @@ impl Downloads {
             .ok_or(TrustError::Url)?
             .to_owned();
         for _ in 0..5 {
-            let mut response = self
+            let response = self
                 .0
                 .get(url.clone())
                 .send()
@@ -471,27 +523,45 @@ impl Downloads {
                 check_redirect(source, &url, repo, &asset_name)?;
                 continue;
             }
-            if response.status() != StatusCode::OK {
-                return Err(Error::Http(response.status()));
-            }
-            if response
-                .content_length()
-                .is_some_and(|len| len > max as u64)
-            {
-                return Err(TrustError::Limit("download size").into());
-            }
-            let mut body = Vec::new();
-            while let Some(chunk) = response.chunk().await.map_err(Error::Network)? {
-                if chunk.len() > max - body.len() {
-                    return Err(TrustError::Limit("download size").into());
-                }
-                body.extend_from_slice(&chunk);
-                on_progress(body.len());
-            }
-            return Ok(body);
+            return read_response(response, max, on_progress).await;
         }
         Err(TrustError::Url.into())
     }
+}
+
+fn gitee_release_prefix(bytes: &[u8]) -> Result<String, Error> {
+    #[derive(Deserialize)]
+    struct Release {
+        tag_name: String,
+    }
+    let release: Release = serde_json::from_slice(bytes)?;
+    let version = stable_version(release.tag_name.strip_prefix('v').ok_or(TrustError::Url)?)?;
+    Ok(format!("releases/download/v{version}/"))
+}
+
+async fn read_response(
+    mut response: reqwest::Response,
+    max: usize,
+    mut on_progress: impl FnMut(usize),
+) -> Result<Vec<u8>, Error> {
+    if response.status() != StatusCode::OK {
+        return Err(Error::Http(response.status()));
+    }
+    if response
+        .content_length()
+        .is_some_and(|len| len > max as u64)
+    {
+        return Err(TrustError::Limit("download size").into());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(Error::Network)? {
+        if chunk.len() > max - body.len() {
+            return Err(TrustError::Limit("download size").into());
+        }
+        body.extend_from_slice(&chunk);
+        on_progress(body.len());
+    }
+    Ok(body)
 }
 
 fn stable_version(value: &str) -> Result<Version, Error> {
@@ -521,7 +591,7 @@ fn validate_source_url(
             legion_trust::validate_github_url(url, repo, prefix).map_err(Error::from)
         }
         UpdateSource::Gitee => {
-            let expected = format!("{}{prefix}", source.base(repo));
+            let expected = source.asset_base(repo, prefix);
             if !url.starts_with(&expected)
                 || url[expected.len()..].is_empty()
                 || url.contains('?')
@@ -659,6 +729,60 @@ mod tests {
             assert!(
                 check_redirect(UpdateSource::GitHub, &url, PLUGIN_REPO, "catalog.json").is_ok(),
                 "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn constructs_valid_manifest_and_catalog_paths() {
+        for (source, repo, prefix, name, expected) in [
+            (
+                UpdateSource::GitHub,
+                RELEASE_REPO,
+                "releases/latest/download/",
+                "update.json",
+                "https://github.com/wxz0/Legion_Rust/releases/latest/download/update.json",
+            ),
+            (
+                UpdateSource::Gitee,
+                RELEASE_REPO,
+                "releases/download/v0.1.4/",
+                "update.sig",
+                "https://gitee.com/cxzwn/Legion_Rust/releases/download/v0.1.4/update.sig",
+            ),
+            (
+                UpdateSource::GitHub,
+                PLUGIN_REPO,
+                "releases/download/catalog/",
+                "catalog.json",
+                "https://github.com/wxz0/legion-rust-plugins/releases/download/catalog/catalog.json",
+            ),
+            (
+                UpdateSource::Gitee,
+                PLUGIN_REPO,
+                "releases/download/catalog/",
+                "catalog.sig",
+                "https://gitee.com/cxzwn/legion-rust-plugins/releases/download/catalog/catalog.sig",
+            ),
+        ] {
+            assert_eq!(
+                format!("{}{name}", source.asset_base(repo, prefix)),
+                expected
+            );
+            validate_source_url(source, expected, repo, prefix).unwrap();
+        }
+    }
+
+    #[test]
+    fn gitee_latest_accepts_only_stable_version_tags() {
+        assert_eq!(
+            gitee_release_prefix(br#"{"tag_name":"v0.1.4"}"#).unwrap(),
+            "releases/download/v0.1.4/"
+        );
+        for tag in ["v1.0.0-rc1", "v1.0.0+test", "0.1.4", "v1.0.0/../other"] {
+            assert!(
+                gitee_release_prefix(&serde_json::to_vec(&json!({"tag_name":tag})).unwrap())
+                    .is_err()
             );
         }
     }
