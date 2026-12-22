@@ -20,7 +20,15 @@ const PREFS: &str = r"Software\LegionRust";
 const PERSONALIZE: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const PRESET_BYTES: usize = 32 * 1024;
-pub const AUTO_UPDATE_CHECK_INTERVAL_SECS: u64 = 12 * 3600;
+pub const AUTO_UPDATE_CHECK_INTERVAL_SECS: u64 = 3 * 3600;
+/// Random spread applied to the interval (±10%) so clients do not hit the mirrors in lockstep.
+pub const AUTO_UPDATE_CHECK_JITTER_SECS: u64 = AUTO_UPDATE_CHECK_INTERVAL_SECS / 10;
+
+/// Maps any random `seed` onto `interval ± AUTO_UPDATE_CHECK_JITTER_SECS`.
+pub fn jittered_update_interval(seed: u64) -> u64 {
+    let span = AUTO_UPDATE_CHECK_JITTER_SECS * 2 + 1;
+    AUTO_UPDATE_CHECK_INTERVAL_SECS - AUTO_UPDATE_CHECK_JITTER_SECS + seed % span
+}
 
 pub fn power_presets() -> io::Result<Vec<PowerPreset>> {
     let mut data = vec![0u8; PRESET_BYTES];
@@ -314,6 +322,17 @@ mod tests {
         ));
         assert!(should_auto_check_update(true, 100, 99, interval));
         assert!(!should_auto_check_update(false, 0, 100, interval));
+    }
+
+    #[test]
+    fn jittered_interval_stays_within_ten_percent_of_three_hours() {
+        let (low, high) = (3 * 3600 - 1080, 3 * 3600 + 1080);
+        for seed in [0, 1, 1080, 2160, 2161, u64::MAX] {
+            let value = jittered_update_interval(seed);
+            assert!((low..=high).contains(&value), "{seed} -> {value}");
+        }
+        assert_eq!(jittered_update_interval(0), low);
+        assert_eq!(jittered_update_interval(2160), high);
     }
 
     #[test]

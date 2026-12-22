@@ -52,6 +52,8 @@ const HOST_VERSION: u32 = legion_plugin_sdk::HOST_VERSION as u32;
 const RELEASE: usize = 0;
 const REGISTRY: usize = 1;
 const LOCAL: usize = 2;
+/// How often a running UI re-evaluates whether the automatic update interval has elapsed.
+const AUTO_UPDATE_POLL_SECS: u64 = 10 * 60;
 
 type Result = std::result::Result<Output, String>;
 
@@ -229,6 +231,7 @@ pub(crate) struct Controls {
     local_allow_rollback: Cell<Option<bool>>,
     granting: Cell<bool>,
     rescan_requested: Cell<bool>,
+    update_timer: slint::Timer,
     output: mpsc::Sender<WorkerEvent>,
     incoming: mpsc::Receiver<WorkerEvent>,
 }
@@ -451,26 +454,51 @@ impl Controls {
         if self.mock {
             return;
         }
-        let handle = window.as_weak();
-        let control = Rc::downgrade(self);
-        slint::Timer::single_shot(Duration::from_secs(2), move || {
-            if let (Some(window), Some(control)) = (handle.upgrade(), control.upgrade())
-                && config::should_auto_check_update(
+        // Pick the jittered interval once per launch; re-rolling on every poll would bias
+        // checks toward the shortest interval.
+        let interval = config::jittered_update_interval(random_seed());
+        let check = |force: bool| {
+            let handle = window.as_weak();
+            let control = Rc::downgrade(self);
+            move || {
+                if let (Some(window), Some(control)) = (handle.upgrade(), control.upgrade()) {
+                    control.auto_check(&window.global::<Device>(), force, interval);
+                }
+            }
+        };
+        // Every launch checks once (still honouring the user's auto-check switch).
+        slint::Timer::single_shot(Duration::from_secs(2), check(true));
+        // Closing the window only hides it, so the UI can stay alive for days. Re-evaluate the
+        // interval periodically instead of checking once per process start.
+        self.update_timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_secs(AUTO_UPDATE_POLL_SECS),
+            check(false),
+        );
+    }
+
+    fn auto_check(&self, device: &Device, force: bool, interval: u64) {
+        if self.working.borrow()[RELEASE].is_some()
+            || device.get_release_downloading()
+            || device.get_release_prepared()
+            || !config::auto_check_update()
+            || !force
+                && !config::should_auto_check_update(
                     config::auto_check_update(),
                     config::last_update_check_at(),
                     unix_secs(),
-                    config::AUTO_UPDATE_CHECK_INTERVAL_SECS,
+                    interval,
                 )
-            {
-                control.start(
-                    &window.global::<Device>(),
-                    RELEASE,
-                    Job::Check { silent: true },
-                    Feedback::Quiet,
-                    "",
-                );
-            }
-        });
+        {
+            return;
+        }
+        self.start(
+            device,
+            RELEASE,
+            Job::Check { silent: true },
+            Feedback::Quiet,
+            "",
+        );
     }
 
     fn check_manually(&self, device: &Device) {
@@ -776,6 +804,7 @@ pub(crate) fn bind(window: &AppWindow, mock: bool) -> Rc<Controls> {
         local_allow_rollback: Default::default(),
         granting: Default::default(),
         rescan_requested: Default::default(),
+        update_timer: Default::default(),
         output,
         incoming,
     });
@@ -1225,6 +1254,14 @@ fn prune_pending(device: &Device, id: &str, settings: &Settings) {
         device.set_library_pending(next)
     });
     update_grant_counts(device);
+}
+
+/// A per-process random number from the std hasher's OS-seeded keys (no extra dependency).
+fn random_seed() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u64(unix_secs());
+    hasher.finish()
 }
 
 fn unix_secs() -> u64 {
@@ -1719,6 +1756,7 @@ mod tests {
             local_allow_rollback: Default::default(),
             granting: Default::default(),
             rescan_requested: Default::default(),
+            update_timer: Default::default(),
             output,
             incoming,
         })
