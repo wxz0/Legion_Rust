@@ -620,16 +620,75 @@ impl<H: Hardware> LegionService<H> {
     }
 
     pub async fn monitor(&self, mock: bool) {
+        const IDLE_TRIM_DELAY: std::time::Duration = std::time::Duration::from_secs(10);
+        self.monitor_with_idle_trim(mock, IDLE_TRIM_DELAY, || {
+            let trimmed = legion_hal::backends::memory::trim_current_process();
+            tracing::debug!(trimmed, "idle memory trim completed");
+        })
+        .await;
+    }
+
+    async fn monitor_with_idle_trim<F: FnMut()>(
+        &self,
+        mock: bool,
+        idle_trim_delay: std::time::Duration,
+        mut on_idle_trim: F,
+    ) {
         use legion_common::{Telemetry, Trigger};
         use legion_hal::backends::{telemetry::SystemTelemetry, wmi::ThermalReadings};
         use tokio::time::{Duration, MissedTickBehavior, interval};
 
         let mut background = self.background_sampling.subscribe();
+        let mut game_active = self.game_active.subscribe();
+        let mut needs_idle_trim = true;
         loop {
-            while !*background.borrow() && self.state.receiver_count() == 0 {
-                tokio::select! {
-                    () = self.monitor_requested.notified() => {},
-                    _ = background.changed() => {},
+            while !*background.borrow_and_update() && self.state.receiver_count() == 0 {
+                let in_game = *game_active.borrow_and_update();
+                if in_game {
+                    needs_idle_trim = true;
+                    tokio::select! {
+                        () = self.monitor_requested.notified() => {},
+                        _ = background.changed() => {},
+                        _ = game_active.changed() => {},
+                    }
+                } else if needs_idle_trim {
+                    tokio::select! {
+                        () = self.monitor_requested.notified() => {},
+                        _ = background.changed() => {},
+                        _ = game_active.changed() => {},
+                        () = tokio::time::sleep(idle_trim_delay) => {
+                            if !*background.borrow_and_update()
+                                && self.state.receiver_count() == 0
+                                && !*game_active.borrow_and_update()
+                            {
+                                needs_idle_trim = false;
+                                if !mock {
+                                    let wmi = self.hardware.lock().await.0.thermal_monitor();
+                                    if let Some(wmi) = wmi {
+                                        let _ = tokio::time::timeout(
+                                            Duration::from_secs(2),
+                                            wmi.free_unused_com(),
+                                        )
+                                        .await;
+                                    }
+                                }
+                                if !*background.borrow_and_update()
+                                    && self.state.receiver_count() == 0
+                                    && !*game_active.borrow_and_update()
+                                {
+                                    on_idle_trim();
+                                } else {
+                                    needs_idle_trim = true;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    tokio::select! {
+                        () = self.monitor_requested.notified() => {},
+                        _ = background.changed() => {},
+                        _ = game_active.changed() => {},
+                    }
                 }
             }
             let always_sample = *background.borrow_and_update();
@@ -707,7 +766,10 @@ impl<H: Hardware> LegionService<H> {
                     }
                 }
             }
+            drop(source);
+            drop(thermal);
             self.update_telemetry(Telemetry::default(), None);
+            needs_idle_trim = true;
             tracing::debug!("telemetry sampling stopped");
         }
     }
@@ -920,4 +982,84 @@ async fn control_state_subscription_does_not_request_samples() {
         (Some(PerformanceMode::Quiet), Some(true))
     );
     assert_eq!(service.state.receiver_count(), 0);
+}
+
+#[cfg(all(test, windows))]
+mod idle_trim_tests {
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
+
+    use super::*;
+
+    #[tokio::test]
+    async fn trims_once_when_idle_and_again_after_client_disconnects() {
+        let service = LegionService::new(legion_hal::MockHardware::default());
+        let trims = AtomicUsize::new(0);
+        let monitor = service.monitor_with_idle_trim(true, Duration::from_millis(35), || {
+            trims.fetch_add(1, Ordering::SeqCst);
+        });
+        let scenario = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(trims.load(Ordering::SeqCst), 1);
+
+            // Staying dormant must not trigger repeated trims.
+            tokio::time::sleep(Duration::from_millis(90)).await;
+            assert_eq!(trims.load(Ordering::SeqCst), 1);
+
+            // Opening and closing a UI subscription schedules one fresh idle trim.
+            let sub = service.subscribe(false);
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            assert_eq!(trims.load(Ordering::SeqCst), 1);
+            drop(sub);
+
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(trims.load(Ordering::SeqCst), 2);
+        };
+        tokio::select! {
+            () = monitor => unreachable!("monitor never exits"),
+            () = scenario => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn cancels_on_quick_reconnect_and_defers_while_game_is_active() {
+        let service = LegionService::new(legion_hal::MockHardware::default());
+        let trims = AtomicUsize::new(0);
+        let initial = service.subscribe(false);
+        let monitor = service.monitor_with_idle_trim(true, Duration::from_millis(60), || {
+            trims.fetch_add(1, Ordering::SeqCst);
+        });
+        let scenario = async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            drop(initial);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let reconnected = service.subscribe(false);
+            tokio::time::sleep(Duration::from_millis(90)).await;
+            assert_eq!(trims.load(Ordering::SeqCst), 0);
+
+            // Active game without UI/overlay must defer trimming until gameplay ends.
+            service.update_game_scheduler_status(GameSchedulerStatus {
+                enabled: true,
+                phase: GameSchedulerPhase::Active,
+                ..Default::default()
+            });
+            drop(reconnected);
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            assert_eq!(trims.load(Ordering::SeqCst), 0);
+
+            service.update_game_scheduler_status(GameSchedulerStatus {
+                enabled: true,
+                phase: GameSchedulerPhase::Idle,
+                ..Default::default()
+            });
+            tokio::time::sleep(Duration::from_millis(130)).await;
+            assert_eq!(trims.load(Ordering::SeqCst), 1);
+        };
+        tokio::select! {
+            () = monitor => unreachable!("monitor never exits"),
+            () = scenario => {}
+        }
+    }
 }

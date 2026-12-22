@@ -4,7 +4,9 @@ use futures_util::{Stream, StreamExt};
 use legion_common::{DriverStatus, HalError, HardwareEvent, PerformanceMode};
 use serde::{Deserialize, de::DeserializeOwned};
 use tokio::sync::{broadcast, mpsc, oneshot};
-use windows_sys::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use windows_sys::Win32::System::Com::{
+    COINIT_MULTITHREADED, CoFreeUnusedLibraries, CoInitializeEx, CoUninitialize,
+};
 use wmi::{IWbemClassWrapper, Variant, WMIConnection, WMIError};
 
 mod cpu_oc;
@@ -115,6 +117,16 @@ impl WmiHandle {
 
     pub fn event_sender(&self) -> broadcast::Sender<HardwareEvent> {
         self.events.clone()
+    }
+
+    pub async fn free_unused_com(&self) {
+        let _ = self
+            .run(|_context| {
+                // Safe: executes on the COM-initialized `legion-wmi` MTA thread.
+                unsafe { CoFreeUnusedLibraries() };
+                Ok(())
+            })
+            .await;
     }
 
     pub async fn thermal_readings(&self) -> ThermalReadings {

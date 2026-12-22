@@ -20,7 +20,7 @@ use windows_sys::{
         },
         System::{
             LibraryLoader::{GetModuleHandleW, GetProcAddress},
-            Memory::SetProcessWorkingSetSizeEx,
+            Memory::{GetProcessHeap, HeapCompact, SetProcessWorkingSetSizeEx},
             SystemInformation::{GetSystemTimeAsFileTime, GlobalMemoryStatusEx, MEMORYSTATUSEX},
             Threading::{
                 GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, GetProcessTimes,
@@ -76,6 +76,21 @@ impl Cooldown {
         }
         self.last = Some(now);
         true
+    }
+}
+
+/// Compacts the default process heap and asks Windows to trim the current
+/// process's working set while idle. Self-only and best-effort; never touches
+/// other processes or hardware state.
+pub fn trim_current_process() -> bool {
+    // Safety: operates strictly on the calling process's default serialized heap
+    // and its own working set.
+    unsafe {
+        let heap = GetProcessHeap();
+        if !heap.is_null() {
+            let _ = HeapCompact(heap, 0);
+        }
+        SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0) != 0
     }
 }
 
