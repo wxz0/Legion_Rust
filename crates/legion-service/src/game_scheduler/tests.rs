@@ -11,8 +11,8 @@ use std::{
 };
 
 use legion_common::{
-    AdvancedAction, ControlAction, Extensions, HalError, PerformanceMode, PowerLimit, PowerSetting,
-    Snapshot, game_scheduler::*,
+    AdvancedAction, ControlAction, Extensions, HalError, PerformanceMode, PowerLimit, PowerPlan,
+    PowerSetting, ProfileChanges, ProfileFan, Snapshot, game_scheduler::*,
 };
 use legion_hal::MockHardware;
 use tokio::time::Instant;
@@ -116,6 +116,12 @@ impl ActionExecutor for Executor {
     async fn apply_limits(&self, limits: Vec<PowerSetting>) -> Result<(), HalError> {
         ActionExecutor::apply_limits(&self.service, limits).await
     }
+    fn power_plan(&self) -> Option<String> {
+        ActionExecutor::power_plan(&self.service)
+    }
+    async fn replace_power_plan(&self, current: &str, next: &str) -> Result<bool, HalError> {
+        ActionExecutor::replace_power_plan(&self.service, current, next).await
+    }
     async fn clean_memory(
         &self,
         mode: MemoryCleanupMode,
@@ -192,6 +198,26 @@ impl TestRig {
     }
     fn phase(&self) -> GameSchedulerPhase {
         self.scheduler.status().phase
+    }
+    /// Stores PL1, the fan and the power plan in the default (active) profile.
+    async fn use_profile(&self, watts: u32, fan: ProfileFan, plan: PowerPlan) {
+        let service = &self.executor.service;
+        service.initialize_power_profiles(None).await;
+        service
+            .save_power_profile(
+                Some(legion_common::DEFAULT_POWER_PROFILE_ID.into()),
+                legion_common::DEFAULT_POWER_PROFILE_NAME.into(),
+                ProfileChanges {
+                    limits: Some(vec![PowerSetting {
+                        limit: PowerLimit::CpuPl1,
+                        watts,
+                    }]),
+                    fan: Some(fan),
+                    power_plan: Some(plan),
+                },
+            )
+            .await
+            .unwrap();
     }
     async fn exit(&mut self) {
         self.tick(&[], None).await;
@@ -275,13 +301,15 @@ async fn single_game_applies_once_and_restores_after_delay() {
 async fn custom_baseline_restores_limits_curve_and_full_speed() {
     let mut config = config();
     config.default_profile.target_mode = GameTargetMode::Custom(CustomThermalProfile {
-        power_limits: vec![PowerSetting {
-            limit: PowerLimit::CpuPl1,
-            watts: 55,
-        }],
-        fan_strategy: GameFanStrategy::FirmwareDefault,
+        power_profile: None,
     });
     let mut rig = TestRig::new(config);
+    rig.use_profile(55, ProfileFan::FirmwareDefault, PowerPlan::Quiet)
+        .await;
+    let balanced = PowerPlan::Balanced.guid().unwrap();
+    rig.executor
+        .service
+        .link_power_plan(PerformanceMode::Balanced);
     for action in [
         AdvancedAction::ActivateCustomMode,
         AdvancedAction::FanTable { levels: CURVE },
@@ -300,21 +328,30 @@ async fn custom_baseline_restores_limits_curve_and_full_speed() {
     assert_eq!(in_game.limits[0].watts, 55);
     assert_eq!(in_game.fan_table, Some(legion_common::DEFAULT_FAN_TABLE));
     assert_eq!(in_game.fan_full_speed, Some(false));
+    assert_eq!(
+        rig.executor.power_plan().as_deref(),
+        PowerPlan::Quiet.guid(),
+        "the game profile selects its plan"
+    );
     rig.exit().await;
     assert_eq!(rig.snapshot(), baseline);
+    assert_eq!(
+        rig.executor.power_plan().as_deref(),
+        Some(balanced),
+        "the plan from before the game is restored"
+    );
 }
 
 #[tokio::test]
 async fn custom_changes_on_battery_exit_are_deferred_until_ac() {
     let mut config = config();
     config.default_profile.target_mode = GameTargetMode::Custom(CustomThermalProfile {
-        power_limits: vec![PowerSetting {
-            limit: PowerLimit::CpuPl1,
-            watts: 55,
-        }],
-        fan_strategy: GameFanStrategy::Table { levels: CURVE },
+        // A missing id follows the active profile.
+        power_profile: Some("deleted".into()),
     });
     let mut rig = TestRig::new(config);
+    rig.use_profile(55, ProfileFan::Table { levels: CURVE }, PowerPlan::Keep)
+        .await;
     let baseline = rig.snapshot();
     rig.tick(&[game(1, "a")], None).await;
     assert_eq!(rig.mode(), Some(SoftwareMode::Custom));
@@ -327,6 +364,70 @@ async fn custom_changes_on_battery_exit_are_deferred_until_ac() {
     rig.env.ac.set(Some(true));
     rig.tick(&[], None).await;
     assert_eq!(rig.snapshot(), baseline);
+    assert!(!rig.journal.0.exists());
+}
+
+#[tokio::test]
+async fn manual_mode_and_its_linked_plan_survive_custom_game_exit() {
+    let mut config = config();
+    config.default_profile.target_mode = GameTargetMode::Custom(CustomThermalProfile::default());
+    let mut rig = TestRig::new(config);
+    rig.use_profile(55, ProfileFan::FirmwareDefault, PowerPlan::Performance)
+        .await;
+    rig.executor
+        .service
+        .link_power_plan(PerformanceMode::Balanced);
+    let mut events = rig.executor.service.game_manual_overrides();
+    rig.tick(&[game(1, "a")], None).await;
+    assert_eq!(
+        rig.executor.power_plan().as_deref(),
+        PowerPlan::Performance.guid()
+    );
+
+    rig.executor
+        .service
+        .set_performance(PerformanceMode::Quiet)
+        .await
+        .unwrap();
+    rig.scheduler
+        .manual_override(events.try_recv().unwrap())
+        .unwrap();
+    rig.exit().await;
+
+    assert_eq!(
+        rig.mode(),
+        Some(SoftwareMode::Standard(PerformanceMode::Quiet))
+    );
+    assert_eq!(
+        rig.executor.power_plan().as_deref(),
+        PowerPlan::Quiet.guid()
+    );
+    assert!(!rig.journal.0.exists());
+}
+
+#[tokio::test]
+async fn a_windows_plan_change_survives_game_cleanup_even_after_restart() {
+    let config = config();
+    let mut rig = TestRig::new(config.clone());
+    rig.use_profile(55, ProfileFan::FirmwareDefault, PowerPlan::Keep)
+        .await;
+    let before = rig.mode();
+    rig.tick(&[game(1, "a")], None).await;
+    let started = PowerPlan::Performance.guid().unwrap();
+    let manual = PowerPlan::Quiet.guid().unwrap();
+    assert_eq!(rig.executor.power_plan().as_deref(), Some(started));
+    assert!(
+        rig.executor
+            .replace_power_plan(started, manual)
+            .await
+            .unwrap()
+    );
+
+    rig.scheduler = GameScheduler::new(config, rig.journal.clone()).unwrap();
+    rig.tick(&[], None).await;
+
+    assert_eq!(rig.mode(), before);
+    assert_eq!(rig.executor.power_plan().as_deref(), Some(manual));
     assert!(!rig.journal.0.exists());
 }
 

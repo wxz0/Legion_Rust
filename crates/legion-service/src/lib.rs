@@ -8,6 +8,7 @@ mod gpu_oc;
 pub mod overlay_config;
 #[cfg(windows)]
 pub mod plugin_discovery;
+mod power_profiles;
 mod presets;
 #[cfg(any(windows, test))]
 mod user_config;
@@ -33,6 +34,7 @@ use game_scheduler::SoftwareMode;
 
 pub struct LegionService<H> {
     hardware: Mutex<(H, Arbiter, gpu_oc::Guard)>,
+    profiles: std::sync::Mutex<power_profiles::Store>,
     gpu_changed: Notify,
     state: watch::Sender<Snapshot>,
     control_state: watch::Sender<(Option<PerformanceMode>, Option<bool>)>,
@@ -67,6 +69,7 @@ impl<H: Hardware> LegionService<H> {
         let (state, _) = watch::channel(snapshot);
         Self {
             hardware: Mutex::new((hardware, Arbiter::default(), gpu_oc::Guard::default())),
+            profiles: std::sync::Mutex::new(power_profiles::Store::default()),
             gpu_changed: Notify::new(),
             state,
             control_state,
@@ -152,6 +155,27 @@ impl<H: Hardware> LegionService<H> {
         }
         let mut controlled = self.hardware.lock().await;
         let (hardware, arbiter, gpu) = &mut *controlled;
+        let before = hardware.snapshot().advanced.custom_power;
+        let result = self.write_limits(hardware, arbiter, &origin, &limits).await;
+        let snapshot = self.publish(gpu.snapshot(hardware.snapshot()));
+        if result.is_ok()
+            && origin == ControlOrigin::User
+            && before != snapshot.advanced.custom_power
+        {
+            let _ = self.manual_overrides.send(ManualOverrideEvent::ThermalMode);
+        }
+        result.map(|()| snapshot)
+    }
+
+    /// Writes a validated set of Custom-mode limits while the hardware lock is held, rolling
+    /// back on a failed write. The caller publishes the resulting snapshot.
+    async fn write_limits(
+        &self,
+        hardware: &mut H,
+        arbiter: &mut Arbiter,
+        origin: &ControlOrigin,
+        limits: &[PowerSetting],
+    ) -> Result<(), HalError> {
         let before = hardware.snapshot();
         let active = before
             .advanced
@@ -159,7 +183,7 @@ impl<H: Hardware> LegionService<H> {
             .as_ref()
             .filter(|power| power.active)
             .ok_or(HalError::Unsupported)?;
-        let changes = presets::plan(&active.limits, &limits)?;
+        let changes = presets::plan(&active.limits, limits)?;
         let action = |setting: PowerSetting| AdvancedAction::PowerLimit {
             limit: setting.limit,
             watts: setting.watts,
@@ -171,7 +195,7 @@ impl<H: Hardware> LegionService<H> {
                 &ControlAction::Device {
                     command: action(requested),
                 },
-                &origin,
+                origin,
                 Instant::now(),
             )?;
         }
@@ -196,7 +220,6 @@ impl<H: Hardware> LegionService<H> {
                         tracing::warn!(%restore, "could not restore power limit after applying preset");
                     }
                 }
-                self.publish(gpu.snapshot(hardware.snapshot()));
                 return Err(error);
             }
             applied.push(previous);
@@ -210,12 +233,9 @@ impl<H: Hardware> LegionService<H> {
                 &before,
                 Instant::now(),
             );
-            if origin == ControlOrigin::User {
-                let _ = self.manual_overrides.send(ManualOverrideEvent::ThermalMode);
-            }
             self.lease_changed.notify_one();
         }
-        Ok(self.publish(gpu.snapshot(hardware.snapshot())))
+        Ok(())
     }
 
     pub async fn apply(
@@ -233,7 +253,7 @@ impl<H: Hardware> LegionService<H> {
         let (hardware, arbiter, gpu) = &mut *controlled;
         let before = hardware.snapshot();
         arbiter.check(&action, &origin, Instant::now())?;
-        let result = match &action {
+        let mut result = match &action {
             ControlAction::Device { command } if command.is_gpu_oc() => {
                 gpu.command(hardware, command).await
             }
@@ -250,12 +270,30 @@ impl<H: Hardware> LegionService<H> {
             gpu.reconcile(hardware, false).await;
         }
         self.gpu_changed.notify_one();
-        let snapshot = self.publish(gpu.snapshot(hardware.snapshot()));
         if result.is_ok() {
+            // Entering Custom from the UI or an automation rule loads the active profile. The
+            // game scheduler writes its own resolved profile and tracks exact expected state.
+            let load_profile = matches!(
+                action,
+                ControlAction::Device {
+                    command: AdvancedAction::ActivateCustomMode
+                }
+            ) && matches!(origin, ControlOrigin::User | ControlOrigin::Pipeline);
+            if let ControlAction::Performance { mode } = action
+                && origin != ControlOrigin::GameScheduler
+            {
+                self.link_power_plan(mode);
+                self.set_power_profile_apply_failed(false);
+            }
             self.record_write(&action, &origin);
-            arbiter.set(action, origin, &before, Instant::now());
+            arbiter.set(action, origin.clone(), &before, Instant::now());
             self.lease_changed.notify_one();
+            if load_profile {
+                result = self.write_active_profile(hardware, arbiter, &origin).await;
+                self.set_power_profile_apply_failed(result.is_err());
+            }
         }
+        let snapshot = self.publish(gpu.snapshot(hardware.snapshot()));
         result.map(|()| snapshot)
     }
 
@@ -606,6 +644,22 @@ impl<H: Hardware> LegionService<H> {
         if external && let Some(mode) = SoftwareMode::from_snapshot(&after) {
             arbiter.set(mode.action(), ControlOrigin::User, &after, now);
             let _ = self.manual_overrides.send(ManualOverrideEvent::ThermalMode);
+            if let SoftwareMode::Standard(mode) = mode {
+                self.link_power_plan(mode);
+                self.set_power_profile_apply_failed(false);
+            }
+            // Fn+Q into Custom loads the active profile like the UI does.
+            if mode == SoftwareMode::Custom {
+                let result = self
+                    .write_active_profile(hardware, arbiter, &ControlOrigin::User)
+                    .await;
+                self.set_power_profile_apply_failed(result.is_err());
+                if let Err(error) = result {
+                    tracing::warn!(%error, "could not apply the active power profile after Fn+Q");
+                }
+                self.publish(gpu.snapshot(hardware.snapshot()));
+                return external;
+            }
         }
         self.publish(after);
         external
@@ -840,6 +894,8 @@ mod preset_transactions {
     struct InjectFailure {
         inner: MockHardware,
         attempts: Vec<PowerLimit>,
+        fail_limit_at: Option<usize>,
+        fail_fan: bool,
     }
 
     impl Hardware for InjectFailure {
@@ -858,13 +914,18 @@ mod preset_transactions {
             if let AdvancedAction::PowerLimit { limit, .. } = action {
                 self.attempts.push(limit);
                 self.inner.apply_advanced(action).await?;
-                if self.attempts.len() == 4 {
+                if self.fail_limit_at == Some(self.attempts.len()) {
                     // Simulate a firmware write that changed the setting but failed verification.
                     return Err(HalError::Backend("injected readback failure".into()));
                 }
                 Ok(())
             } else {
-                self.inner.apply_advanced(action).await
+                let fan_write = matches!(action, AdvancedAction::FanTable { .. });
+                self.inner.apply_advanced(action).await?;
+                if fan_write && std::mem::take(&mut self.fail_fan) {
+                    return Err(HalError::Backend("injected fan readback failure".into()));
+                }
+                Ok(())
             }
         }
     }
@@ -875,6 +936,8 @@ mod preset_transactions {
         let service = LegionService::new(InjectFailure {
             inner: MockHardware::default(),
             attempts: Vec::new(),
+            fail_limit_at: Some(4),
+            fail_fan: false,
         });
         let before = service
             .apply_advanced(AdvancedAction::ActivateCustomMode)
@@ -911,6 +974,109 @@ mod preset_transactions {
             hardware.snapshot().advanced.custom_power,
             before.advanced.custom_power
         );
+    }
+
+    #[tokio::test]
+    async fn failed_profile_switch_restores_hardware_and_only_commits_on_retry() {
+        use legion_common::{PowerPlan, ProfileChanges, ProfileFan};
+
+        let service = LegionService::new(InjectFailure {
+            inner: MockHardware::default(),
+            attempts: Vec::new(),
+            fail_limit_at: None,
+            fail_fan: false,
+        });
+        service.initialize_power_profiles(None).await;
+        service
+            .apply_advanced(AdvancedAction::ActivateCustomMode)
+            .await
+            .unwrap();
+        let created = service
+            .save_power_profile(
+                None,
+                "Game".into(),
+                ProfileChanges {
+                    limits: Some(vec![PowerSetting {
+                        limit: PowerLimit::CpuPl1,
+                        watts: 50,
+                    }]),
+                    fan: Some(ProfileFan::Table {
+                        levels: [1, 1, 2, 3, 4, 5, 6, 8, 9, 10],
+                    }),
+                    power_plan: Some(PowerPlan::Quiet),
+                },
+            )
+            .await
+            .unwrap();
+        let profiles = created.extensions.unwrap().power_profiles.unwrap();
+        let candidate = profiles.profiles[1].id.clone();
+        let before = service.snapshot();
+        let previous_plan = service.active_power_plan();
+        service.hardware.lock().await.0.fail_fan = true;
+        assert!(
+            service
+                .set_active_power_profile(candidate.clone())
+                .await
+                .is_err()
+        );
+        assert_eq!(service.snapshot(), before);
+        assert_eq!(service.active_power_plan(), previous_plan);
+
+        let applied = service
+            .set_active_power_profile(candidate.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            applied.extensions.unwrap().power_profiles.unwrap().active,
+            candidate
+        );
+        assert_eq!(
+            service.active_power_plan().as_deref(),
+            PowerPlan::Quiet.guid()
+        );
+        assert_eq!(applied.advanced.custom_power.unwrap().limits[0].watts, 50);
+    }
+
+    #[tokio::test]
+    async fn a_profile_failure_on_custom_entry_is_reported_and_can_be_retried() {
+        use legion_common::{
+            DEFAULT_POWER_PROFILE_ID, DEFAULT_POWER_PROFILE_NAME, ProfileChanges, ProfileFan,
+        };
+
+        let service = LegionService::new(InjectFailure {
+            inner: MockHardware::default(),
+            attempts: Vec::new(),
+            fail_limit_at: None,
+            fail_fan: true,
+        });
+        service.initialize_power_profiles(None).await;
+        service
+            .save_power_profile(
+                Some(DEFAULT_POWER_PROFILE_ID.into()),
+                DEFAULT_POWER_PROFILE_NAME.into(),
+                ProfileChanges {
+                    fan: Some(ProfileFan::Table {
+                        levels: [1, 1, 2, 3, 4, 5, 6, 8, 9, 10],
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            service
+                .apply_advanced(AdvancedAction::ActivateCustomMode)
+                .await
+                .is_err()
+        );
+        let failed = service.snapshot();
+        assert!(failed.advanced.custom_power.unwrap().active);
+        assert!(failed.extensions.unwrap().power_profile_apply_failed);
+        let retried = service
+            .set_active_power_profile(DEFAULT_POWER_PROFILE_ID.into())
+            .await
+            .unwrap();
+        assert!(!retried.extensions.unwrap().power_profile_apply_failed);
     }
 }
 

@@ -1,9 +1,10 @@
 import { Palette, ScrollView } from "std-widgets.slint";
-import { Device, Page, GameLive, GamePolicyFields, GameProfileFields, GamePowerRow, GameFanPoint, GameOption, GameText, GameAction, PluginNavItem, PluginControlItem, PluginSectionItem, InstalledPluginRow } from "model.slint";
+import { Device, Page, GameLive, GamePolicyFields, GameProfileFields, GameOption, GameText, GameAction, PluginNavItem, PluginControlItem, PluginSectionItem, InstalledPluginRow } from "model.slint";
 import { Theme } from "theme/tokens.slint";
 import { Action, Badge, Detail } from "components/controls.slint";
 import { Sidebar, Navigation } from "components/sidebar.slint";
 import { UpdateDialog } from "components/update_dialog.slint";
+import { HelpTipBubble, HelpTipState } from "components/help_tip.slint";
 import { LibraryGrantDialog } from "components/library_grant_dialog.slint";
 import { DashboardPage } from "pages/dashboard.slint";
 import { PerformancePage } from "pages/performance.slint";
@@ -15,8 +16,9 @@ import { PluginsPage } from "pages/plugins.slint";
 import { PluginViewPage } from "pages/plugin_view.slint";
 import { SettingsPage } from "pages/settings.slint";
 import { OverlayLive, OverlayDraft, OverlayOption, OverlayMetric } from "model.slint";
-export { Device, Theme, Page, GameLive, GamePolicyFields, GameProfileFields, GamePowerRow, GameFanPoint, GameOption, GameText, GameAction, PluginNavItem, PluginControlItem, PluginSectionItem, InstalledPluginRow }
+export { Device, Theme, Page, GameLive, GamePolicyFields, GameProfileFields, GameOption, GameText, GameAction, PluginNavItem, PluginControlItem, PluginSectionItem, InstalledPluginRow }
 export { OverlayLive, OverlayDraft, OverlayOption, OverlayMetric }
+export { HelpTipState }
 
 export component AppWindow inherits Window {
     title: "Legion Rust";
@@ -29,6 +31,7 @@ export component AppWindow inherits Window {
     changed dark => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
     property <Page> current-page: Device.page;
     changed current-page => {
+        HelpTipState.dismiss();
         scroll.content-y = 0px; Device.error = ""; Device.notice = "";
         if (root.current-page != Page.automation) {
             Device.overlay-detail = false;
@@ -36,6 +39,10 @@ export component AppWindow inherits Window {
     }
     property <bool> overlay-open: Device.page == Page.automation && Device.game-tab && Device.overlay-detail;
     changed overlay-open => { scroll.content-y = 0px; }
+    property <length> help-scroll-offset: scroll.content-y;
+    changed help-scroll-offset => { HelpTipState.dismiss(); }
+    changed width => { HelpTipState.dismiss(); }
+    changed height => { HelpTipState.dismiss(); }
 
     HorizontalLayout {
         side := Sidebar {}
@@ -83,7 +90,7 @@ export component AppWindow inherits Window {
                 VerticalLayout {
                     padding-right: 10px; padding-bottom: 3px;
                     if Device.page == Page.dashboard: DashboardPage {}
-                    if Device.page == Page.performance: PerformancePage {}
+                    if Device.page == Page.performance: PerformancePage { content-width: root.width - side.width - 58px; }
                     if Device.page == Page.gpu: GpuPage {}
                     if Device.page == Page.battery: BatteryPage {}
                     if Device.page == Page.keyboard: KeyboardPage {}
@@ -105,5 +112,6 @@ export component AppWindow inherits Window {
         }
     }
     if Device.library-grant-open && Device.library-pending.length > 0 && !Device.release-dialog-open: LibraryGrantDialog {}
+    if HelpTipState.allowed && HelpTipState.owner >= 0 && HelpTipState.text != "": HelpTipBubble { window-width: root.width; window-height: root.height; }
     if Device.release-dialog-open: UpdateDialog {}
 }

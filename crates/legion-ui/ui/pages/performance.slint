@@ -2,37 +2,121 @@ import { ComboBox, LineEdit, Slider } from "std-widgets.slint";
 import { Device, PowerControl } from "../model.slint";
 import { Theme } from "../theme/tokens.slint";
 import { Action, Badge, Detail, Heading, Panel, SegmentedControl, ToggleRow } from "../components/controls.slint";
-import { FanCurve, FanEditor } from "../components/fan_curve.slint";
+import { FanCard } from "../components/fan_curve.slint";
 import { PluginSlotHost } from "../components/plugin_ui.slint";
+import { HelpTip } from "../components/help_tip.slint";
+import { PowerSlider } from "../components/power_slider.slint";
 
 component LimitControl inherits VerticalLayout {
     in property <PowerControl> limit;
+    in property <bool> editable;
     property <bool> discrete: root.limit.choices.length > 0;
-    property <int> target-value: root.discrete ? root.limit.choices[round(setting.value)] : round(setting.value);
-    spacing: 4px;
+    property <int> step-size: max(1, root.limit.step);
+    // The last firmware-supported value may be below the reported maximum.
+    property <int> highest: root.limit.high - Math.mod(root.limit.high - root.limit.low, root.step-size);
+    // Value under the knob right now (follows the pointer during a drag, before Rust sees it).
+    property <int> shown: root.discrete
+        ? root.limit.choices[clamp(round(setting.position), 0, root.limit.choices.length - 1)]
+        : round(setting.position);
+    property <bool> dirty: root.shown != root.limit.watts;
+    padding-bottom: 14px;
+    spacing: 8px;
+    min-width: 0px;
     HorizontalLayout {
-        Text { text: root.limit.name; color: Theme.primary; font-size: 14px; horizontal-stretch: 1; vertical-alignment: center; }
-        Heading { text: root.target-value + " " + root.limit.unit; }
-    }
-    setting := Slider {
-        minimum: root.discrete ? 0 : root.limit.low;
-        maximum: root.discrete ? root.limit.choices.length - 1 : root.limit.high;
-        step: root.discrete ? 1 : max(1, root.limit.step);
-        value: root.discrete ? root.limit.choice-index : root.limit.watts;
-        enabled: Device.connected && Device.writable && Device.custom-warning == "" && Device.mode == 3 && !Device.busy && self.maximum > self.minimum;
-    }
-    HorizontalLayout {
-        Detail {
-            text: root.limit.low + "–" + root.limit.high + " " + root.limit.unit;
-            horizontal-stretch: 1; vertical-alignment: center;
+        spacing: 6px;
+        Text {
+            text: root.limit.name; color: Theme.primary; font-size: Theme.font-body;
+            vertical-alignment: center; overflow: elide; horizontal-stretch: 0; min-width: 0px;
         }
-        Action {
-            label: "应用"; enabled: setting.enabled && root.target-value != root.limit.watts;
-            activated => { Device.set-power(root.limit.id, root.target-value); }
+        VerticalLayout {
+            alignment: center;
+            HelpTip {
+                setting-id: root.limit.id;
+                title: root.limit.name;
+                text: root.limit.help + "\n\n可调范围：" + root.limit.low + "–" + (root.discrete ? root.limit.high : root.highest) + " " + root.limit.unit;
+            }
+        }
+        Rectangle { horizontal-stretch: 1; min-width: 4px; }
+        if root.dirty: VerticalLayout {
+            alignment: center;
+            Rectangle { width: 6px; height: 6px; border-radius: 3px; background: Theme.accent; }
+        }
+        Text {
+            text: root.shown + " " + root.limit.unit;
+            color: root.dirty ? Theme.accent : Theme.primary;
+            font-size: Theme.font-body; font-weight: 650;
+            vertical-alignment: center; horizontal-alignment: right;
+            min-width: self.preferred-width;
+        }
+    }
+    setting := PowerSlider {
+        label: root.limit.name;
+        minimum: root.discrete ? 0 : root.limit.low;
+        maximum: root.discrete ? root.limit.choices.length - 1 : root.highest;
+        step: root.discrete ? 1 : root.step-size;
+        value: root.discrete ? root.limit.choice-index : root.limit.draft;
+        enabled: root.editable && self.maximum > self.minimum;
+        // One update per drag (on release) or per key press keeps the drag local and smooth.
+        committed(position) => {
+            if (root.editable) {
+                Device.power-draft(root.limit.id, root.shown);
+            }
         }
     }
 }
 
+// Two equal columns when there is room, otherwise one column. Both columns start from a
+// zero preferred width so long names cannot make one column wider than the other.
+component LimitGrid inherits VerticalLayout {
+    in property <[PowerControl]> items;
+    in property <bool> wide;
+    in property <bool> editable;
+    if root.wide: HorizontalLayout {
+        spacing: 32px;
+        VerticalLayout {
+            horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; alignment: start;
+            for row[i] in root.items: VerticalLayout {
+                if Math.mod(i, 2) == 0: LimitControl { limit: row; editable: root.editable; }
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; alignment: start;
+            for row[i] in root.items: VerticalLayout {
+                if Math.mod(i, 2) == 1: LimitControl { limit: row; editable: root.editable; }
+            }
+        }
+    }
+    if !root.wide: VerticalLayout {
+        for row in root.items: LimitControl { limit: row; editable: root.editable; }
+    }
+}
+
+component LimitGroup inherits Panel {
+    in property <string> title;
+    in property <string> symbol;
+    in property <[PowerControl]> power;
+    in property <[PowerControl]> thermal;
+    in property <bool> wide;
+    in property <bool> editable;
+    VerticalLayout {
+        padding: 16px; padding-bottom: 6px; spacing: 14px;
+        HorizontalLayout {
+            spacing: 10px;
+            Rectangle {
+                width: 28px; height: 28px; border-radius: 8px; background: Theme.accent-subtle;
+                Text {
+                    text: root.symbol; font-family: "Segoe Fluent Icons"; font-size: 15px; color: Theme.accent;
+                    horizontal-alignment: center; vertical-alignment: center;
+                }
+            }
+            Heading { text: root.title; vertical-alignment: center; horizontal-stretch: 1; }
+        }
+        if root.power.length > 0: LimitGrid { items: root.power; wide: root.wide; editable: root.editable; }
+        if root.power.length > 0 && root.thermal.length > 0: Rectangle { height: 1px; background: Theme.border; }
+        if root.thermal.length > 0: Detail { text: "温度保护"; font-weight: 650; }
+        if root.thermal.length > 0: LimitGrid { items: root.thermal; wide: root.wide; editable: root.editable; }
+    }
+}
 component OcSlider inherits VerticalLayout {
     in property <string> title;
     in property <string> unit;
@@ -148,7 +232,104 @@ component GpuOcSection inherits Panel {
     }
 }
 
+// Chooses the profile written on entering Custom mode, and the profile being edited.
+component ProfilePicker inherits VerticalLayout {
+    // 0 = none, 1 = naming a new profile, 2 = renaming the edited profile.
+    property <int> naming: 0;
+    property <int> active: Device.power-active-index;
+    property <int> editing: Device.power-edit-index;
+    property <bool> ready: Device.power-profiles-ready;
+    // A ComboBox drops its binding once the user picks; follow the model explicitly instead.
+    changed active => { active-box.current-index = root.active; }
+    changed editing => { edit-box.current-index = root.editing; root.naming = 0; }
+    spacing: 10px;
+    HorizontalLayout {
+        spacing: 8px;
+        Text {
+            text: Device.power-profile-apply-failed ? "选用配置" : "生效配置";
+            color: Theme.primary; font-size: Theme.font-body;
+            vertical-alignment: center; width: 72px;
+        }
+        active-box := ComboBox {
+            accessible-label: "生效配置";
+            model: Device.power-profile-names; current-index: root.active;
+            enabled: root.ready; horizontal-stretch: 1;
+            selected => {
+                if (self.current-index != root.active) { Device.power-set-active(self.current-index); }
+                self.current-index = root.active;
+            }
+        }
+        // Same width as the buttons below, so both pickers line up.
+        Rectangle { width: buttons.preferred-width; }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        Text {
+            text: "编辑配置"; color: Theme.primary; font-size: Theme.font-body;
+            vertical-alignment: center; width: 72px;
+        }
+        edit-box := ComboBox {
+            accessible-label: "编辑配置";
+            model: Device.power-profile-names; current-index: root.editing;
+            enabled: Device.power-editable && root.naming == 0; horizontal-stretch: 1;
+            selected => {
+                if (self.current-index != root.editing) { Device.power-select-edit(self.current-index); }
+                self.current-index = root.editing;
+            }
+        }
+        buttons := HorizontalLayout {
+            spacing: 8px;
+            Action {
+                label: "新增"; enabled: root.ready && root.naming == 0;
+                activated => { root.naming = 1; }
+            }
+            Action {
+                label: "改名"; enabled: root.ready && root.naming == 0;
+                activated => { root.naming = 2; }
+            }
+            Action {
+                label: "删除"; danger: true; enabled: root.ready && root.naming == 0 && !Device.power-edit-is-default;
+                activated => { Device.power-profile-delete(); }
+            }
+        }
+    }
+    if Device.power-profile-apply-failed && Device.mode == 3: HorizontalLayout {
+        spacing: 8px;
+        Detail { text: "选用的配置应用失败。"; horizontal-stretch: 1; }
+        Action {
+            label: "重新应用"; enabled: root.ready && root.active >= 0;
+            activated => { Device.power-set-active(root.active); }
+        }
+    }
+    if root.naming != 0: HorizontalLayout {
+        spacing: 8px;
+        Rectangle { width: 72px; }
+        name := LineEdit {
+            accessible-label: root.naming == 1 ? "新配置名称" : "配置名称";
+            placeholder-text: root.naming == 1 ? "新配置名称，最多 32 个字" : "配置名称";
+            text: root.naming == 2 ? Device.power-profile-names[root.editing] : "";
+            horizontal-stretch: 1;
+            init => { self.focus(); }
+            accepted => { confirm.activated(); }
+        }
+        confirm := Action {
+            label: root.naming == 1 ? "创建" : "确定"; primary: true;
+            enabled: root.ready && name.text != "";
+            activated => {
+                if (root.naming == 1) { Device.power-profile-new(name.text); } else { Device.power-profile-rename(name.text); }
+                root.naming = 0;
+            }
+        }
+        Action { label: "取消"; activated => { root.naming = 0; } }
+    }
+    if !root.ready && Device.power-dirty-count > 0: Detail {
+        text: "有未保存的改动，请先保存或撤销，再切换或管理配置。";
+    }
+}
 export component PerformancePage inherits VerticalLayout {
+    in property <length> content-width;
+    property <bool> wide: root.content-width >= 620px;
+    property <bool> limits-editable: Device.power-editable;
     spacing: Theme.gap;
     property <[string]> tab-options: Device.custom-mode
         ? (Device.cpu-oc-supported && Device.gpu-oc-supported ? ["自定义模式", "CPU 超频", "GPU 超频"]
@@ -163,9 +344,9 @@ export component PerformancePage inherits VerticalLayout {
         selected(index) => { Device.performance-tab = Device.custom-mode && index == 0 ? 0
             : Device.gpu-oc-supported && index == root.tab-options.length - 1 ? 2 : 1; }
     }
-    if root.logical-tab == 0 && (Device.limits.length > 0 || Device.fan-full-speed >= 0): Panel {
+    if root.logical-tab == 0 && (Device.limits.length > 0 || Device.fan-supported): Panel {
         VerticalLayout {
-            padding: 16px; spacing: 11px;
+            padding: 16px; spacing: 12px;
             HorizontalLayout {
                 Heading { text: "自定义性能"; horizontal-stretch: 1; vertical-alignment: center; }
                 Action {
@@ -175,46 +356,87 @@ export component PerformancePage inherits VerticalLayout {
                 }
             }
             if Device.custom-warning != "": Detail { text: Device.custom-warning; }
-            if Device.has-power-limits: Heading { text: "功耗限制"; }
-            for row in Device.limits: VerticalLayout {
-                if !row.thermal: LimitControl { limit: row; }
-            }
-            if Device.has-thermal-limits: Heading { text: "温度墙"; }
-            for row in Device.limits: VerticalLayout {
-                if row.thermal: LimitControl { limit: row; }
-            }
+            if Device.limits.length > 0: ProfilePicker {}
         }
     }
-    if root.logical-tab == 0 && (Device.fan-draft.length == 10 || Device.fan-full-speed >= 0): Panel { FanEditor {} }
-    if root.logical-tab == 0 && Device.presets-supported: Panel {
-        VerticalLayout {
-            padding: 16px; spacing: 10px;
-            Heading { text: "功耗预设"; }
-            if Device.power-presets.length > 0: HorizontalLayout {
-                spacing: 8px;
-                preset := ComboBox { model: Device.power-presets; current-index: 0; accessible-label: "功耗预设"; }
-                Action {
-                    label: "应用预设";
-                    enabled: Device.mode == 3 && Device.connected && Device.writable && Device.custom-warning == "" && !Device.busy && preset.current-index >= 0;
-                    activated => { Device.apply-preset(preset.current-value); }
-                }
-                Action { label: "删除预设"; danger: true; enabled: preset.current-index >= 0; activated => { Device.delete-preset(preset.current-value); } }
-            }
-            HorizontalLayout {
-                spacing: 8px;
-                name := LineEdit { placeholder-text: "预设名称"; accessible-label: "预设名称"; }
-                Action {
-                    label: "保存当前功耗"; enabled: Device.connected && !Device.busy && name.text != "";
-                    activated => { Device.save-preset(name.text); }
-                }
-            }
-        }
+    if root.logical-tab == 0 && (Device.cpu-power-limits.length > 0 || Device.cpu-thermal-limits.length > 0): LimitGroup {
+        title: "处理器"; symbol: "\u{E950}";
+        power: Device.cpu-power-limits; thermal: Device.cpu-thermal-limits;
+        wide: root.wide; editable: root.limits-editable;
     }
-    if root.logical-tab == 0 && Device.fans.length > 0: Panel {
+    if root.logical-tab == 0 && (Device.gpu-power-limits.length > 0 || Device.gpu-thermal-limits.length > 0): LimitGroup {
+        title: "显卡"; symbol: "\u{E7F4}";
+        power: Device.gpu-power-limits; thermal: Device.gpu-thermal-limits;
+        wide: root.wide; editable: root.limits-editable;
+    }
+    if root.logical-tab == 0 && Device.fan-supported: Panel {
         VerticalLayout {
             padding: 16px; spacing: 12px;
-            Heading { text: "固件风扇曲线"; }
-            for curve in Device.fans: FanCurve { curve: curve; }
+            HorizontalLayout {
+                spacing: 10px;
+                Rectangle {
+                    width: 28px; height: 28px; border-radius: 8px; background: Theme.accent-subtle;
+                    Text {
+                        text: "\u{E9CA}"; font-family: "Segoe Fluent Icons"; font-size: 15px; color: Theme.accent;
+                        horizontal-alignment: center; vertical-alignment: center;
+                    }
+                }
+                Heading { text: "风扇"; vertical-alignment: center; horizontal-stretch: 1; }
+            }
+            FanCard { editable: root.limits-editable; }
+        }
+    }
+    if root.logical-tab == 0 && Device.power-plan-options.length > 1: Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 12px;
+            HorizontalLayout {
+                spacing: 10px;
+                Rectangle {
+                    width: 28px; height: 28px; border-radius: 8px; background: Theme.accent-subtle;
+                    Text {
+                        text: "\u{E83F}"; font-family: "Segoe Fluent Icons"; font-size: 15px; color: Theme.accent;
+                        horizontal-alignment: center; vertical-alignment: center;
+                    }
+                }
+                Heading { text: "电源计划"; vertical-alignment: center; horizontal-stretch: 1; }
+            }
+            HorizontalLayout {
+                alignment: start;
+                SegmentedControl {
+                    options: Device.power-plan-options; value: Device.power-plan-index;
+                    enabled: root.limits-editable;
+                    selected(index) => { Device.power-plan-select(index); }
+                }
+            }
+        }
+    }
+    if root.logical-tab == 0 && Device.limits.length > 0: bar := Rectangle {
+        property <bool> pending: Device.power-dirty-count > 0 || Device.power-adjusted-count > 0;
+        background: self.pending ? Theme.accent-subtle : Theme.card;
+        border-radius: Theme.panel-radius; border-width: 1px;
+        border-color: self.pending ? Theme.accent : Theme.border;
+        animate background, border-color { duration: 120ms; easing: ease-out; }
+        HorizontalLayout {
+            padding: 12px; padding-left: 16px; spacing: 8px;
+            Detail {
+                text: Device.power-dirty-count > 0
+                    ? (Device.power-applies-now ? "有 " + Device.power-dirty-count + " 项改动，保存后马上生效"
+                        : "有 " + Device.power-dirty-count + " 项改动未保存")
+                    : Device.power-adjusted-count > 0 ? "已按新范围调整 " + Device.power-adjusted-count + " 项，保存后记住"
+                    : "已保存";
+                color: bar.pending ? Theme.primary : Theme.muted;
+                vertical-alignment: center; horizontal-stretch: 1;
+            }
+            Action {
+                label: "撤销"; enabled: Device.power-dirty-count > 0 && !Device.busy && !Device.power-pending;
+                activated => { Device.reset-power-drafts(); }
+            }
+            Action {
+                label: Device.power-applies-now ? "保存并应用" : "保存";
+                primary: true;
+                enabled: root.limits-editable && bar.pending;
+                activated => { Device.apply-power-drafts(); }
+            }
         }
     }
     if root.logical-tab == 0 && Device.slot-performance-sections.length > 0: PluginSlotHost {

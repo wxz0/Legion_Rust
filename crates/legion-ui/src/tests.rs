@@ -777,7 +777,7 @@ fn white_keyboard_exposes_only_the_hardware_levels_and_no_rgb_controls() {
 fn custom_page_maps_temperature_discrete_steps_and_fan_draft() {
     i_slint_backend_testing::init_no_event_loop();
     let window = AppWindow::new().unwrap();
-    window.window().set_size(PhysicalSize::new(1020, 700));
+    window.window().set_size(PhysicalSize::new(1020, 2400));
     window.show().unwrap();
     let mut state = ViewState::default();
     let snapshot = serde_json::from_value(serde_json::json!({
@@ -785,7 +785,7 @@ fn custom_page_maps_temperature_discrete_steps_and_fan_draft() {
             "version": "v2", "active": true, "firmware_fans": [], "fan_full_speed": false,
             "fan_table": [1,2,3,4,5,6,10,10,10,10], "limits": [
                 { "limit":"cpu_temp_limit", "watts":100, "min_watts":85, "max_watts":100, "step_watts":1, "default_watts":100 },
-                { "limit":"gpu_boost", "watts":15, "min_watts":0, "max_watts":25, "step_watts":0, "default_watts":0, "steps":[0,5,15,25] }
+                { "limit":"gpu_boost", "watts":15, "min_watts":0, "max_watts":25, "step_watts":0, "default_watts":0, "steps":[0,5,15,25], "extreme_watts":15 }
             ]
         } }
     })).unwrap();
@@ -801,12 +801,189 @@ fn custom_page_maps_temperature_discrete_steps_and_fan_draft() {
     let boost = device.get_limits().row_data(1).unwrap();
     assert_eq!(boost.choices.iter().collect::<Vec<_>>(), [0, 5, 15, 25]);
     assert_eq!(boost.choice_index, 2);
-    assert_eq!(device.get_fan_draft().row_count(), 10);
-    assert_eq!(device.get_fan_full_speed(), 0);
-    let old_plot = device.get_fan_plot();
-    crate::bindings::set_fan_draft(&device, Some(legion_common::DEFAULT_FAN_TABLE));
-    assert!(device.get_fan_dirty());
-    assert_ne!(device.get_fan_plot(), old_plot);
+
+    // Settings are grouped by 处理器 / 显卡 with unabbreviated names and help text.
+    assert_eq!(device.get_cpu_power_limits().row_count(), 0);
+    let cpu_temperature = device.get_cpu_thermal_limits().row_data(0).unwrap();
+    assert_eq!(cpu_temperature.name, "温度上限");
+    assert!(!cpu_temperature.help.is_empty());
+    let gpu_boost = device.get_gpu_power_limits().row_data(0).unwrap();
+    assert_eq!(gpu_boost.name, "动态加速功耗");
+    assert!(gpu_boost.gpu);
+    let find = |label: &str| ElementHandle::find_by_accessible_label(&window, label).next();
+    assert!(find("说明：动态加速功耗").is_some());
+    assert!(find("说明：温度上限").is_some());
+
+    // Slider moves only stage a draft; nothing is written until the batch is applied.
+    crate::bindings::set_power_draft(&device, gpu_boost.id, 7);
+    assert_eq!(
+        device.get_power_dirty_count(),
+        0,
+        "off-step values are ignored"
+    );
+    crate::bindings::set_power_draft(&device, gpu_boost.id, 25);
+    assert_eq!(device.get_power_dirty_count(), 1);
+    let staged = device.get_gpu_power_limits().row_data(0).unwrap();
+    assert_eq!(
+        (staged.watts, staged.draft, staged.choice_index),
+        (15, 25, 3)
+    );
+    assert_eq!(
+        crate::bindings::power_drafts(&device),
+        [legion_common::PowerSetting {
+            limit: legion_common::PowerLimit::GpuBoost,
+            watts: 25
+        }]
+    );
+    assert!(find("保存并应用").is_some());
+    crate::bindings::reset_power_drafts(&device);
+    assert_eq!(device.get_power_dirty_count(), 0);
+    assert!(crate::bindings::power_drafts(&device).is_empty());
+    assert_eq!(device.get_gpu_power_limits().row_data(0).unwrap().draft, 15);
+    // The profile's fan starts on the firmware curve; no firmware table means 10% per level.
+    assert!(device.get_fan_supported());
+    assert_eq!(device.get_fan_mode(), 0);
+    assert_eq!(device.get_fan_levels().row_count(), 10);
+    assert_eq!(device.get_fan_percents().row_data(9), Some(100));
+    assert_eq!(
+        device.get_fan_curve().iter().collect::<Vec<_>>(),
+        [10, 20, 30, 40, 50, 60, 70, 80, 90, 100]
+    );
+}
+
+#[test]
+fn fan_curve_edits_stay_monotone_and_map_to_the_nearest_percentage() {
+    let mut levels = legion_common::DEFAULT_FAN_TABLE;
+    crate::bindings::set_fan_level(&mut levels, 4, 9);
+    assert_eq!(levels, [1, 2, 3, 4, 9, 9, 9, 9, 9, 10]);
+    crate::bindings::set_fan_level(&mut levels, 2, 1);
+    assert_eq!(levels, [1, 1, 1, 4, 9, 9, 9, 9, 9, 10]);
+    crate::bindings::set_fan_level(&mut levels, 9, 1);
+    assert_eq!(levels[9], 5, "the last point never drops below level 5");
+    assert!(legion_common::validate_fan_table(&levels).is_ok());
+    // 82WM speeds 1700..5400 RPM as percentages of 5400.
+    let percents = [31, 35, 39, 43, 46, 54, 63, 69, 81, 100];
+    assert_eq!(crate::bindings::nearest_level(&percents, 50.0), 5);
+    assert_eq!(crate::bindings::nearest_level(&percents, 95.0), 10);
+    assert_eq!(crate::bindings::nearest_level(&percents, -20.0), 1);
+}
+
+#[test]
+fn mock_power_drafts_survive_mode_changes_and_follow_connection_and_firmware_grid() {
+    use crate::bindings::{power_drafts, set_power_draft};
+    use legion_common::{PerformanceMode, PowerLimit};
+    i_slint_backend_testing::init_no_event_loop();
+    let window = AppWindow::new().unwrap();
+    window.window().set_size(PhysicalSize::new(1020, 900));
+    window.show().unwrap();
+    let device = window.global::<Device>();
+    let mut state = ViewState::default();
+    let mut snapshot = MockHardware::default().snapshot();
+    snapshot.performance_mode = None;
+    snapshot.advanced.custom_power.as_mut().unwrap().active = true;
+    state.update(&window, snapshot.clone());
+    device.set_page(Page::Performance);
+    let row = |limit| {
+        let id = PowerLimit::ALL
+            .iter()
+            .position(|&value| value == limit)
+            .unwrap() as i32;
+        device
+            .get_limits()
+            .iter()
+            .find(|value| value.id == id)
+            .unwrap()
+    };
+    let pl1 = row(PowerLimit::CpuPl1);
+    let boost = row(PowerLimit::GpuBoost);
+    let rows = device.get_limits();
+    let gpu_rows = device.get_gpu_power_limits();
+    // The default profile starts from Extreme-mode values: PL1 65 W, boost 20 W -> 15 W step.
+    assert_eq!((pl1.watts, boost.watts), (65, 15));
+    set_power_draft(&device, pl1.id, 63);
+    assert!(power_drafts(&device).is_empty());
+    set_power_draft(&device, pl1.id, 55);
+    set_power_draft(&device, boost.id, 25);
+
+    snapshot
+        .advanced
+        .custom_power
+        .as_mut()
+        .unwrap()
+        .fan_full_speed = Some(true);
+    state.update(&window, snapshot.clone());
+    assert_eq!(device.get_power_dirty_count(), 2);
+    assert!(device.get_limits() == rows);
+    assert!(device.get_gpu_power_limits() == gpu_rows);
+    assert!(row(PowerLimit::GpuBoost).choices == boost.choices);
+
+    let limits = &mut snapshot.advanced.custom_power.as_mut().unwrap().limits;
+    let target = limits
+        .iter_mut()
+        .find(|limit| limit.limit == PowerLimit::CpuPl1)
+        .unwrap();
+    target.min_watts = 25;
+    target.step_watts = 20;
+    let target = limits
+        .iter_mut()
+        .find(|limit| limit.limit == PowerLimit::GpuBoost)
+        .unwrap();
+    target.steps = vec![0, 5, 10, 15, 25];
+    state.update(&window, snapshot.clone());
+    // 55 W is off the new 20 W grid and is dropped; the boost draft is still valid.
+    assert_eq!(row(PowerLimit::CpuPl1).draft, 65);
+    assert_eq!(row(PowerLimit::GpuBoost).draft, 25);
+    assert_eq!(row(PowerLimit::GpuBoost).choice_index, 4);
+    assert!(row(PowerLimit::GpuBoost).choices == boost.choices);
+    assert_eq!(boost.choices.iter().collect::<Vec<_>>(), [0, 5, 10, 15, 25]);
+
+    // Profiles are edited independently of the current mode.
+    snapshot.performance_mode = Some(PerformanceMode::Balanced);
+    snapshot.advanced.custom_power.as_mut().unwrap().active = false;
+    state.update(&window, snapshot.clone());
+    assert_eq!(device.get_power_dirty_count(), 1);
+    assert!(!device.get_power_applies_now());
+    device.set_connected(false);
+    state.update(&window, snapshot);
+    assert!(power_drafts(&device).is_empty());
+}
+
+#[test]
+fn mock_power_help_tip_closes_on_tab_page_and_resize() {
+    use crate::HelpTipState;
+    i_slint_backend_testing::init_no_event_loop();
+    let window = AppWindow::new().unwrap();
+    window.window().set_size(PhysicalSize::new(1020, 900));
+    window.show().unwrap();
+    let device = window.global::<Device>();
+    let help = window.global::<HelpTipState>();
+    ViewState::default().update(&window, MockHardware::default().snapshot());
+    device.set_page(Page::Performance);
+    let flush = || i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(1));
+    let open = || {
+        ElementHandle::find_by_accessible_label(&window, "说明：持续功耗上限")
+            .find(|el| el.accessible_role() == Some(AccessibleRole::Button))
+            .unwrap()
+            .invoke_accessible_default_action();
+        flush();
+        assert_eq!(help.get_owner(), 0);
+        assert!(help.get_text().contains("PL1"));
+    };
+    flush();
+    open();
+    device.set_performance_tab(1);
+    flush();
+    assert_eq!(help.get_owner(), -1);
+    device.set_performance_tab(0);
+    flush();
+    open();
+    window.window().set_size(PhysicalSize::new(800, 850));
+    flush();
+    assert_eq!(help.get_owner(), -1);
+    open();
+    device.set_page(Page::Battery);
+    flush();
+    assert_eq!(help.get_owner(), -1);
 }
 
 #[test]

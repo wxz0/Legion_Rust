@@ -261,6 +261,20 @@ pub enum Call {
     },
     #[serde(rename = "performance.apply_preset")]
     ApplyPowerPreset { limits: Vec<PowerSetting> },
+    /// Create (`id: None`) or update a power profile; `limits: None` keeps stored values.
+    #[serde(rename = "power_profiles.save")]
+    SavePowerProfile {
+        id: Option<String>,
+        name: String,
+        #[serde(flatten)]
+        changes: legion_common::ProfileChanges,
+    },
+    #[serde(rename = "power_profiles.set_link_power_plans")]
+    SetLinkPowerPlans { enabled: bool },
+    #[serde(rename = "power_profiles.delete")]
+    DeletePowerProfile { id: String },
+    #[serde(rename = "power_profiles.set_active")]
+    SetActivePowerProfile { id: String },
     #[serde(rename = "game_scheduler.get_config")]
     GameSchedulerGetConfig,
     #[serde(rename = "game_scheduler.replace_config")]
@@ -439,6 +453,30 @@ impl From<&HalError> for ApiError {
 mod tests {
     use super::*;
     use legion_common::{AlwaysOnUsbMode, ControlAction, Extensions, Trigger};
+
+    #[test]
+    fn profile_saves_round_trip_with_only_the_changed_fields() {
+        let call = Call::SavePowerProfile {
+            id: Some("default".into()),
+            name: "默认配置".into(),
+            changes: legion_common::ProfileChanges {
+                fan: Some(legion_common::ProfileFan::FullSpeed),
+                power_plan: Some(legion_common::PowerPlan::Quiet),
+                ..Default::default()
+            },
+        };
+        let json = serde_json::to_value(&call).unwrap();
+        assert_eq!(json["method"], "power_profiles.save");
+        assert_eq!(json["params"]["fan"]["type"], "full_speed");
+        assert_eq!(json["params"]["power_plan"], "quiet");
+        assert!(json["params"].get("limits").is_none());
+        let back: Call = serde_json::from_value(json).unwrap();
+        let Call::SavePowerProfile { changes, .. } = back else {
+            panic!("wrong call");
+        };
+        assert_eq!(changes.limits, None);
+        assert_eq!(changes.fan, Some(legion_common::ProfileFan::FullSpeed));
+    }
 
     #[test]
     fn old_clients_keep_the_hybrid_value_without_new_action_variants() {

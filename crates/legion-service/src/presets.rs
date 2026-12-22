@@ -63,6 +63,7 @@ mod tests {
                 step_watts: 5,
                 default_watts: 45,
                 steps: Vec::new(),
+                extreme_watts: None,
             },
             LimitState {
                 limit: PowerLimit::CpuPl2,
@@ -72,6 +73,7 @@ mod tests {
                 step_watts: 5,
                 default_watts: 60,
                 steps: Vec::new(),
+                extreme_watts: None,
             },
         ];
         let setting = |limit, watts| PowerSetting { limit, watts };

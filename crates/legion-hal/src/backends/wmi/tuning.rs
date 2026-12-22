@@ -205,6 +205,8 @@ fn modern_ranges(wmi: &WMIConnection, active: bool) -> Result<Vec<LimitState>, H
                 step_watts: row.step,
                 default_watts: row.default_value,
                 steps,
+                extreme_watts: mode_value(&rows, id, EXTREME_MODE)
+                    .or_else(|| mode_value(&rows, id, PERFORMANCE_MODE)),
             };
             if !active && !range.accepts(watts) {
                 range.watts = range.default_watts;
@@ -215,6 +217,17 @@ fn modern_ranges(wmi: &WMIConnection, active: bool) -> Result<Vec<LimitState>, H
         }
     }
     Ok(limits)
+}
+
+const EXTREME_MODE: u32 = 0xe0;
+const PERFORMANCE_MODE: u32 = 0x03;
+
+/// The firmware value of `custom_id` (mode byte `0xff`) in another thermal mode.
+fn mode_value(rows: &[CapabilityRange], custom_id: u32, mode: u32) -> Option<u32> {
+    let id = (custom_id & 0xffff_00ff) | (mode << 8);
+    let mut matches = rows.iter().filter(|row| row.id == id);
+    let row = matches.next()?;
+    matches.next().is_none().then_some(row.default_value)
 }
 
 fn discrete_steps(id: u32, values: &[DiscreteValue]) -> Vec<u32> {
@@ -312,6 +325,7 @@ fn legacy_range(wmi: &WMIConnection, limit: PowerLimit) -> Result<LimitState, Ha
         step_watts: read_number(&values, "step")?,
         default_watts: read_number(&defaults, method.default_field)?,
         steps: Vec::new(),
+        extreme_watts: None,
     })
 }
 

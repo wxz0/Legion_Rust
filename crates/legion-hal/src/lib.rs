@@ -308,6 +308,7 @@ impl Default for MockHardware {
                 step_watts: 5,
                 default_watts: 45,
                 steps: Vec::new(),
+                extreme_watts: Some(65),
             },
             LimitState {
                 limit: PowerLimit::CpuPl2,
@@ -317,17 +318,19 @@ impl Default for MockHardware {
                 step_watts: 5,
                 default_watts: 85,
                 steps: Vec::new(),
+                extreme_watts: Some(115),
             },
         ];
-        for (limit, value, min, max, step, steps) in [
-            (PowerLimit::CpuPeak, 102, 70, 150, 1, vec![]),
-            (PowerLimit::CpuCrossLoad, 55, 30, 105, 1, vec![]),
-            (PowerLimit::CpuTempLimit, 100, 85, 100, 1, vec![]),
-            (PowerLimit::GpuTgp, 80, 55, 120, 1, vec![]),
-            (PowerLimit::GpuBoost, 0, 0, 25, 0, vec![0, 5, 15, 25]),
-            (PowerLimit::GpuTempLimit, 87, 75, 87, 1, vec![]),
-            (PowerLimit::GpuTppOffset, 55, 15, 80, 1, vec![]),
-            (PowerLimit::GpuToCpuBoost, 0, 0, 15, 1, vec![]),
+        // Extreme-mode values follow the 82WM capability table.
+        for (limit, value, min, max, step, steps, extreme) in [
+            (PowerLimit::CpuPeak, 102, 70, 150, 1, vec![], 145),
+            (PowerLimit::CpuCrossLoad, 55, 30, 105, 1, vec![], 80),
+            (PowerLimit::CpuTempLimit, 100, 85, 100, 1, vec![], 100),
+            (PowerLimit::GpuTgp, 80, 55, 120, 1, vec![], 120),
+            (PowerLimit::GpuBoost, 0, 0, 25, 0, vec![0, 5, 15, 25], 20),
+            (PowerLimit::GpuTempLimit, 87, 75, 87, 1, vec![], 87),
+            (PowerLimit::GpuTppOffset, 55, 15, 80, 1, vec![], 80),
+            (PowerLimit::GpuToCpuBoost, 0, 0, 15, 1, vec![], 0),
         ] {
             limits.push(LimitState {
                 limit,
@@ -337,6 +340,7 @@ impl Default for MockHardware {
                 step_watts: step,
                 default_watts: value,
                 steps,
+                extreme_watts: Some(extreme),
             });
         }
         let overclock = MockOverclock::default();

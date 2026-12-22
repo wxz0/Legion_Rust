@@ -6,16 +6,17 @@ use std::{
 };
 
 use legion_common::{
-    AdvancedAction, ControlAction, DEFAULT_FAN_TABLE, HalError, PerformanceMode, PowerSetting,
-    Snapshot,
+    AdvancedAction, ControlAction, DEFAULT_FAN_TABLE, HalError, PerformanceMode, PowerPlan,
+    PowerSetting, ProfileFan, Snapshot,
     game_scheduler::{
-        ActiveGameSummary, BatteryGamePolicy, DiscoveredGame, GameFanStrategy, GameProfile,
-        GameProfileSpec, GameSchedulerConfig, GameSchedulerPhase, GameSchedulerStatus,
-        GameTargetMode, MemoryCleanupMode, TriStateAction,
+        ActiveGameSummary, BatteryGamePolicy, DiscoveredGame, GameProfile, GameProfileSpec,
+        GameSchedulerConfig, GameSchedulerPhase, GameSchedulerStatus, GameTargetMode,
+        MemoryCleanupMode, TriStateAction,
     },
 };
 use tokio::time::Instant;
 
+use super::session::PowerPlanChange;
 use super::{
     BaselineSnapshot, GameSession, ManualOverrideEvent, PeripheralLock, SessionStore, SoftwareMode,
     config::ConfigError,
@@ -50,11 +51,31 @@ pub trait ActionExecutor: Sync {
     fn resume_thermal_control(&self) -> impl Future<Output = ()> + Send {
         std::future::ready(())
     }
+    /// GUID of the active Windows power plan, when it can be read.
+    fn power_plan(&self) -> Option<String> {
+        None
+    }
+    fn replace_power_plan(
+        &self,
+        _current: &str,
+        _next: &str,
+    ) -> impl Future<Output = Result<bool, HalError>> + Send {
+        std::future::ready(Err(HalError::Unsupported))
+    }
 }
 
 impl<H: legion_hal::Hardware> ActionExecutor for LegionService<H> {
     fn snapshot(&self) -> Snapshot {
         self.snapshot()
+    }
+
+    fn power_plan(&self) -> Option<String> {
+        self.active_power_plan()
+    }
+
+    async fn replace_power_plan(&self, current: &str, next: &str) -> Result<bool, HalError> {
+        let _hardware = self.hardware.lock().await;
+        self.replace_power_plan_guid(current, next)
     }
 
     async fn apply(&self, action: ControlAction) -> Result<(), HalError> {
@@ -344,16 +365,19 @@ impl<S: SessionStore> GameScheduler<S> {
             return Ok(());
         };
         match event {
-            ManualOverrideEvent::ThermalMode if self.config.pause_on_manual_mode_change => {
-                session.paused = true;
-                session.applied.thermal = None;
-                session.pending_thermal = None;
-                session.pending_mode_only = false;
-                session.custom_dirty = false;
-                self.status.phase = GameSchedulerPhase::PausedByUser;
-                self.log("User took control of thermal settings");
+            ManualOverrideEvent::ThermalMode => {
+                session.power_plan_change = None;
+                session.manual_power_plan = true;
+                if self.config.pause_on_manual_mode_change {
+                    session.paused = true;
+                    session.applied.thermal = None;
+                    session.pending_thermal = None;
+                    session.pending_mode_only = false;
+                    session.custom_dirty = false;
+                    self.status.phase = GameSchedulerPhase::PausedByUser;
+                    self.log("User took control of thermal settings");
+                }
             }
-            ManualOverrideEvent::ThermalMode => return Ok(()),
             ManualOverrideEvent::PeripheralLock(lock) => {
                 if !session.manual_locks.contains(&lock) {
                     session.manual_locks.push(lock);
@@ -379,6 +403,7 @@ impl<S: SessionStore> GameScheduler<S> {
         session.baseline.thermal = baseline.thermal;
         session.baseline.inactive_custom = baseline.inactive_custom;
         session.paused = false;
+        session.manual_power_plan = false;
         self.persist(session)?;
         executor.resume_thermal_control().await;
         self.refresh_pause_status();
@@ -659,11 +684,28 @@ impl<S: SessionStore> GameScheduler<S> {
                 if ac && mode != SoftwareMode::Custom && self.owns_thermal(executor) {
                     self.restore_custom_knobs(now, executor).await?;
                 }
-                if self.set_mode(mode, now, executor).await?
-                    && mode == SoftwareMode::Custom
-                    && let GameTargetMode::Custom(profile) = &spec.target_mode
-                {
-                    self.apply_custom(profile, now, executor).await?;
+                let mode_changed = SoftwareMode::from_snapshot(&executor.snapshot()) != Some(mode);
+                if self.set_mode(mode, now, executor).await? {
+                    match mode {
+                        SoftwareMode::Custom => {
+                            if let GameTargetMode::Custom(profile) = &spec.target_mode {
+                                self.apply_custom(profile, now, executor).await?;
+                            }
+                        }
+                        SoftwareMode::Standard(mode) => {
+                            if mode_changed
+                                && executor
+                                    .snapshot()
+                                    .extensions
+                                    .as_ref()
+                                    .and_then(|extensions| extensions.power_profiles.as_ref())
+                                    .is_some_and(|profiles| profiles.link_power_plans)
+                            {
+                                self.set_power_plan(PowerPlan::for_mode(mode), executor)
+                                    .await?;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -732,54 +774,127 @@ impl<S: SessionStore> GameScheduler<S> {
                 self.persist(session)?;
             }
         }
-        let Some(baseline) = self.session().baseline.custom() else {
+        if self.session().baseline.custom().is_none() {
             return Ok(());
-        };
-        let mut limits = Vec::new();
-        for state in &power.limits {
-            let Some(original) = baseline
-                .limits
-                .iter()
-                .find(|setting| setting.limit == state.limit)
-            else {
-                continue;
-            };
-            let target = profile
-                .power_limits
-                .iter()
-                .find(|setting| setting.limit == state.limit)
-                .filter(|setting| state.accepts(setting.watts));
-            // A new profile inherits baseline values, not a previous game's overrides.
-            let target = target.unwrap_or(original);
-            if state.watts != target.watts && state.accepts(target.watts) {
-                limits.push(*target);
-            }
         }
-        for setting in &profile.power_limits {
-            if !power
+        // The game's power profile (or the active one), resolved for the current ranges.
+        let profiles = snapshot
+            .extensions
+            .as_ref()
+            .and_then(|extensions| extensions.power_profiles.as_ref());
+        let chosen =
+            profiles.and_then(|profiles| profiles.resolve_id(profile.power_profile.as_deref()));
+        let mut limits = Vec::new();
+        for resolved in legion_common::resolve_power_profile(chosen, &power.limits) {
+            if resolved.adjusted {
+                self.log(format!(
+                    "Adjusted out-of-range power profile value: {:?}",
+                    resolved.setting.limit
+                ));
+            }
+            let current = power
                 .limits
                 .iter()
-                .any(|state| state.limit == setting.limit && state.accepts(setting.watts))
-            {
-                self.log(format!(
-                    "Skipped unsupported or out-of-range game limit: {:?}",
-                    setting.limit
-                ));
+                .find(|state| state.limit == resolved.setting.limit);
+            if current.is_some_and(|state| state.watts != resolved.setting.watts) {
+                limits.push(resolved.setting);
             }
         }
         self.set_limits(limits, now, executor).await?;
-        let (table, full_speed) = match profile.fan_strategy {
-            GameFanStrategy::FirmwareDefault => (Some(DEFAULT_FAN_TABLE), Some(false)),
-            GameFanStrategy::FullSpeed => (
+        let fan = chosen.map(|profile| profile.fan).unwrap_or_default();
+        let (table, full_speed) = match fan {
+            ProfileFan::FirmwareDefault => (Some(DEFAULT_FAN_TABLE), Some(false)),
+            ProfileFan::FullSpeed => (
                 self.session()
                     .baseline
                     .custom()
                     .and_then(|settings| settings.fan_table),
                 Some(true),
             ),
-            GameFanStrategy::Table { levels } => (Some(levels), Some(false)),
+            ProfileFan::Table { levels } => (Some(levels), Some(false)),
         };
-        self.set_fans(table, full_speed, now, executor).await
+        self.set_fans(table, full_speed, now, executor).await?;
+        let plan = chosen.map(|profile| profile.power_plan).unwrap_or_default();
+        self.set_power_plan(plan, executor).await
+    }
+
+    async fn set_power_plan(
+        &mut self,
+        plan: PowerPlan,
+        executor: &impl ActionExecutor,
+    ) -> io::Result<()> {
+        let session = self.session();
+        if session.manual_power_plan {
+            return Ok(());
+        }
+        let (Some(guid), Some(current)) = (plan.guid(), executor.power_plan()) else {
+            return Ok(());
+        };
+        if session
+            .power_plan_change
+            .as_ref()
+            .is_some_and(|change| !change.owns(&current))
+        {
+            let mut session = self.session().clone();
+            session.power_plan_change = None;
+            session.manual_power_plan = true;
+            return self.persist(session);
+        }
+        if current.eq_ignore_ascii_case(guid) {
+            return Ok(());
+        }
+        let before = session.power_plan_change.clone();
+        let mut change = PowerPlanChange {
+            previous: before
+                .as_ref()
+                .map_or_else(|| current.clone(), |change| change.previous.clone()),
+            applied: current.clone(),
+            pending: Some(guid.into()),
+        };
+        let mut session = session.clone();
+        session.power_plan_change = Some(change.clone());
+        self.persist(session.clone())?;
+        match executor.replace_power_plan(&current, guid).await {
+            Ok(true) => {
+                change.applied = guid.into();
+                change.pending = None;
+                session.power_plan_change = Some(change);
+            }
+            Ok(false) => {
+                session.power_plan_change = None;
+                session.manual_power_plan = true;
+            }
+            Err(error) => {
+                self.log(format!("Power plan not changed: {error}"));
+                if executor
+                    .power_plan()
+                    .is_some_and(|active| active.eq_ignore_ascii_case(&current))
+                {
+                    session.power_plan_change = before;
+                }
+            }
+        }
+        self.persist(session)
+    }
+
+    async fn restore_power_plan(&mut self, executor: &impl ActionExecutor) -> bool {
+        let Some(change) = self.session().power_plan_change.clone() else {
+            return true;
+        };
+        let Some(current) = executor.power_plan() else {
+            return false;
+        };
+        if !change.owns(&current) || current.eq_ignore_ascii_case(&change.previous) {
+            return true;
+        }
+        if let Err(error) = executor
+            .replace_power_plan(&current, &change.previous)
+            .await
+        {
+            self.log(format!("Power plan not restored: {error}"));
+            return false;
+        }
+        true
     }
 
     async fn restore(
@@ -847,7 +962,10 @@ impl<S: SessionStore> GameScheduler<S> {
                 }
             }
         }
-        if self.session().applied.is_empty() && self.session().pending_thermal.is_none() {
+        if self.session().applied.is_empty()
+            && self.session().pending_thermal.is_none()
+            && self.restore_power_plan(executor).await
+        {
             self.store.clear()?;
             self.session = None;
             self.deadline = None;

@@ -134,57 +134,16 @@ component GameStatusCard inherits Panel {
 component ThermalSettings inherits VerticalLayout {
     in property <bool> individual;
     spacing: 7px;
-    HorizontalLayout {
-        alignment: start;
-        Action {
-            label: "导入当前自定义参数";
-            enabled: Device.game-editable && Device.game-can-copy;
-            activated => { Device.game-copy-custom(root.individual); }
-        }
-    }
-    if !Device.game-can-copy: Detail { text: "暂不支持读取自定义参数"; wrap: word-wrap; }
     OptionRow {
-        label: "风扇策略"; choices: ["默认", "全速", "自定义曲线"];
-        index: root.individual ? Device.game-fan : Device.game-default-fan;
-        selected(i) => { Device.game-set-fan(root.individual, i); }
+        label: "自定义配置"; choices: Device.game-power-profile-choices;
+        index: root.individual ? Device.game-power-profile : Device.game-default-power-profile;
+        selected(i) => { Device.game-set-power-profile(root.individual, i); }
     }
-    if root.individual && Device.game-fan == 2: VerticalLayout {
-        spacing: 4px;
-        Detail { text: "由低温到高温递增设置（1-10 档）"; wrap: word-wrap; }
-        for point[i] in Device.game-fan-points: NumberRow {
-            label: "曲线点 " + (i + 1); low: point.low; high: 10; value: point.value;
-            edited(v) => { Device.game-set-fan-point(i, v); }
-        }
-    }
-    if !root.individual && Device.game-default-fan == 2: Detail { text: "将沿用当前自定义模式的风扇曲线"; wrap: word-wrap; }
-    if root.individual: VerticalLayout {
-        spacing: 5px;
-        Detail { text: "功耗与温度墙（仅生效已开启项）"; wrap: word-wrap; }
-        if Device.game-power.length == 0: Detail { text: "无可调功耗项"; }
-        for row in Device.game-power: HorizontalLayout {
-            spacing: 8px;
-            Detail { text: row.label; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; }
-            if row.editable && row.choices.length == 0: SpinBox {
-                accessible-label: row.label; width: 220px; horizontal-stretch: 0;
-                minimum: row.low; maximum: row.high; step-size: row.step; value: row.value;
-                enabled: row.included && Device.game-editable;
-                edited(v) => { Device.game-set-power(row.id, true, v); }
-            }
-            if row.editable && row.choices.length > 0: ComboBox {
-                accessible-label: row.label; width: 220px; horizontal-stretch: 0;
-                model: row.choices; current-index: row.choice-index;
-                enabled: row.included && Device.game-editable;
-                selected => { Device.game-set-power(row.id, true, -1 - self.current-index); }
-            }
-            if !row.editable: Detail { text: row.value + "（不可调）"; vertical-alignment: center; }
-            ToggleSwitch {
-                label: "启用 " + row.label; checked: row.included; enabled: Device.game-editable;
-                toggled(v) => { Device.game-set-power(row.id, v, row.value); }
-            }
-        }
+    Detail {
+        text: "游戏开始时写入所选配置的功耗、风扇和电源计划，结束后恢复。在「性能调优 → 自定义模式」里新增或修改配置；被删除的配置会改用生效配置。";
+        wrap: word-wrap;
     }
 }
-
 component GlobalPolicyCard inherits Panel {
     VerticalLayout {
         padding: 16px; spacing: 9px;

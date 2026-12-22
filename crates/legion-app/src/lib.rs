@@ -115,6 +115,28 @@ impl Client {
         self.request(Call::ApplyPowerPreset { limits }).await
     }
 
+    pub async fn save_power_profile(
+        &self,
+        id: Option<String>,
+        name: String,
+        changes: legion_common::ProfileChanges,
+    ) -> Result<Snapshot, IpcError> {
+        self.request(Call::SavePowerProfile { id, name, changes })
+            .await
+    }
+
+    pub async fn set_link_power_plans(&self, enabled: bool) -> Result<Snapshot, IpcError> {
+        self.request(Call::SetLinkPowerPlans { enabled }).await
+    }
+
+    pub async fn delete_power_profile(&self, id: String) -> Result<Snapshot, IpcError> {
+        self.request(Call::DeletePowerProfile { id }).await
+    }
+
+    pub async fn set_active_power_profile(&self, id: String) -> Result<Snapshot, IpcError> {
+        self.request(Call::SetActivePowerProfile { id }).await
+    }
+
     pub async fn set_plugin_enabled(
         &self,
         id: String,

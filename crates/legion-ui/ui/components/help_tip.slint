@@ -1,0 +1,117 @@
+import { Theme } from "../theme/tokens.slint";
+import { Device, Page } from "../model.slint";
+
+// One shared bubble drawn by the window above everything else, so a tip is never covered
+// by a later row or clipped by the scroll view.
+export global HelpTipState {
+    out property <bool> allowed: Device.page == Page.performance && Device.performance-tab == 0
+        && !Device.release-dialog-open && !Device.library-grant-open;
+    in-out property <int> owner: -1;
+    in-out property <string> text;
+    in-out property <string> title;
+    in-out property <length> anchor-x;
+    in-out property <length> anchor-y;
+    public function dismiss() {
+        self.owner = -1;
+        self.text = "";
+    }
+    changed allowed => { self.dismiss(); }
+}
+
+// The "?" next to a setting name. Hover or keyboard focus opens the explanation.
+export component HelpTip inherits Rectangle {
+    in property <int> setting-id;
+    in property <string> title;
+    in property <string> text;
+    property <bool> open: HelpTipState.owner == root.setting-id;
+    property <bool> hovered: touch.has-hover;
+    property <bool> focused: focus.has-focus;
+    property <length> location-x: root.absolute-position.x;
+    property <length> location-y: root.absolute-position.y;
+    function present() {
+        if HelpTipState.allowed {
+            HelpTipState.owner = root.setting-id;
+            HelpTipState.title = root.title;
+            HelpTipState.text = root.text;
+            HelpTipState.anchor-x = root.location-x;
+            HelpTipState.anchor-y = root.location-y;
+        }
+    }
+    function dismiss-if-owned() {
+        if root.open { HelpTipState.dismiss(); }
+    }
+    width: 18px; height: 18px;
+    horizontal-stretch: 0; vertical-stretch: 0;
+    border-radius: 9px;
+    border-width: 1px;
+    border-color: root.open ? Theme.accent : Theme.switch-border;
+    background: root.open ? Theme.accent-subtle : transparent;
+    animate background, border-color { duration: 100ms; easing: ease-out; }
+    accessible-role: button;
+    accessible-label: "说明：" + root.title;
+    accessible-description: root.text;
+    accessible-action-default => { root.present(); }
+    forward-focus: focus;
+    changed hovered => { if root.hovered { root.present(); } else if !root.focused { root.dismiss-if-owned(); } }
+    changed focused => { if root.focused { root.present(); } else if !root.hovered { root.dismiss-if-owned(); } }
+    // Close when the anchor moves instead of leaving a floating bubble behind.
+    changed location-x => { root.dismiss-if-owned(); }
+    changed location-y => { root.dismiss-if-owned(); }
+    changed text => { root.dismiss-if-owned(); }
+    Text {
+        text: "?";
+        color: root.open ? Theme.accent : Theme.muted;
+        font-size: 11px; font-weight: 650;
+        horizontal-alignment: center; vertical-alignment: center;
+    }
+    focus := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.dismiss-if-owned();
+                return accept;
+            }
+            if (event.text == Key.Return || event.text == " ") {
+                root.present();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: help;
+        clicked => { focus.focus(); root.present(); }
+    }
+}
+
+// Rendered once at the window root.
+export component HelpTipBubble inherits Rectangle {
+    in property <length> window-width;
+    in property <length> window-height;
+    property <length> bubble-width: min(280px, root.window-width - 24px);
+    property <length> below: HelpTipState.anchor-y + 24px;
+    width: root.bubble-width;
+    height: body.preferred-height;
+    x: clamp(HelpTipState.anchor-x - 12px, 12px, root.window-width - root.bubble-width - 12px);
+    y: root.below + self.height + 12px > root.window-height
+        ? max(12px, HelpTipState.anchor-y - self.height - 6px)
+        : root.below;
+    background: Theme.card;
+    border-radius: Theme.control-radius;
+    border-width: 1px;
+    border-color: Theme.accent;
+    drop-shadow-blur: 12px;
+    drop-shadow-color: #00000055;
+    body := VerticalLayout {
+        padding: 10px; spacing: 4px;
+        Text {
+            text: HelpTipState.title;
+            color: Theme.primary; font-size: Theme.font-detail; font-weight: 650;
+            wrap: word-wrap;
+        }
+        Text {
+            text: HelpTipState.text;
+            color: Theme.muted; font-size: Theme.font-detail;
+            wrap: word-wrap;
+        }
+    }
+}

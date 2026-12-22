@@ -148,6 +148,24 @@ impl AppliedMask {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub(super) struct PowerPlanChange {
+    pub previous: String,
+    pub applied: String,
+    // Written to the journal before switching the Windows plan.
+    pub pending: Option<String>,
+}
+
+impl PowerPlanChange {
+    pub fn owns(&self, current: &str) -> bool {
+        self.applied.eq_ignore_ascii_case(current)
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.eq_ignore_ascii_case(current))
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub struct GameSession {
     pub baseline: BaselineSnapshot,
     pub applied: AppliedMask,
@@ -162,6 +180,10 @@ pub struct GameSession {
     pub paused: bool,
     // Once taken over by the user, a lock is left alone for the rest of this session.
     pub manual_locks: Vec<PeripheralLock>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) power_plan_change: Option<PowerPlanChange>,
+    #[serde(default)]
+    pub(super) manual_power_plan: bool,
 }
 
 impl GameSession {
@@ -174,6 +196,8 @@ impl GameSession {
             custom_dirty: false,
             paused: false,
             manual_locks: Vec::new(),
+            power_plan_change: None,
+            manual_power_plan: false,
         }
     }
 }

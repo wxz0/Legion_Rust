@@ -255,6 +255,16 @@ mod windows {
                 }
                 Call::Apply(action) => self.service.apply_advanced(action).await,
                 Call::ApplyPowerPreset { limits } => self.service.apply_power_preset(limits).await,
+                Call::SavePowerProfile { id, name, changes } => {
+                    self.service.save_power_profile(id, name, changes).await
+                }
+                Call::SetLinkPowerPlans { enabled } => {
+                    self.service.set_link_power_plans(enabled).await
+                }
+                Call::DeletePowerProfile { id } => self.service.delete_power_profile(id).await,
+                Call::SetActivePowerProfile { id } => {
+                    self.service.set_active_power_profile(id).await
+                }
                 Call::ReplaceAutomation { revision, rules } => {
                     let next = Pipelines::from_rules(rules).map_err(|error| {
                         tracing::warn!(%error, "invalid automation update");
@@ -455,6 +465,9 @@ mod windows {
         let service = Arc::new(LegionService::new(hardware));
         service
             .initialize_gpu_oc(options.mock_game_dir.clone())
+            .await;
+        service
+            .initialize_power_profiles(options.mock_game_dir.clone())
             .await;
         service.set_agent_version(env!("CARGO_PKG_VERSION"));
         let automation_path = match options.automation {

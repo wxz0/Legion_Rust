@@ -4,6 +4,21 @@ import { Action, Detail, Divider, Heading, InfoRow, Panel, SegmentedControl, Set
 
 export component SettingsPage inherits VerticalLayout {
     spacing: Theme.gap;
+    if Device.link-power-plans-supported: Panel {
+        VerticalLayout {
+            padding: 16px; spacing: 10px;
+            Heading { text: "电源计划"; }
+            ToggleRow {
+                title: "切换模式时联动电源计划";
+                checked: Device.link-power-plans;
+                enabled: Device.connected && !Device.busy;
+                toggled(value) => { Device.set-link-power-plans(value); }
+            }
+            Detail {
+                text: "切到安静、均衡、野兽模式时，同时切换到联想对应的电源计划。自定义模式使用配置里选的电源计划。";
+            }
+        }
+    }
     Panel {
         VerticalLayout {
             padding: 16px; spacing: 10px;

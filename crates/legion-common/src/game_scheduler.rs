@@ -2,8 +2,6 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{PowerSetting, validate_fan_table};
-
 pub const MAX_GAME_PROFILES: usize = 64;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -248,18 +246,10 @@ impl GameProfileSpec {
         if self.memory_cleanup_min_percent > 100 {
             return Err("memory cleanup threshold must be between 0 and 100 percent");
         }
-        if let GameTargetMode::Custom(profile) = &self.target_mode {
-            let mut limits = BTreeSet::new();
-            if !profile
-                .power_limits
-                .iter()
-                .all(|setting| limits.insert(setting.limit as u8))
-            {
-                return Err("duplicate custom power limit");
-            }
-            if let GameFanStrategy::Table { levels } = &profile.fan_strategy {
-                validate_fan_table(levels).map_err(|_| "invalid game fan table")?;
-            }
+        if let GameTargetMode::Custom(profile) = &self.target_mode
+            && profile.power_profile.as_deref().is_some_and(str::is_empty)
+        {
+            return Err("invalid power profile reference");
         }
         Ok(())
     }
@@ -297,19 +287,11 @@ pub enum GameTargetMode {
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 pub struct CustomThermalProfile {
-    pub power_limits: Vec<PowerSetting>,
-    pub fan_strategy: GameFanStrategy,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum GameFanStrategy {
-    #[default]
-    FirmwareDefault,
-    FullSpeed,
-    Table {
-        levels: [u16; 10],
-    },
+    /// Custom-mode profile (power limits, fan and power plan) written on game start. `None`
+    /// follows the active profile; a deleted id falls back to it as well. Older configs stored
+    /// raw `power_limits` and a `fan_strategy`, which are ignored.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub power_profile: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]

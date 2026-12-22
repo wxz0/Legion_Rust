@@ -1,16 +1,16 @@
-use std::{fmt::Write, rc::Rc};
+use std::rc::Rc;
 
 use legion_common::game_scheduler::{GameSchedulerPhase, GameSchedulerStatus};
 use legion_common::plugin_ui::{UiContribution, UiControl, UiSlot};
 use legion_common::{
     AlwaysOnUsbMode, BatteryHealth, CpuOcFirmwareRow, DriverStatus, GraphicsMode, InstantBootMode,
-    KeyboardKind, PerformanceMode, PowerLimit, Snapshot, Telemetry,
+    KeyboardKind, PerformanceMode, PowerLimit, PowerPlan, ProfileFan, Snapshot, Telemetry,
 };
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use crate::{
-    AppWindow, Choice, CpuOcControl, Curve, Device, GameLive, Info, Metric, Page,
-    PluginControlItem, PluginNavItem, PluginRow, PluginSectionItem, PowerControl,
+    AppWindow, Choice, CpuOcControl, Device, GameLive, Info, Metric, Page, PluginControlItem,
+    PluginNavItem, PluginRow, PluginSectionItem, PowerControl,
 };
 
 #[derive(Default)]
@@ -19,12 +19,33 @@ pub struct ViewState {
     pub editor: crate::editor::Editor,
     pub(crate) game_editor: crate::game_scheduler_editor::Editor,
     pub(crate) overlay_editor: crate::overlay_editor::Editor,
+    /// Id of the power profile shown by the sliders; `None` follows the active profile.
+    pub(crate) power_edit: Option<String>,
+    /// Name of a profile just created, selected for editing once it appears.
+    pub(crate) power_select_name: Option<String>,
+    /// Unsaved fan and power plan of the edited profile, and the fan shown in the chart.
+    pub(crate) profile_draft: ProfileDraft,
+}
+
+#[derive(Default)]
+pub(crate) struct ProfileDraft {
+    pub(crate) fan: Option<ProfileFan>,
+    pub(crate) plan: Option<PowerPlan>,
+    pub(crate) sensor: usize,
+    pub(crate) hint: String,
 }
 
 impl ViewState {
     pub fn update(&mut self, window: &AppWindow, snapshot: Snapshot) {
         let previous = self.latest.as_ref();
         let device = window.global::<Device>();
+        let was_connected = device.get_connected();
+        device.set_power_profile_apply_failed(
+            snapshot
+                .extensions
+                .as_ref()
+                .is_some_and(|ext| ext.power_profile_apply_failed),
+        );
         if !device.get_connected() || previous.is_none_or(|old| old.telemetry != snapshot.telemetry)
         {
             show_dashboard(&device, snapshot.telemetry);
@@ -39,6 +60,7 @@ impl ViewState {
             self.game_editor
                 .render(&device, snapshot.advanced.custom_power.as_ref());
         }
+        self.game_editor.set_power_profiles(&device, &snapshot);
         device.set_connected(true);
         self.overlay_editor
             .observe(&device, crate::overlay_editor::status(&snapshot));
@@ -271,72 +293,40 @@ impl ViewState {
             device.set_gpu_mem_offset_step(state.mem_step_mhz as i32);
             device.set_gpu_mem_default_oc(state.mem_default_oc_mhz);
         }
-        if previous.is_none_or(|old| old.advanced.custom_power != snapshot.advanced.custom_power) {
-            device.set_limits(model(custom.into_iter().flat_map(|power| {
-                power.limits.iter().map(|value| {
-                    let id = PowerLimit::ALL
-                        .iter()
-                        .position(|&key| key == value.limit)
-                        .expect("known limit") as i32;
-                    PowerControl {
-                        name: value.limit.label().into(),
-                        unit: value.limit.unit().into(),
-                        thermal: value.limit.is_temperature(),
-                        choices: model(value.steps.iter().map(|&step| step as i32)),
-                        choice_index: value
-                            .steps
-                            .iter()
-                            .position(|&step| step == value.watts)
-                            .unwrap_or_default() as i32,
-                        id,
-                        watts: value.watts as i32,
-                        low: value.min_watts as i32,
-                        high: value.max_watts as i32,
-                        step: value.step_watts as i32,
-                    }
-                })
-            })));
-            device.set_fans(model(custom.into_iter().flat_map(|power| {
-                power.firmware_fans.iter().filter_map(|fan| {
-                    let n = fan.temperatures.len().min(fan.speeds.len());
-                    if n < 2 {
-                        return None;
-                    }
-                    let low = i32::from(fan.min_speed);
-                    let range = (i32::from(fan.max_speed) - low).max(1);
-                    let points = (0..n)
-                        .map(|index| {
-                            format!("{}° / {}", fan.temperatures[index], fan.speeds[index])
-                        })
-                        .collect::<Vec<_>>()
-                        .join("   ");
-                    let mut plot = String::new();
-                    for (index, speed) in fan.speeds[..n].iter().enumerate() {
-                        let x = index * 100 / (n - 1);
-                        let y = 100 - (i32::from(*speed) - low).clamp(0, range) * 100 / range;
-                        let _ = write!(plot, "{}{x} {y} ", if index == 0 { 'M' } else { 'L' });
-                    }
-                    Some(Curve {
-                        label: format!("风扇 {} · {} 个温度点", fan.fan, n).into(),
-                        plot: plot.into(),
-                        points: points.into(),
-                    })
-                })
-            })));
-        }
-
-        let fan_speed = custom.and_then(|power| power.fan_full_speed);
-        device.set_fan_full_speed(fan_speed.map_or(-1, i32::from));
-        let fan_table = custom.and_then(|power| power.fan_table);
-        let old_table = previous
-            .and_then(|old| old.advanced.custom_power.as_ref())
-            .and_then(|power| power.fan_table);
-        if previous.is_none()
-            || old_table != fan_table
-            || (active != Some(3) && device.get_fan_dirty())
-        {
-            device.set_fan_committed(model(fan_table.into_iter().flatten().map(i32::from)));
-            set_fan_draft(&device, fan_table);
+        let power_inputs = |state: &Snapshot| {
+            (
+                state
+                    .advanced
+                    .custom_power
+                    .as_ref()
+                    .map(|power| power.limits.clone()),
+                state
+                    .extensions
+                    .as_ref()
+                    .and_then(|ext| ext.power_profiles.clone()),
+            )
+        };
+        if !was_connected || previous.map(power_inputs) != Some(power_inputs(&snapshot)) {
+            if !was_connected {
+                // A (re)connected Agent may hold different profiles: start from the active one.
+                self.power_edit = None;
+            }
+            render_power(
+                &device,
+                &snapshot,
+                &mut self.power_edit,
+                &mut self.power_select_name,
+                &mut self.profile_draft,
+            );
+            let help_tip = window.global::<crate::HelpTipState>();
+            if help_tip.get_owner() >= 0
+                && !device
+                    .get_limits()
+                    .iter()
+                    .any(|row| row.id == help_tip.get_owner())
+            {
+                help_tip.invoke_dismiss();
+            }
         }
         let limits = custom.into_iter().flat_map(|power| &power.limits);
         device.set_has_power_limits(limits.clone().any(|value| !value.limit.is_temperature()));
@@ -468,10 +458,6 @@ impl ViewState {
             Some(InstantBootMode::UsbPowerDelivery) => 2,
             Some(InstantBootMode::AcAdapterAndUsbPowerDelivery) => 3,
         });
-        let preset_target = crate::presets::target(&snapshot);
-        if previous.and_then(crate::presets::target) != preset_target {
-            crate::presets::refresh(&device, preset_target.as_deref());
-        }
         device.set_fn_lock(snapshot.advanced.fn_lock.map_or(-1, i32::from));
         device.set_win_key_lock(snapshot.advanced.win_key_lock.map_or(-1, i32::from));
         device.set_touchpad_lock(snapshot.advanced.touchpad_lock.map_or(-1, i32::from));
@@ -1248,27 +1234,457 @@ pub(crate) fn show_dashboard(device: &Device<'_>, sample: Telemetry) {
     device.set_fan2_rpm(rpm(sample.fan2_rpm));
 }
 
-pub(crate) fn set_fan_draft(device: &Device, levels: Option<[u16; 10]>) {
-    let mut plot = String::new();
-    if let Some(levels) = levels {
-        for (i, level) in levels.into_iter().enumerate() {
-            let x = i * 100 / 9;
-            let y = 100 - i32::from(level.clamp(1, 10) - 1) * 100 / 9;
-            let _ = write!(plot, "{}{x} {y} ", if i == 0 { 'M' } else { 'L' });
-        }
-    }
-    device.set_fan_draft(model(levels.into_iter().flatten().map(i32::from)));
-    device.set_fan_plot(plot.into());
-    device.set_fan_dirty(
-        device
-            .get_fan_draft()
-            .iter()
-            .ne(device.get_fan_committed().iter()),
-    );
-}
-
 pub fn model<T: Clone + 'static>(items: impl IntoIterator<Item = T>) -> ModelRc<T> {
     ModelRc::from(Rc::new(VecModel::from_iter(items)))
+}
+
+fn limit_id(limit: PowerLimit) -> i32 {
+    PowerLimit::ALL
+        .iter()
+        .position(|&key| key == limit)
+        .expect("known limit") as i32
+}
+
+/// Shows the edited profile's values on the sliders and refreshes the profile pickers.
+/// Unsaved drafts survive only while the same profile is edited and its saved value is unchanged.
+pub(crate) fn render_power(
+    device: &Device,
+    snapshot: &Snapshot,
+    edit: &mut Option<String>,
+    select_name: &mut Option<String>,
+    draft: &mut ProfileDraft,
+) {
+    let profiles = snapshot
+        .extensions
+        .as_ref()
+        .and_then(|ext| ext.power_profiles.clone())
+        .unwrap_or_default();
+    if let Some(name) = select_name.take() {
+        match profiles
+            .profiles
+            .iter()
+            .find(|profile| profile.name == name)
+        {
+            Some(profile) => *edit = Some(profile.id.clone()),
+            None => *select_name = Some(name),
+        }
+    }
+    let previous_edit = edit.clone();
+    let profile = edit
+        .as_deref()
+        .and_then(|id| profiles.find(id))
+        .or_else(|| profiles.active_profile());
+    *edit = profile.map(|profile| profile.id.clone());
+    let same_profile = previous_edit.is_some() && previous_edit == *edit;
+    let index = |id: Option<&str>| {
+        id.and_then(|id| {
+            profiles
+                .profiles
+                .iter()
+                .position(|profile| profile.id == id)
+        })
+        .map_or(-1, |index| index as i32)
+    };
+    sync_model(
+        &device.get_power_profile_names(),
+        profiles
+            .profiles
+            .iter()
+            .map(|profile| SharedString::from(profile.name.as_str()))
+            .collect(),
+        |next| device.set_power_profile_names(next),
+    );
+    device.set_power_active_index(index(
+        profiles.active_profile().map(|profile| profile.id.as_str()),
+    ));
+    device.set_power_edit_index(index(edit.as_deref()));
+    device.set_power_edit_is_default(
+        edit.as_deref() == Some(legion_common::DEFAULT_POWER_PROFILE_ID),
+    );
+
+    let limits = snapshot
+        .advanced
+        .custom_power
+        .as_ref()
+        .map_or(&[][..], |power| &power.limits[..]);
+    let resolved = legion_common::resolve_power_profile(profile, limits);
+    device.set_power_adjusted_count(resolved.iter().filter(|value| value.adjusted).count() as i32);
+    let pending = device.get_limits().iter().collect::<Vec<_>>();
+    let mut dropped = false;
+    let rows = limits
+        .iter()
+        .zip(&resolved)
+        .map(|(value, resolved)| {
+            let id = limit_id(value.limit);
+            let watts = resolved.setting.watts as i32;
+            let steps = value
+                .steps
+                .iter()
+                .map(|&step| step as i32)
+                .collect::<Vec<_>>();
+            let previous_row = pending.iter().find(|row| row.id == id);
+            let draft = previous_row
+                .filter(|row| same_profile && row.watts == watts)
+                .and_then(|row| u32::try_from(row.draft).ok())
+                .filter(|&draft| value.accepts(draft))
+                .map(|draft| draft as i32)
+                .unwrap_or(watts);
+            dropped |= same_profile
+                && previous_row.is_some_and(|row| row.draft != row.watts && row.draft != draft);
+            let current_choices = previous_row
+                .map(|row| row.choices.clone())
+                .unwrap_or_default();
+            let mut choices = current_choices.clone();
+            let choice_index = choice_index(&steps, draft);
+            sync_model(&current_choices, steps, |next| choices = next);
+            PowerControl {
+                name: value.limit.name().into(),
+                help: value.limit.description().into(),
+                unit: value.limit.unit().into(),
+                thermal: value.limit.is_temperature(),
+                gpu: value.limit.is_gpu(),
+                choice_index,
+                choices,
+                id,
+                watts,
+                draft,
+                low: value.min_watts as i32,
+                high: value.max_watts as i32,
+                step: value.step_watts as i32,
+            }
+        })
+        .collect::<Vec<_>>();
+    if dropped {
+        device.set_notice("配置已在其他位置更新，未保存的相关改动已撤销。".into());
+    }
+    if !same_profile {
+        draft.fan = None;
+        draft.plan = None;
+    }
+    render_profile_extras(device, snapshot, profile, draft);
+    set_power_rows(device, rows);
+}
+
+/// Firmware fan entries to show, one per fan, preferring the sensor whose ten points are all
+/// real temperatures (127 °C marks an unused point).
+fn chart_fans(snapshot: &Snapshot) -> Vec<&legion_common::FirmwareFan> {
+    let mut fans: Vec<&legion_common::FirmwareFan> = Vec::new();
+    let unused =
+        |fan: &legion_common::FirmwareFan| fan.temperatures.iter().filter(|&&t| t >= 127).count();
+    for fan in snapshot
+        .advanced
+        .custom_power
+        .iter()
+        .flat_map(|power| &power.firmware_fans)
+        .filter(|fan| fan.speeds.len() >= 10 && fan.temperatures.len() >= 10)
+    {
+        match fans.iter_mut().find(|known| known.fan == fan.fan) {
+            Some(known) if unused(fan) < unused(known) => *known = fan,
+            Some(_) => {}
+            None => fans.push(fan),
+        }
+    }
+    fans.sort_by_key(|fan| fan.fan);
+    fans
+}
+
+/// Level (1-10) -> percentage of the fan's top speed. Without firmware data, 10% per level.
+fn fan_percents(fan: Option<&legion_common::FirmwareFan>) -> [i32; 10] {
+    let mut percents = std::array::from_fn(|i| (i as i32 + 1) * 10);
+    if let Some(fan) = fan {
+        let top = fan
+            .speeds
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .max(fan.max_speed);
+        if top > 0 {
+            for (percent, speed) in percents.iter_mut().zip(&fan.speeds) {
+                *percent = (i32::from(*speed) * 100 + i32::from(top) / 2) / i32::from(top);
+            }
+        }
+    }
+    percents
+}
+
+pub(crate) fn fan_mode_index(fan: &ProfileFan) -> i32 {
+    match fan {
+        ProfileFan::FirmwareDefault => 0,
+        ProfileFan::Table { .. } => 1,
+        ProfileFan::FullSpeed => 2,
+    }
+}
+
+/// Plans offered for a profile: "不切换" plus Lenovo's installed plans (and the stored plan,
+/// marked, if it is no longer installed).
+pub(crate) fn plan_options(snapshot: &Snapshot, current: PowerPlan) -> Vec<PowerPlan> {
+    let available = snapshot
+        .extensions
+        .as_ref()
+        .map_or(&[][..], |ext| &ext.power_plans[..]);
+    let mut options = vec![PowerPlan::Keep];
+    options.extend(
+        PowerPlan::LENOVO
+            .into_iter()
+            .filter(|plan| available.contains(plan) || *plan == current),
+    );
+    options
+}
+
+/// Fan chart and power plan of the edited profile, plus their unsaved-change count.
+pub(crate) fn render_profile_extras(
+    device: &Device,
+    snapshot: &Snapshot,
+    profile: Option<&legion_common::PowerProfile>,
+    draft: &mut ProfileDraft,
+) {
+    let saved_fan = profile.map(|profile| profile.fan).unwrap_or_default();
+    let saved_plan = profile
+        .map(|profile| profile.power_plan)
+        .unwrap_or_default();
+    if draft.fan == Some(saved_fan) {
+        draft.fan = None;
+    }
+    if draft.plan == Some(saved_plan) {
+        draft.plan = None;
+    }
+    let fan = draft.fan.unwrap_or(saved_fan);
+    let plan = draft.plan.unwrap_or(saved_plan);
+    device.set_power_extra_dirty(i32::from(draft.fan.is_some()) + i32::from(draft.plan.is_some()));
+
+    let power = snapshot.advanced.custom_power.as_ref();
+    device.set_fan_supported(
+        power.is_some_and(|power| power.fan_table.is_some() || power.fan_full_speed.is_some()),
+    );
+    let fans = chart_fans(snapshot);
+    draft.sensor = draft.sensor.min(fans.len().saturating_sub(1));
+    let shown = fans.get(draft.sensor).copied();
+    sync_model(
+        &device.get_fan_sensors(),
+        fans.iter()
+            .map(|fan| {
+                SharedString::from(match fan.fan {
+                    1 => "处理器风扇".to_owned(),
+                    2 => "显卡风扇".to_owned(),
+                    other => format!("风扇 {other}"),
+                })
+            })
+            .collect(),
+        |next| device.set_fan_sensors(next),
+    );
+    device.set_fan_sensor(draft.sensor as i32);
+    let percents = fan_percents(shown);
+    sync_model(&device.get_fan_percents(), percents.to_vec(), |next| {
+        device.set_fan_percents(next)
+    });
+    sync_model(
+        &device.get_fan_temps(),
+        (0..10)
+            .map(|i| {
+                SharedString::from(match shown.map(|fan| fan.temperatures[i]) {
+                    Some(t) if t < 127 => format!("{t}°"),
+                    Some(_) => "—".to_owned(),
+                    None => format!("#{}", i + 1),
+                })
+            })
+            .collect(),
+        |next| device.set_fan_temps(next),
+    );
+    let levels = match fan {
+        ProfileFan::Table { levels } => levels,
+        _ => legion_common::DEFAULT_FAN_TABLE,
+    };
+    sync_model(
+        &device.get_fan_levels(),
+        levels.iter().map(|&level| i32::from(level)).collect(),
+        |next| device.set_fan_levels(next),
+    );
+    device.set_fan_mode(fan_mode_index(&fan));
+    let curve: Vec<i32> = match fan {
+        ProfileFan::FullSpeed => vec![100; 10],
+        _ => levels
+            .iter()
+            .map(|&level| percents[usize::from(level.clamp(1, 10)) - 1])
+            .collect(),
+    };
+    sync_model(&device.get_fan_curve(), curve, |next| {
+        device.set_fan_curve(next)
+    });
+    device.set_fan_hint(draft.hint.as_str().into());
+
+    let options = plan_options(snapshot, plan);
+    let installed = snapshot
+        .extensions
+        .as_ref()
+        .map_or(&[][..], |ext| &ext.power_plans[..]);
+    sync_model(
+        &device.get_power_plan_options(),
+        options
+            .iter()
+            .map(|option| {
+                if *option == PowerPlan::Keep || installed.contains(option) {
+                    SharedString::from(option.label())
+                } else {
+                    SharedString::from(format!("{}（未安装）", option.label()))
+                }
+            })
+            .collect(),
+        |next| device.set_power_plan_options(next),
+    );
+    device.set_power_plan_index(
+        options
+            .iter()
+            .position(|option| *option == plan)
+            .map_or(0, |index| index as i32),
+    );
+    let profiles = snapshot
+        .extensions
+        .as_ref()
+        .and_then(|ext| ext.power_profiles.as_ref());
+    device.set_link_power_plans(profiles.is_none_or(|profiles| profiles.link_power_plans));
+    device.set_link_power_plans_supported(!installed.is_empty() && profiles.is_some());
+}
+
+/// Recounts unsaved changes after a fan or power plan edit.
+pub(crate) fn refresh_power_dirty(device: &Device) {
+    let rows = device.get_limits().iter().collect();
+    set_power_rows(device, rows);
+}
+
+/// Sets one curve point and keeps the curve non-decreasing by moving neighbours along.
+pub(crate) fn set_fan_level(levels: &mut [u16; 10], index: usize, level: i32) {
+    let Some(&floor) = legion_common::MIN_FAN_TABLE.get(index) else {
+        return;
+    };
+    let level = level.clamp(i32::from(floor), i32::from(legion_common::MAX_FAN_LEVEL)) as u16;
+    levels[index] = level;
+    for later in &mut levels[index + 1..] {
+        *later = (*later).max(level);
+    }
+    for earlier in &mut levels[..index] {
+        *earlier = (*earlier).min(level);
+    }
+}
+
+/// The level whose percentage is closest to `percent` (ties pick the lower level).
+pub(crate) fn nearest_level(percents: &[i32], percent: f32) -> i32 {
+    percents
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            ((**a as f32) - percent)
+                .abs()
+                .total_cmp(&((**b as f32) - percent).abs())
+        })
+        .map_or(1, |(index, _)| index as i32 + 1)
+}
+
+fn choice_index(steps: &[i32], value: i32) -> i32 {
+    steps
+        .iter()
+        .position(|&step| step == value)
+        .unwrap_or_default() as i32
+}
+
+/// Publishes the power rows to the flat list and to the 处理器 / 显卡 groups.
+pub(crate) fn set_power_rows(device: &Device, rows: Vec<PowerControl>) {
+    let group = |gpu: bool, thermal: bool| {
+        rows.iter()
+            .filter(|row| row.gpu == gpu && row.thermal == thermal)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    sync_model(
+        &device.get_cpu_power_limits(),
+        group(false, false),
+        |next| device.set_cpu_power_limits(next),
+    );
+    sync_model(
+        &device.get_cpu_thermal_limits(),
+        group(false, true),
+        |next| device.set_cpu_thermal_limits(next),
+    );
+    sync_model(&device.get_gpu_power_limits(), group(true, false), |next| {
+        device.set_gpu_power_limits(next)
+    });
+    sync_model(
+        &device.get_gpu_thermal_limits(),
+        group(true, true),
+        |next| device.set_gpu_thermal_limits(next),
+    );
+    device.set_power_dirty_count(
+        rows.iter().filter(|row| row.draft != row.watts).count() as i32
+            + device.get_power_extra_dirty(),
+    );
+    sync_model(&device.get_limits(), rows, |next| device.set_limits(next));
+}
+
+/// Moves one slider without applying it. Rows are edited in place so a drag is not interrupted.
+pub(crate) fn set_power_draft(device: &Device, id: i32, value: i32) {
+    if !device.get_power_editable() {
+        return;
+    }
+    let mut rows = device.get_limits().iter().collect::<Vec<_>>();
+    let Some(row) = rows.iter_mut().find(|row| row.id == id) else {
+        return;
+    };
+    let steps = row.choices.iter().collect::<Vec<_>>();
+    let valid = (row.low..=row.high).contains(&value)
+        && if row.step == 0 {
+            steps.contains(&value)
+        } else {
+            row.step > 0 && (i64::from(value) - i64::from(row.low)) % i64::from(row.step) == 0
+        };
+    if !valid || row.draft == value {
+        return;
+    }
+    row.draft = value;
+    row.choice_index = choice_index(&steps, value);
+    set_power_rows(device, rows);
+}
+
+pub(crate) fn reset_power_drafts(device: &Device) {
+    let rows = device
+        .get_limits()
+        .iter()
+        .map(|mut row| {
+            row.draft = row.watts;
+            row.choice_index = choice_index(&row.choices.iter().collect::<Vec<_>>(), row.watts);
+            row
+        })
+        .collect();
+    set_power_rows(device, rows);
+}
+
+/// Every row's shown value (edited or not), used when Custom mode has to be activated first.
+pub(crate) fn power_values(device: &Device) -> Vec<legion_common::PowerSetting> {
+    device
+        .get_limits()
+        .iter()
+        .filter_map(|row| {
+            Some(legion_common::PowerSetting {
+                limit: *PowerLimit::ALL.get(usize::try_from(row.id).ok()?)?,
+                watts: u32::try_from(row.draft).ok()?,
+            })
+        })
+        .collect()
+}
+
+/// Unapplied slider values.
+#[cfg(test)]
+pub(crate) fn power_drafts(device: &Device) -> Vec<legion_common::PowerSetting> {
+    device
+        .get_limits()
+        .iter()
+        .filter(|row| row.draft != row.watts)
+        .filter_map(|row| {
+            Some(legion_common::PowerSetting {
+                limit: *PowerLimit::ALL.get(usize::try_from(row.id).ok()?)?,
+                watts: u32::try_from(row.draft).ok()?,
+            })
+        })
+        .collect()
 }
 
 pub(crate) fn sync_model<T: Clone + PartialEq + 'static>(

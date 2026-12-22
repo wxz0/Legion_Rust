@@ -52,10 +52,7 @@ fn draft_edits_preserve_hidden_fields_and_validate_user_input() {
     editor.set_option(GameOption::ProfileTouchpad, 2);
     editor.set_option(GameOption::Delay, 130);
     editor.set_text(GameText::Excluded, "launcher.exe, overlay.exe，noise.exe");
-    editor.set_fan(true, 2);
-    editor.set_fan_point(9, 5);
-    assert!(editor.draft.validate().is_err(), "curve must be monotone");
-    editor.set_fan_point(9, 10);
+    editor.set_power_profile(true, 0);
     assert_eq!(editor.draft.validate(), Ok(()));
     assert!(editor.dirty());
     assert_eq!(editor.draft.restore_delay_seconds, 120);
@@ -451,43 +448,47 @@ fn scanned_game_can_be_edited_with_the_plugin_disabled_and_draft_intact() {
 }
 
 #[test]
-fn custom_import_copies_reported_limits_and_effective_fan_strategy() {
-    let mut custom: CustomPower = serde_json::from_value(serde_json::json!({
-        "version": "v2", "active": true, "firmware_fans": [], "fan_full_speed": false,
-        "fan_table": [1, 1, 2, 4, 5, 5, 6, 7, 9, 10],
-        "limits": [
-            { "limit": "cpu_pl1", "watts": 50, "min_watts": 20, "max_watts": 80, "step_watts": 5, "default_watts": 45 },
-            { "limit": "cpu_temp_limit", "watts": 85, "min_watts": 75, "max_watts": 95, "step_watts": 0, "default_watts": 85, "steps": [75, 85, 95] }
-        ]
-    })).unwrap();
-    let imported = copy_custom(&custom).unwrap();
+fn custom_game_mode_picks_a_power_profile_and_falls_back_to_the_active_one() {
+    let window = window();
+    let device = window.global::<Device>();
+    let mut editor = Editor::default();
+    let mut snapshot: Snapshot =
+        serde_json::from_value(serde_json::json!({ "mock": true })).unwrap();
+    let mut extensions = legion_common::Extensions::default();
+    let mut profiles = legion_common::PowerProfiles::default();
+    profiles.profiles.push(legion_common::PowerProfile {
+        id: "profile-1".into(),
+        name: "静音".into(),
+        ..Default::default()
+    });
+    extensions.power_profiles = Some(profiles);
+    snapshot.extensions = Some(extensions);
+    editor.draft.default_profile.target_mode =
+        GameTargetMode::Custom(CustomThermalProfile::default());
+    editor.set_power_profiles(&device, &snapshot);
+    let choices = device.get_game_power_profile_choices();
     assert_eq!(
-        imported.power_limits,
-        vec![
-            PowerSetting {
-                limit: PowerLimit::CpuPl1,
-                watts: 50
-            },
-            PowerSetting {
-                limit: PowerLimit::CpuTempLimit,
-                watts: 85
-            }
-        ]
+        choices.iter().collect::<Vec<_>>(),
+        ["跟随生效配置", "默认配置", "静音"]
     );
-    assert_eq!(
-        imported.fan_strategy,
-        GameFanStrategy::Table {
-            levels: custom.fan_table.unwrap()
-        }
-    );
-    let rows = power_rows(&imported, Some(&custom));
-    assert_eq!(rows[0].step, 5);
-    assert_eq!(rows[1].choice_index, 1);
-    custom.fan_full_speed = Some(true);
-    assert_eq!(
-        copy_custom(&custom).unwrap().fan_strategy,
-        GameFanStrategy::FullSpeed
-    );
+    assert_eq!(device.get_game_default_power_profile(), 0);
+
+    editor.set_power_profile(false, 2);
+    let pick = |editor: &Editor| match &editor.draft.default_profile.target_mode {
+        GameTargetMode::Custom(spec) => spec.power_profile.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(pick(&editor).as_deref(), Some("profile-1"));
+    let spec = thermal(&editor.draft.default_profile.target_mode);
+    assert_eq!(editor.power_profile_index(spec), 2);
+    // A deleted profile shows as "follow the active profile".
+    editor.set_power_profile(false, 0);
+    assert_eq!(pick(&editor), None);
+    if let GameTargetMode::Custom(spec) = &mut editor.draft.default_profile.target_mode {
+        spec.power_profile = Some("gone".into());
+    }
+    let spec = thermal(&editor.draft.default_profile.target_mode);
+    assert_eq!(editor.power_profile_index(spec), 0);
 }
 
 #[test]

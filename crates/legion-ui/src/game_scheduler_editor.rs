@@ -3,20 +3,18 @@ use std::{cell::RefCell, rc::Rc};
 
 use legion_app::{ApiError, Client, IpcError, game_library::merge_discovered_games};
 use legion_common::{
-    CustomPower, DEFAULT_FAN_TABLE, MAX_FAN_LEVEL, MIN_FAN_TABLE, PowerLimit, PowerSetting,
-    Snapshot,
+    CustomPower, Snapshot,
     game_scheduler::{
-        CustomThermalProfile, GameFanStrategy, GameMatchTarget, GameProfile, GameSchedulerConfig,
+        CustomThermalProfile, GameMatchTarget, GameProfile, GameSchedulerConfig,
         GameSchedulerStatus, GameTargetMode, MAX_GAME_PROFILES, MemoryCleanupMode, TriStateAction,
     },
     plugin_discovery::ScanResult,
 };
-use slint::{ComponentHandle, Model, VecModel};
+use slint::ComponentHandle;
 
 use crate::{
-    AppWindow, Device, GameAction, GameFanPoint, GameOption, GamePolicyFields, GamePowerRow,
-    GameProfileFields, GameText,
-    bindings::{ViewState, model, sync_model},
+    AppWindow, Device, GameAction, GameOption, GamePolicyFields, GameProfileFields, GameText,
+    bindings::{ViewState, sync_model},
 };
 
 const NEW_GAME_NAME: &str = "新游戏";
@@ -282,8 +280,8 @@ pub(crate) struct Editor {
     stale: bool,
     visible: bool,
     rescan_in_flight: bool,
-    power: Rc<VecModel<GamePowerRow>>,
-    fan_points: Rc<VecModel<GameFanPoint>>,
+    /// `(id, name)` of the Agent's power profiles, offered after "跟随生效配置".
+    power_profiles: Vec<(String, String)>,
 }
 
 impl Editor {
@@ -513,7 +511,7 @@ impl Editor {
     }
 
     fn render_policy(&self, device: &Device, custom: Option<&CustomPower>) {
-        device.set_game_can_copy(custom.and_then(copy_custom).is_some());
+        let _ = custom;
         let c = &self.draft;
         let defaults = &c.default_profile;
         device.set_game_policy(GamePolicyFields {
@@ -533,8 +531,8 @@ impl Editor {
             gpu_detection: c.detection.use_discrete_gpu_processes,
             excluded: self.excluded_text.as_str().into(),
         });
-        device.set_game_default_fan(
-            thermal(&defaults.target_mode).map_or(0, |p| fan_index(&p.fan_strategy)),
+        device.set_game_default_power_profile(
+            self.power_profile_index(thermal(&defaults.target_mode)),
         );
     }
 
@@ -584,39 +582,66 @@ impl Editor {
             }
         }));
         let spec = profile.and_then(|p| thermal(p.overrides.target_mode.as_ref()?));
-        let fan = spec.map(|p| &p.fan_strategy);
-        device.set_game_fan(fan.map_or(0, fan_index));
-        update_rows(
-            &self.fan_points,
-            match fan {
-                Some(GameFanStrategy::Table { levels }) => levels
+        let _ = custom;
+        device.set_game_power_profile(self.power_profile_index(spec));
+    }
+
+    /// 0 follows the active profile; a missing (deleted) id also shows as 0.
+    fn power_profile_index(&self, spec: Option<&CustomThermalProfile>) -> i32 {
+        spec.and_then(|spec| spec.power_profile.as_deref())
+            .and_then(|id| {
+                self.power_profiles
                     .iter()
-                    .zip(MIN_FAN_TABLE)
-                    .map(|(&value, low)| GameFanPoint {
-                        value: value.into(),
-                        low: low.into(),
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            },
+                    .position(|(known, _)| known == id)
+            })
+            .map_or(0, |index| index as i32 + 1)
+    }
+
+    /// Refreshes the profile choices offered by the game scheduler form.
+    pub(crate) fn set_power_profiles(&mut self, device: &Device, snapshot: &Snapshot) {
+        let profiles = snapshot
+            .extensions
+            .as_ref()
+            .and_then(|ext| ext.power_profiles.as_ref())
+            .map(|profiles| {
+                profiles
+                    .profiles
+                    .iter()
+                    .map(|profile| (profile.id.clone(), profile.name.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if profiles == self.power_profiles {
+            return;
+        }
+        self.power_profiles = profiles;
+        sync_model(
+            &device.get_game_power_profile_choices(),
+            std::iter::once("跟随生效配置".into())
+                .chain(
+                    self.power_profiles
+                        .iter()
+                        .map(|(_, name)| name.as_str().into()),
+                )
+                .collect(),
+            |next| device.set_game_power_profile_choices(next),
         );
-        // VecModel rows are retained while the user types or steps a value.
-        // Compare scalar fields manually because the nested choice model has pointer equality.
-        let rows = spec.map_or_else(Vec::new, |spec| power_rows(spec, custom));
-        if rows.len() != self.power.row_count() {
-            self.power.set_vec(rows);
-        } else {
-            for (index, row) in rows.into_iter().enumerate() {
-                if self.power.row_data(index).is_none_or(|mut old| {
-                    if old.choices.iter().ne(row.choices.iter()) {
-                        return true;
-                    }
-                    old.choices = row.choices.clone();
-                    old != row
-                }) {
-                    self.power.set_row_data(index, row);
-                }
-            }
+        device.set_game_default_power_profile(
+            self.power_profile_index(thermal(&self.draft.default_profile.target_mode)),
+        );
+        let spec = self
+            .profile()
+            .and_then(|profile| thermal(profile.overrides.target_mode.as_ref()?));
+        device.set_game_power_profile(self.power_profile_index(spec));
+    }
+
+    fn set_power_profile(&mut self, individual: bool, index: i32) {
+        let id = usize::try_from(index - 1)
+            .ok()
+            .and_then(|index| self.power_profiles.get(index))
+            .map(|(id, _)| id.clone());
+        if let Some(spec) = self.custom_mut(individual) {
+            spec.power_profile = id;
         }
     }
 
@@ -781,44 +806,6 @@ impl Editor {
             _ => None,
         }
     }
-
-    fn set_fan(&mut self, individual: bool, value: i32) {
-        if let Some(spec) = self.custom_mut(individual) {
-            if fan_index(&spec.fan_strategy) == value {
-                return;
-            }
-            spec.fan_strategy = match value {
-                1 => GameFanStrategy::FullSpeed,
-                2 => GameFanStrategy::Table {
-                    levels: DEFAULT_FAN_TABLE,
-                },
-                _ => GameFanStrategy::FirmwareDefault,
-            };
-        }
-    }
-
-    fn set_fan_point(&mut self, index: usize, value: i32) {
-        if let Some(CustomThermalProfile {
-            fan_strategy: GameFanStrategy::Table { levels },
-            ..
-        }) = self.custom_mut(true)
-            && let Some(point) = levels.get_mut(index)
-        {
-            *point = value.clamp(MIN_FAN_TABLE[index].into(), MAX_FAN_LEVEL.into()) as u16;
-        }
-    }
-}
-
-fn update_rows<T: Clone + PartialEq + 'static>(model: &VecModel<T>, values: Vec<T>) {
-    if values.len() != model.row_count() {
-        model.set_vec(values);
-    } else {
-        for (i, value) in values.into_iter().enumerate() {
-            if model.row_data(i).as_ref() != Some(&value) {
-                model.set_row_data(i, value);
-            }
-        }
-    }
 }
 
 fn mode_index(mode: &GameTargetMode) -> i32 {
@@ -873,14 +860,6 @@ fn memory_value(value: i32) -> MemoryCleanupMode {
     }
 }
 
-fn fan_index(fan: &GameFanStrategy) -> i32 {
-    match fan {
-        GameFanStrategy::FirmwareDefault => 0,
-        GameFanStrategy::FullSpeed => 1,
-        GameFanStrategy::Table { .. } => 2,
-    }
-}
-
 fn thermal(mode: &GameTargetMode) -> Option<&CustomThermalProfile> {
     match mode {
         GameTargetMode::Custom(spec) => Some(spec),
@@ -920,8 +899,7 @@ fn validation_message(config: &GameSchedulerConfig, error: &str) -> String {
         "duplicate game profile id or match target" => "游戏档案编号或匹配目标重复。",
         "invalid game profile name" => "请填写有效的游戏名称。",
         "invalid game match target" => "请按所选匹配方式填写 .exe 文件名或完整路径。",
-        "invalid game fan table" => "风扇曲线必须按温度递增或持平，并符合各点档位限制。",
-        "duplicate custom power limit" => "自定义功耗项重复。",
+        "invalid power profile reference" => "所选的自定义配置无效。",
         "memory cleanup threshold must be between 0 and 100 percent" => {
             "清理内存阈值必须在 0% 到 100% 之间。"
         }
@@ -942,77 +920,6 @@ fn validation_message(config: &GameSchedulerConfig, error: &str) -> String {
     } else {
         detail(error).into()
     }
-}
-
-fn power_value(limits: &mut Vec<PowerSetting>, limit: PowerLimit, value: Option<u32>) {
-    match (limits.iter().position(|entry| entry.limit == limit), value) {
-        (Some(index), Some(watts)) => limits[index].watts = watts,
-        (Some(index), None) => {
-            limits.remove(index);
-        }
-        (None, Some(watts)) => limits.push(PowerSetting { limit, watts }),
-        (None, None) => {}
-    }
-}
-
-fn copy_custom(custom: &CustomPower) -> Option<CustomThermalProfile> {
-    let fan_strategy = match (custom.fan_full_speed, custom.fan_table) {
-        (Some(true), _) => GameFanStrategy::FullSpeed,
-        (_, Some(levels)) if legion_common::validate_fan_table(&levels).is_ok() => {
-            GameFanStrategy::Table { levels }
-        }
-        _ => GameFanStrategy::FirmwareDefault,
-    };
-    let power_limits: Vec<_> = custom
-        .limits
-        .iter()
-        .filter(|state| state.accepts(state.watts))
-        .map(|state| PowerSetting {
-            limit: state.limit,
-            watts: state.watts,
-        })
-        .collect();
-    (!power_limits.is_empty() || custom.fan_full_speed.is_some() || custom.fan_table.is_some())
-        .then_some(CustomThermalProfile {
-            power_limits,
-            fan_strategy,
-        })
-}
-
-fn power_rows(spec: &CustomThermalProfile, custom: Option<&CustomPower>) -> Vec<GamePowerRow> {
-    PowerLimit::ALL
-        .into_iter()
-        .enumerate()
-        .filter_map(|(id, limit)| {
-            let current = spec
-                .power_limits
-                .iter()
-                .find(|setting| setting.limit == limit);
-            let live =
-                custom.and_then(|custom| custom.limits.iter().find(|item| item.limit == limit));
-            let value = current.map(|s| s.watts).or_else(|| live.map(|l| l.watts))?;
-            let discrete = live.filter(|item| item.step_watts == 0);
-            let editable = live.is_some_and(|item| item.step_watts > 0 || !item.steps.is_empty());
-            Some(GamePowerRow {
-                id: id as i32,
-                label: format!("{} ({})", limit.label(), limit.unit()).into(),
-                included: current.is_some(),
-                editable,
-                value: value.min(i32::MAX as u32) as i32,
-                low: live.map_or(0, |l| l.min_watts as i32),
-                high: live.map_or(0, |l| l.max_watts as i32),
-                step: live.map_or(1, |l| l.step_watts.max(1) as i32),
-                choices: model(
-                    discrete
-                        .into_iter()
-                        .flat_map(|l| l.steps.iter().map(|n| n.to_string().into())),
-                ),
-                choice_index: discrete
-                    .and_then(|l| l.steps.iter().position(|&n| n == value))
-                    .map_or(-1, |i| i as i32),
-            })
-        })
-        .collect()
 }
 
 fn message(device: &Device, text: &str, error: bool) {
@@ -1206,66 +1113,12 @@ pub(crate) fn bind(
             game_editor.render_profile(&device, custom);
         }
     });
-    edit!(on_game_copy_custom, |editor, live, device, individual| {
-        if let Some(imported) = live.and_then(copy_custom)
-            && let Some(spec) = editor.custom_mut(individual)
-        {
-            for setting in imported.power_limits {
-                power_value(&mut spec.power_limits, setting.limit, Some(setting.watts));
-            }
-            spec.fan_strategy = imported.fan_strategy;
-            message(&device, "已导入当前自定义模式参数。", false);
-        }
-    });
-    edit!(on_game_set_fan, |editor,
-                            live,
-                            device,
-                            individual,
-                            index| {
-        editor.set_fan(individual, index);
-    });
     edit!(
-        on_game_set_fan_point,
-        |editor, live, device, index, value| {
-            if let Ok(i) = usize::try_from(index) {
-                editor.set_fan_point(i, value);
-            }
+        on_game_set_power_profile,
+        |editor, live, device, individual, index| {
+            editor.set_power_profile(individual, index);
         }
     );
-    edit!(on_game_set_power, |editor,
-                              live,
-                              device,
-                              id,
-                              included,
-                              value| {
-        if let Ok(index) = usize::try_from(id)
-            && let Some(&limit) = PowerLimit::ALL.get(index)
-            && let Some(spec) = editor.custom_mut(true)
-        {
-            if !included {
-                power_value(&mut spec.power_limits, limit, None);
-            } else if let Some(range) =
-                live.and_then(|power| power.limits.iter().find(|item| item.limit == limit))
-            {
-                let watts = if value < 0 {
-                    range
-                        .steps
-                        .get((-1_i64 - i64::from(value)) as usize)
-                        .copied()
-                } else {
-                    Some(value as u32)
-                };
-                if let Some(watts) = watts.filter(|&watts| range.accepts(watts)) {
-                    power_value(&mut spec.power_limits, limit, Some(watts));
-                } else {
-                    message(&device, "此限值不符合设备支持的范围或步长。", true);
-                }
-            }
-        }
-    });
-    let editor = &state.borrow().game_editor;
-    device.set_game_power(editor.power.clone().into());
-    device.set_game_fan_points(editor.fan_points.clone().into());
 }
 
 #[cfg(all(test, debug_assertions))]

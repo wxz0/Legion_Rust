@@ -16,6 +16,7 @@ mod nvapi;
 mod nvml;
 pub mod plugin_registry;
 pub mod power;
+pub mod power_plan;
 mod power_setting;
 pub mod processes;
 pub mod protected_data;

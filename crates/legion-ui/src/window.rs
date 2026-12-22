@@ -18,7 +18,7 @@ use legion_app::{ApiError, Client, IpcError, config, control_version_mismatch, d
 use legion_common::plugin_ui::UiActionValue;
 use legion_common::{
     AdvancedAction, AlwaysOnUsbMode, AutomationRule, Color, GraphicsMode, InstantBootMode,
-    PerformanceMode, PowerLimit, PowerSetting, SHOW_DASHBOARD_MESSAGE, Snapshot,
+    PerformanceMode, SHOW_DASHBOARD_MESSAGE, Snapshot,
 };
 use legion_hal::backends::{app_data, autostart};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -66,7 +66,8 @@ enum Command {
     Automation(u32, Vec<AutomationRule>),
     Game(GameRequest),
     Overlay(OverlayRequest),
-    PowerPreset(Vec<PowerSetting>),
+    /// Agent-owned power profiles. Saving never switches modes.
+    PowerProfile(ProfileRequest),
     RefreshHost,
     StopConflict(legion_common::ConflictSuite),
     StopAllConflicts(Vec<legion_common::ConflictSuite>),
@@ -118,6 +119,7 @@ impl CommandGate {
     fn finish(&self, device: &Device) {
         self.in_flight.set(false);
         self.seq.set(self.seq.get().wrapping_add(1));
+        device.set_power_pending(false);
         if device.get_busy() {
             device.set_busy(false);
         }
@@ -242,7 +244,6 @@ pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::
     bind_commands(&window, commands, &state, &command_gate);
     bind_preferences(&window, &state);
     crate::editor::bind(&window, &state);
-    crate::presets::bind(&window, &state);
     let releases = crate::release_controls::bind(&window, mock);
     releases.schedule_startup_check(&window);
     let close_demand = demand.clone();
@@ -292,7 +293,6 @@ pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::
                         state.update(&window, *snapshot);
                     }
                     Event::CommandFinished { result, automation } => {
-                        gate.finish(&device);
                         match result {
                             Ok(snapshot) => {
                                 if automation && let Some(extensions) = &snapshot.extensions {
@@ -303,6 +303,7 @@ pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::
                             }
                             Err(error) => device.set_error(error.into()),
                         }
+                        gate.finish(&device);
                     }
                     Event::GameFinished(result) => {
                         let ViewState {
@@ -327,6 +328,7 @@ pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::
                     }
                     Event::Disconnected => {
                         gate.finish(&device);
+                        crate::bindings::reset_power_drafts(&device);
                         state.game_editor.disconnect();
                         state.overlay_editor.observe(&device, None);
                         show_game_status(&device, None);
@@ -533,17 +535,6 @@ fn activate_existing() {
     }
 }
 
-fn fan_draft(device: &Device) -> Option<[u16; 10]> {
-    device
-        .get_fan_draft()
-        .iter()
-        .map(u16::try_from)
-        .collect::<Result<Vec<_>, _>>()
-        .ok()?
-        .try_into()
-        .ok()
-}
-
 fn bind_commands(
     window: &AppWindow,
     queue: mpsc::Sender<Command>,
@@ -696,57 +687,13 @@ fn bind_commands(
         };
         send(Command::Advanced(AdvancedAction::GraphicsMode { mode }));
     });
-    let send = submitter(window, queue.clone());
-    device.on_set_power(move |index, watts| {
-        let Some(&limit) = usize::try_from(index)
-            .ok()
-            .and_then(|index| PowerLimit::ALL.get(index))
-        else {
-            return;
-        };
-        if let Ok(watts) = u32::try_from(watts) {
-            send(Command::Advanced(AdvancedAction::PowerLimit {
-                limit,
-                watts,
-            }));
+    let view = window.as_weak();
+    device.on_power_draft(move |id, value| {
+        if let Some(window) = view.upgrade() {
+            crate::bindings::set_power_draft(&window.global::<Device>(), id, value);
         }
     });
-    let send = submitter(window, queue.clone());
-    device.on_toggle_fan_full_speed(move |enabled| {
-        send(Command::Advanced(AdvancedAction::FanFullSpeed { enabled }))
-    });
-    let send = submitter(window, queue.clone());
-    device.on_reset_fan_table(move || send(Command::Advanced(AdvancedAction::ResetFanTable)));
-    let weak = window.as_weak();
-    device.on_edit_fan_point(move |index, delta| {
-        let Some(window) = weak.upgrade() else { return };
-        let device = window.global::<Device>();
-        let Some(mut levels) = fan_draft(&device) else {
-            return;
-        };
-        let Ok(i) = usize::try_from(index) else {
-            return;
-        };
-        if i >= levels.len() {
-            return;
-        }
-        let Ok(next) = u16::try_from(i32::from(levels[i]).saturating_add(delta)) else {
-            return;
-        };
-        levels[i] = next;
-        if legion_common::validate_fan_table(&levels).is_ok() {
-            crate::bindings::set_fan_draft(&device, Some(levels));
-        }
-    });
-    let weak = window.as_weak();
-    let send = submitter(window, queue.clone());
-    device.on_apply_fan_table(move || {
-        if let Some(window) = weak.upgrade()
-            && let Some(levels) = fan_draft(&window.global::<Device>())
-        {
-            send(Command::Advanced(AdvancedAction::FanTable { levels }));
-        }
-    });
+    bind_power_profiles(window, &queue, state, gate);
     let send = submitter(window, queue.clone());
     device.on_set_brightness(move |level| {
         if let Ok(level) = u8::try_from(level) {
@@ -912,19 +859,356 @@ fn bind_commands(
     });
     let send = submitter(window, queue.clone());
     device.on_set_agent_autostart(move |enabled| send(Command::AgentAutostart(enabled)));
-    let send = submitter(window, queue);
+}
+
+pub(crate) enum ProfileRequest {
+    Save {
+        id: Option<String>,
+        name: String,
+        changes: legion_common::ProfileChanges,
+    },
+    Delete(String),
+    SetActive(String),
+    LinkPowerPlans(bool),
+}
+
+/// Re-renders the edited profile's fan chart and power plan after a local change.
+fn refresh_profile_extras(device: &Device, data: &mut ViewState) {
+    let ViewState {
+        latest,
+        power_edit,
+        profile_draft,
+        ..
+    } = data;
+    let Some(snapshot) = latest.as_ref() else {
+        return;
+    };
+    let profile = snapshot
+        .extensions
+        .as_ref()
+        .and_then(|ext| ext.power_profiles.as_ref())
+        .and_then(|profiles| {
+            power_edit
+                .as_deref()
+                .and_then(|id| profiles.find(id))
+                .or_else(|| profiles.active_profile())
+        });
+    crate::bindings::render_profile_extras(device, snapshot, profile, profile_draft);
+    crate::bindings::refresh_power_dirty(device);
+}
+
+/// The fan currently shown for the edited profile (draft or saved).
+fn edited_fan(data: &ViewState) -> legion_common::ProfileFan {
+    data.profile_draft
+        .fan
+        .or_else(|| edited_profile(data).map(|profile| profile.fan))
+        .unwrap_or_default()
+}
+
+fn profile_at(state: &ViewState, index: i32) -> Option<legion_common::PowerProfile> {
+    let profiles = state
+        .latest
+        .as_ref()?
+        .extensions
+        .as_ref()?
+        .power_profiles
+        .as_ref()?;
+    profiles.profiles.get(usize::try_from(index).ok()?).cloned()
+}
+
+fn edited_profile(state: &ViewState) -> Option<legion_common::PowerProfile> {
+    let profiles = state
+        .latest
+        .as_ref()?
+        .extensions
+        .as_ref()?
+        .power_profiles
+        .as_ref()?;
+    let id = state.power_edit.as_deref()?;
+    profiles.find(id).cloned()
+}
+
+/// Checks a profile name before it is sent; the Agent validates it again.
+fn profile_name_error(state: &ViewState, name: &str, own: Option<&str>) -> Option<&'static str> {
+    let name = name.trim();
+    if !legion_common::is_valid_profile_name(name) {
+        return Some("配置名称需为 1 到 32 个字，且不能包含控制字符。");
+    }
+    let profiles = state
+        .latest
+        .as_ref()
+        .and_then(|snapshot| snapshot.extensions.as_ref())
+        .and_then(|ext| ext.power_profiles.as_ref())?;
+    profiles
+        .profiles
+        .iter()
+        .any(|profile| Some(profile.id.as_str()) != own && profile.name.eq_ignore_ascii_case(name))
+        .then_some("已有同名配置。")
+}
+
+fn bind_power_profiles(
+    window: &AppWindow,
+    queue: &mpsc::Sender<Command>,
+    state: &Rc<RefCell<ViewState>>,
+    gate: &Rc<CommandGate>,
+) {
+    let submitter = |window: &AppWindow, queue: mpsc::Sender<Command>| {
+        submitter_with_gate(window.as_weak(), queue, gate.clone())
+    };
+    let device = window.global::<Device>();
     let view = window.as_weak();
     let data = state.clone();
-    device.on_apply_preset(
-        move |name| match crate::presets::find(&data.borrow(), &name) {
-            Ok(limits) => send(Command::PowerPreset(limits)),
-            Err(error) => {
-                if let Some(window) = view.upgrade() {
-                    window.global::<Device>().set_error(error.into());
-                }
+    device.on_power_select_edit(move |index| {
+        let Some(window) = view.upgrade() else { return };
+        let device = window.global::<Device>();
+        if !device.get_power_editable() || device.get_power_dirty_count() > 0 {
+            return;
+        }
+        let mut data = data.borrow_mut();
+        let Some(profile) = profile_at(&data, index) else {
+            return;
+        };
+        data.power_edit = Some(profile.id);
+        let ViewState {
+            latest,
+            power_edit,
+            power_select_name,
+            profile_draft,
+            ..
+        } = &mut *data;
+        if let Some(snapshot) = latest.as_ref() {
+            crate::bindings::render_power(
+                &device,
+                snapshot,
+                power_edit,
+                power_select_name,
+                profile_draft,
+            );
+        }
+    });
+    let view = window.as_weak();
+    let data = state.clone();
+    device.on_reset_power_drafts(move || {
+        let Some(window) = view.upgrade() else { return };
+        let device = window.global::<Device>();
+        if device.get_power_pending() || device.get_busy() {
+            return;
+        }
+        let mut data = data.borrow_mut();
+        data.profile_draft.fan = None;
+        data.profile_draft.plan = None;
+        refresh_profile_extras(&device, &mut data);
+        crate::bindings::reset_power_drafts(&device);
+    });
+    let view = window.as_weak();
+    let data = state.clone();
+    device.on_fan_set_mode(move |index| {
+        let Some(window) = view.upgrade() else { return };
+        let device = window.global::<Device>();
+        if !device.get_power_editable() {
+            return;
+        }
+        let mut data = data.borrow_mut();
+        let current = edited_fan(&data);
+        let fan = match index {
+            0 => legion_common::ProfileFan::FirmwareDefault,
+            2 => legion_common::ProfileFan::FullSpeed,
+            _ => match current {
+                table @ legion_common::ProfileFan::Table { .. } => table,
+                _ => legion_common::ProfileFan::Table {
+                    levels: legion_common::DEFAULT_FAN_TABLE,
+                },
+            },
+        };
+        data.profile_draft.fan = Some(fan);
+        refresh_profile_extras(&device, &mut data);
+    });
+    // Both keyboard steps and drags edit one point and keep the curve non-decreasing.
+    let change_level = {
+        let data = state.clone();
+        let view = window.as_weak();
+        move |index: i32, target: &dyn Fn(i32, &[i32]) -> i32| {
+            let Some(window) = view.upgrade() else { return };
+            let device = window.global::<Device>();
+            let Ok(point) = usize::try_from(index) else {
+                return;
+            };
+            if !device.get_power_editable() || point >= 10 {
+                return;
             }
-        },
-    );
+            let mut data = data.borrow_mut();
+            let legion_common::ProfileFan::Table { mut levels } = edited_fan(&data) else {
+                return;
+            };
+            let percents = device.get_fan_percents().iter().collect::<Vec<_>>();
+            let level = target(i32::from(levels[point]), &percents);
+            crate::bindings::set_fan_level(&mut levels, point, level);
+            let shown = levels[point];
+            let percent = percents.get(usize::from(shown) - 1).copied().unwrap_or(0);
+            let temp = device.get_fan_temps().row_data(point).unwrap_or_default();
+            data.profile_draft.hint = format!("{temp} → {percent}%");
+            data.profile_draft.fan = Some(legion_common::ProfileFan::Table { levels });
+            refresh_profile_extras(&device, &mut data);
+        }
+    };
+    let step = change_level.clone();
+    device.on_fan_step(move |index, delta| step(index, &|level, _| level + delta));
+    let drag = change_level;
+    device.on_fan_drag(move |index, percent| {
+        drag(index, &|_, percents| {
+            crate::bindings::nearest_level(percents, percent)
+        })
+    });
+    let view = window.as_weak();
+    let data = state.clone();
+    device.on_fan_drag_end(move || {
+        let Some(window) = view.upgrade() else { return };
+        let mut data = data.borrow_mut();
+        data.profile_draft.hint.clear();
+        refresh_profile_extras(&window.global::<Device>(), &mut data);
+    });
+    let view = window.as_weak();
+    let data = state.clone();
+    device.on_fan_select_sensor(move |index| {
+        let Some(window) = view.upgrade() else { return };
+        let mut data = data.borrow_mut();
+        data.profile_draft.sensor = usize::try_from(index).unwrap_or(0);
+        refresh_profile_extras(&window.global::<Device>(), &mut data);
+    });
+    let view = window.as_weak();
+    let data = state.clone();
+    device.on_power_plan_select(move |index| {
+        let Some(window) = view.upgrade() else { return };
+        let device = window.global::<Device>();
+        if !device.get_power_editable() {
+            return;
+        }
+        let mut data = data.borrow_mut();
+        let Some(snapshot) = data.latest.as_ref() else {
+            return;
+        };
+        let current = data
+            .profile_draft
+            .plan
+            .or_else(|| edited_profile(&data).map(|profile| profile.power_plan))
+            .unwrap_or_default();
+        let options = crate::bindings::plan_options(snapshot, current);
+        if let Some(&plan) = usize::try_from(index).ok().and_then(|i| options.get(i)) {
+            data.profile_draft.plan = Some(plan);
+            refresh_profile_extras(&device, &mut data);
+        }
+    });
+    let send = submitter(window, queue.clone());
+    let view = window.as_weak();
+    device.on_set_link_power_plans(move |enabled| {
+        if view.upgrade().is_some() {
+            send(Command::PowerProfile(ProfileRequest::LinkPowerPlans(
+                enabled,
+            )));
+        }
+    });
+    let send = submitter(window, queue.clone());
+    let view = window.as_weak();
+    let data = state.clone();
+    device.on_power_set_active(move |index| {
+        let Some(window) = view.upgrade() else { return };
+        if !window.global::<Device>().get_power_profiles_ready() {
+            return;
+        }
+        if let Some(profile) = profile_at(&data.borrow(), index) {
+            send(Command::PowerProfile(ProfileRequest::SetActive(profile.id)));
+        }
+    });
+    let send = submitter(window, queue.clone());
+    let view = window.as_weak();
+    let data = state.clone();
+    device.on_power_profile_new(move |name| {
+        let Some(window) = view.upgrade() else { return };
+        let device = window.global::<Device>();
+        if !device.get_power_profiles_ready() {
+            return;
+        }
+        let name = name.trim().to_owned();
+        if let Some(error) = profile_name_error(&data.borrow(), &name, None) {
+            device.set_error(error.into());
+            return;
+        }
+        // New profiles start from the firmware's Extreme-mode values.
+        data.borrow_mut().power_select_name = Some(name.clone());
+        send(Command::PowerProfile(ProfileRequest::Save {
+            id: None,
+            name,
+            changes: legion_common::ProfileChanges::default(),
+        }));
+    });
+    let send = submitter(window, queue.clone());
+    let view = window.as_weak();
+    let data = state.clone();
+    device.on_power_profile_rename(move |name| {
+        let Some(window) = view.upgrade() else { return };
+        let device = window.global::<Device>();
+        if !device.get_power_profiles_ready() {
+            return;
+        }
+        let data = data.borrow();
+        let Some(profile) = edited_profile(&data) else {
+            return;
+        };
+        let name = name.trim().to_owned();
+        if name == profile.name {
+            return;
+        }
+        if let Some(error) = profile_name_error(&data, &name, Some(&profile.id)) {
+            device.set_error(error.into());
+            return;
+        }
+        send(Command::PowerProfile(ProfileRequest::Save {
+            id: Some(profile.id),
+            name,
+            changes: legion_common::ProfileChanges::default(),
+        }));
+    });
+    let send = submitter(window, queue.clone());
+    let view = window.as_weak();
+    let data = state.clone();
+    device.on_power_profile_delete(move || {
+        let Some(window) = view.upgrade() else { return };
+        if !window.global::<Device>().get_power_profiles_ready() {
+            return;
+        }
+        if let Some(profile) = edited_profile(&data.borrow())
+            .filter(|profile| profile.id != legion_common::DEFAULT_POWER_PROFILE_ID)
+        {
+            send(Command::PowerProfile(ProfileRequest::Delete(profile.id)));
+        }
+    });
+    let send = submitter(window, queue.clone());
+    let view = window.as_weak();
+    let data = state.clone();
+    device.on_apply_power_drafts(move || {
+        let Some(window) = view.upgrade() else { return };
+        let device = window.global::<Device>();
+        if !device.get_power_editable()
+            || (device.get_power_dirty_count() == 0 && device.get_power_adjusted_count() == 0)
+        {
+            return;
+        }
+        let data = data.borrow();
+        let Some(profile) = edited_profile(&data) else {
+            return;
+        };
+        // Every shown value is stored, so the profile no longer depends on the seed values.
+        // The Agent writes it at once only when it is active and Custom mode is on.
+        send(Command::PowerProfile(ProfileRequest::Save {
+            id: Some(profile.id.clone()),
+            name: profile.name.clone(),
+            changes: legion_common::ProfileChanges {
+                limits: Some(crate::bindings::power_values(&device)),
+                fan: Some(data.profile_draft.fan.unwrap_or(profile.fan)),
+                power_plan: Some(data.profile_draft.plan.unwrap_or(profile.power_plan)),
+            },
+        }));
+    });
 }
 
 fn parse_color(input: &str) -> Option<Color> {
@@ -945,11 +1229,20 @@ fn submitter_with_gate(
     move |command| {
         if let Some(window) = view.upgrade() {
             let device = window.global::<Device>();
+            let power_pending = matches!(
+                &command,
+                Command::PowerProfile(_)
+                    | Command::Mode(_)
+                    | Command::Advanced(AdvancedAction::ActivateCustomMode)
+            );
             if device.get_connected()
                 && !gate.is_busy()
                 && !device.get_busy()
                 && queue.try_send(command).is_ok()
             {
+                if power_pending {
+                    device.set_power_pending(true);
+                }
                 gate.start(&window);
                 if !device.get_error().is_empty() {
                     device.set_error("".into());
@@ -1184,7 +1477,16 @@ async fn apply_commands(
             Command::Automation(revision, rules) => {
                 client.replace_automation(revision, rules).await
             }
-            Command::PowerPreset(limits) => client.apply_power_preset(limits).await,
+            Command::PowerProfile(request) => match request {
+                ProfileRequest::Save { id, name, changes } => {
+                    client.save_power_profile(id, name, changes).await
+                }
+                ProfileRequest::LinkPowerPlans(enabled) => {
+                    client.set_link_power_plans(enabled).await
+                }
+                ProfileRequest::Delete(id) => client.delete_power_profile(id).await,
+                ProfileRequest::SetActive(id) => client.set_active_power_profile(id).await,
+            },
             Command::RefreshHost => client.refresh_host_settings().await,
             Command::StopConflict(suite) => client.manage_conflict_suite(suite, true).await,
             Command::StopAllConflicts(suites) => {
@@ -1414,6 +1716,292 @@ fn save_path(owner: Option<HWND>, name: &str, extension: &str) -> io::Result<Opt
     }
 }
 
+#[cfg(all(test, debug_assertions))]
+mod power_ui_tests {
+    use super::*;
+    use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+    use legion_common::{PowerLimit, PowerSetting};
+    use legion_hal::{Hardware, MockHardware};
+
+    fn with_profiles(mut snapshot: Snapshot, profiles: legion_common::PowerProfiles) -> Snapshot {
+        snapshot
+            .extensions
+            .get_or_insert_with(Default::default)
+            .power_profiles = Some(profiles);
+        snapshot
+    }
+
+    fn saved(command: Command) -> (Option<String>, String, Option<Vec<PowerSetting>>) {
+        match command {
+            Command::PowerProfile(ProfileRequest::Save { id, name, changes }) => {
+                (id, name, changes.limits)
+            }
+            _ => panic!("expected a power profile save"),
+        }
+    }
+
+    #[tokio::test]
+    async fn sliders_edit_the_active_profile_and_lock_until_readback() {
+        i_slint_backend_testing::init_no_event_loop();
+        let window = AppWindow::new().unwrap();
+        window
+            .window()
+            .set_size(slint::PhysicalSize::new(1020, 2400));
+        window.show().unwrap();
+        let device = window.global::<Device>();
+        let state = Rc::new(RefCell::new(ViewState::default()));
+        let gate = Rc::new(CommandGate::default());
+        let (send, mut receive) = mpsc::channel(1);
+        bind_commands(&window, send, &state, &gate);
+        let mut hardware = MockHardware::default();
+        hardware
+            .apply_advanced(AdvancedAction::ActivateCustomMode)
+            .await
+            .unwrap();
+        let mut visible = hardware.snapshot();
+        let power = visible.advanced.custom_power.as_mut().unwrap();
+        power.limits.retain(|entry| {
+            matches!(
+                entry.limit,
+                PowerLimit::CpuPl1 | PowerLimit::CpuPl2 | PowerLimit::GpuBoost
+            )
+        });
+        power.limits[0].max_watts = 73;
+        let mut profiles = legion_common::PowerProfiles::default();
+        let visible = with_profiles(visible, profiles.clone());
+        state.borrow_mut().update(&window, visible.clone());
+        device.set_page(Page::Performance);
+        assert!(device.get_power_editable() && device.get_power_profiles_ready());
+        assert!(device.get_power_applies_now());
+        // An empty profile shows the Extreme-mode seeds, snapped to the firmware steps.
+        let watts = |index| device.get_limits().row_data(index).unwrap().watts;
+        assert_eq!((watts(0), watts(1), watts(2)), (65, 115, 15));
+
+        let slider = |label| {
+            ElementHandle::find_by_accessible_label(&window, label)
+                .find(|el| el.accessible_role() == Some(AccessibleRole::Slider))
+                .unwrap()
+        };
+        assert_eq!(
+            slider("持续功耗上限").accessible_value_maximum(),
+            Some(70.0)
+        );
+        slider("持续功耗上限").set_accessible_value("52");
+        slider("短时加速功耗上限").set_accessible_value("97");
+        slider("动态加速功耗").set_accessible_value("0.8");
+        assert_eq!(device.get_power_dirty_count(), 3);
+        assert!(!device.get_power_profiles_ready());
+        assert!(receive.try_recv().is_err());
+
+        let expected = vec![
+            PowerSetting {
+                limit: PowerLimit::CpuPl1,
+                watts: 50,
+            },
+            PowerSetting {
+                limit: PowerLimit::CpuPl2,
+                watts: 95,
+            },
+            PowerSetting {
+                limit: PowerLimit::GpuBoost,
+                watts: 5,
+            },
+        ];
+        let mut save = || {
+            ElementHandle::find_by_accessible_label(&window, "保存并应用")
+                .find(|el| el.accessible_role() == Some(AccessibleRole::Button))
+                .unwrap()
+                .invoke_accessible_default_action();
+            let (id, name, limits) = saved(receive.try_recv().unwrap());
+            assert_eq!(id.as_deref(), Some(legion_common::DEFAULT_POWER_PROFILE_ID));
+            assert_eq!(name, legion_common::DEFAULT_POWER_PROFILE_NAME);
+            assert_eq!(limits.as_ref(), Some(&expected));
+            assert!(gate.is_busy() && device.get_power_pending());
+            assert!(!device.get_power_editable() && !device.get_busy());
+        };
+        save();
+        device.invoke_power_draft(0, 70);
+        device.invoke_reset_power_drafts();
+        device.invoke_apply_power_drafts();
+        assert_eq!(crate::bindings::power_drafts(&device), expected);
+        // A failed command releases the lock but keeps the unsent changes for a retry.
+        gate.finish(&device);
+        assert!(device.get_power_editable());
+        save();
+        profiles.profiles[0].limits = expected.clone();
+        state
+            .borrow_mut()
+            .update(&window, with_profiles(visible, profiles));
+        gate.finish(&device);
+        assert_eq!(device.get_power_dirty_count(), 0);
+        assert!(device.get_power_profiles_ready());
+        assert_eq!(device.get_limits().row_data(0).unwrap().watts, 50);
+        assert!(receive.try_recv().is_err());
+    }
+
+    #[test]
+    fn fan_curve_and_power_plan_are_saved_with_the_profile() {
+        i_slint_backend_testing::init_no_event_loop();
+        let window = AppWindow::new().unwrap();
+        let device = window.global::<Device>();
+        let state = Rc::new(RefCell::new(ViewState::default()));
+        let gate = Rc::new(CommandGate::default());
+        let (send, mut receive) = mpsc::channel(1);
+        bind_commands(&window, send, &state, &gate);
+        let mut snapshot = MockHardware::default().snapshot();
+        snapshot
+            .extensions
+            .get_or_insert_with(Default::default)
+            .power_plans = vec![
+            legion_common::PowerPlan::Quiet,
+            legion_common::PowerPlan::Performance,
+        ];
+        let snapshot = with_profiles(snapshot, legion_common::PowerProfiles::default());
+        state.borrow_mut().update(&window, snapshot);
+        device.set_page(Page::Performance);
+        assert!(device.get_fan_supported());
+        assert_eq!(device.get_fan_mode(), 0);
+        // "不切换" + the two installed plans; the default profile uses the Performance plan.
+        assert_eq!(
+            device.get_power_plan_options().iter().collect::<Vec<_>>(),
+            ["不切换", "安静模式", "野兽模式"]
+        );
+        assert_eq!(device.get_power_plan_index(), 2);
+
+        device.invoke_fan_set_mode(1);
+        device.invoke_fan_step(4, 3);
+        assert_eq!(
+            device.get_fan_levels().iter().collect::<Vec<_>>(),
+            [1, 2, 3, 4, 8, 8, 8, 8, 9, 10]
+        );
+        assert!(device.get_fan_hint().ends_with('%'));
+        device.invoke_fan_drag_end();
+        assert!(device.get_fan_hint().is_empty());
+        device.invoke_power_plan_select(1);
+        assert_eq!(device.get_power_dirty_count(), 2);
+        assert!(!device.get_power_profiles_ready());
+
+        device.invoke_apply_power_drafts();
+        let Command::PowerProfile(ProfileRequest::Save { changes, .. }) =
+            receive.try_recv().unwrap()
+        else {
+            panic!("expected a profile save");
+        };
+        assert_eq!(
+            changes.fan,
+            Some(legion_common::ProfileFan::Table {
+                levels: [1, 2, 3, 4, 8, 8, 8, 8, 9, 10]
+            })
+        );
+        assert_eq!(changes.power_plan, Some(legion_common::PowerPlan::Quiet));
+        assert!(changes.limits.is_some());
+        gate.finish(&device);
+        device.invoke_reset_power_drafts();
+        assert_eq!(device.get_power_dirty_count(), 0);
+        assert_eq!(device.get_fan_mode(), 0);
+        assert_eq!(device.get_power_plan_index(), 2);
+
+        device.invoke_set_link_power_plans(false);
+        assert!(matches!(
+            receive.try_recv().unwrap(),
+            Command::PowerProfile(ProfileRequest::LinkPowerPlans(false))
+        ));
+    }
+
+    #[test]
+    fn saving_outside_custom_mode_never_switches_modes_and_profiles_are_managed() {
+        i_slint_backend_testing::init_no_event_loop();
+        let window = AppWindow::new().unwrap();
+        let device = window.global::<Device>();
+        let state = Rc::new(RefCell::new(ViewState::default()));
+        let gate = Rc::new(CommandGate::default());
+        let (send, mut receive) = mpsc::channel(1);
+        bind_commands(&window, send, &state, &gate);
+        let hardware = MockHardware::default().snapshot();
+        assert!(!hardware.advanced.custom_power.as_ref().unwrap().active);
+        let mut profiles = legion_common::PowerProfiles::default();
+        profiles.profiles.push(legion_common::PowerProfile {
+            id: "profile-1".into(),
+            name: "静音".into(),
+            limits: vec![PowerSetting {
+                limit: PowerLimit::CpuPl1,
+                watts: 30,
+            }],
+            ..Default::default()
+        });
+        state
+            .borrow_mut()
+            .update(&window, with_profiles(hardware.clone(), profiles.clone()));
+        device.set_page(Page::Performance);
+        assert_ne!(device.get_mode(), 3);
+        assert!(!device.get_power_applies_now());
+        assert_eq!(
+            device.get_power_profile_names().iter().collect::<Vec<_>>(),
+            ["默认配置", "静音"]
+        );
+        assert!(device.get_power_edit_is_default());
+
+        // Editing another profile shows its stored values; nothing is sent.
+        device.invoke_power_select_edit(1);
+        assert_eq!(device.get_power_edit_index(), 1);
+        assert!(!device.get_power_editing_active());
+        assert_eq!(device.get_limits().row_data(0).unwrap().watts, 30);
+        assert!(receive.try_recv().is_err());
+
+        device.invoke_power_draft(device.get_limits().row_data(0).unwrap().id, 35);
+        device.invoke_apply_power_drafts();
+        let (id, _, limits) = saved(receive.try_recv().unwrap());
+        assert_eq!(id.as_deref(), Some("profile-1"));
+        let limits = limits.unwrap();
+        assert_eq!(
+            limits.len(),
+            hardware
+                .advanced
+                .custom_power
+                .as_ref()
+                .unwrap()
+                .limits
+                .len()
+        );
+        assert_eq!(limits[0].watts, 35);
+        gate.finish(&device);
+        device.invoke_reset_power_drafts();
+
+        device.invoke_power_set_active(1);
+        assert!(matches!(
+            receive.try_recv().unwrap(),
+            Command::PowerProfile(ProfileRequest::SetActive(id)) if id == "profile-1"
+        ));
+        gate.finish(&device);
+        device.invoke_power_profile_new("静音".into());
+        assert!(
+            receive.try_recv().is_err(),
+            "duplicate names are refused locally"
+        );
+        device.invoke_power_profile_new(" 游戏 ".into());
+        let (id, name, limits) = saved(receive.try_recv().unwrap());
+        assert_eq!((id, name.as_str(), limits), (None, "游戏", None));
+        gate.finish(&device);
+        profiles.profiles.push(legion_common::PowerProfile {
+            id: "profile-2".into(),
+            name: "游戏".into(),
+            ..Default::default()
+        });
+        state
+            .borrow_mut()
+            .update(&window, with_profiles(hardware, profiles));
+        assert_eq!(
+            device.get_power_edit_index(),
+            2,
+            "a new profile opens for editing"
+        );
+        device.invoke_power_profile_delete();
+        assert!(matches!(
+            receive.try_recv().unwrap(),
+            Command::PowerProfile(ProfileRequest::Delete(id)) if id == "profile-2"
+        ));
+    }
+}
 #[cfg(all(test, debug_assertions))]
 mod battery_subscription_tests {
     use super::*;

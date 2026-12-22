@@ -1,0 +1,129 @@
+import { Theme } from "../theme/tokens.slint";
+
+// A lightweight slider for power settings.
+// - The track starts at x = 0, so it lines up with the label above it.
+// - While dragging, only `position` changes inside this component; `committed` fires once
+//   on release (or on each key press), so a drag never waits on a round trip to Rust.
+// - Values snap to `step` while dragging, so the handle moves in the same steps the
+//   firmware accepts.
+export component PowerSlider inherits Rectangle {
+    in property <float> minimum: 0;
+    in property <float> maximum: 100;
+    in property <float> step: 1;
+    in property <float> value;
+    in property <bool> enabled: true;
+    in property <string> label;
+    in-out property <float> position: root.value;
+    out property <bool> dragging: touch.pressed;
+    callback moved(float);
+    callback committed(float);
+
+    property <length> knob: 16px;
+    property <float> span: max(root.maximum - root.minimum, 0.0001);
+    property <float> fraction: clamp((root.position - root.minimum) / root.span, 0, 1);
+    property <length> travel: max(0px, root.width - root.knob);
+    property <length> knob-x: root.travel * root.fraction;
+    property <bool> active: root.enabled && (touch.has-hover || touch.pressed || focus.has-focus);
+
+    // The model can change while idle (apply, revert, a new snapshot); follow it then.
+    changed value => {
+        if (!touch.pressed) { root.position = root.value; }
+    }
+
+    function snap(raw: float) -> float {
+        let stepped = root.step > 0 ? root.minimum + round((raw - root.minimum) / root.step) * root.step : raw;
+        return clamp(stepped, root.minimum, root.maximum);
+    }
+    function set-from-x(x: length) {
+        let next = root.snap(root.minimum + (x - root.knob / 2) / max(root.travel, 1px) * root.span);
+        if (next != root.position) {
+            root.position = next;
+            root.moved(next);
+        }
+    }
+    function nudge(delta: float) {
+        let next = root.snap(root.position + delta);
+        if (next != root.position) {
+            root.position = next;
+            root.moved(next);
+        }
+        root.committed(root.position);
+    }
+
+    height: 24px;
+    vertical-stretch: 0;
+    min-width: 80px;
+    opacity: root.enabled ? 1 : 0.45;
+    accessible-role: slider;
+    accessible-label: root.label;
+    accessible-value: root.position;
+    accessible-value-minimum: root.minimum;
+    accessible-value-maximum: root.maximum;
+    accessible-value-step: root.step;
+    accessible-enabled: root.enabled;
+    accessible-action-increment => { if (root.enabled) { root.nudge(root.step); } }
+    accessible-action-decrement => { if (root.enabled) { root.nudge(-root.step); } }
+    accessible-action-set-value(text) => {
+        if (root.enabled && text.is-float()) { root.nudge(text.to-float() - root.position); }
+    }
+    forward-focus: focus;
+
+    // Track
+    Rectangle {
+        x: 0px; y: (parent.height - self.height) / 2;
+        width: parent.width; height: 4px; border-radius: 2px;
+        background: Theme.switch-track;
+        border-width: 1px; border-color: Theme.border;
+    }
+    // Filled part, ending under the knob's centre.
+    Rectangle {
+        x: 0px; y: (parent.height - self.height) / 2;
+        width: root.knob-x + root.knob / 2; height: 4px; border-radius: 2px;
+        background: Theme.accent;
+    }
+    // Knob
+    Rectangle {
+        property <length> size: touch.pressed ? 18px : root.active ? 17px : root.knob;
+        x: root.knob-x + (root.knob - self.size) / 2;
+        y: (parent.height - self.size) / 2;
+        width: self.size; height: self.size; border-radius: self.size / 2;
+        background: Theme.accent;
+        border-width: focus.has-focus ? 3px : 2px;
+        border-color: focus.has-focus ? Theme.primary : Theme.card;
+        drop-shadow-blur: root.active ? 6px : 2px;
+        drop-shadow-color: #00000066;
+        animate width, height { duration: 90ms; easing: ease-out; }
+        // Glide for keyboard, apply and revert; follow the pointer exactly while dragging.
+        animate x { duration: touch.pressed ? 0ms : 120ms; easing: ease-out; }
+    }
+
+    focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (event.text == Key.RightArrow || event.text == Key.UpArrow) { root.nudge(root.step); return accept; }
+            if (event.text == Key.LeftArrow || event.text == Key.DownArrow) { root.nudge(-root.step); return accept; }
+            if (event.text == Key.PageUp) { root.nudge(root.step * 5); return accept; }
+            if (event.text == Key.PageDown) { root.nudge(-root.step * 5); return accept; }
+            if (event.text == Key.Home) { root.nudge(root.minimum - root.position); return accept; }
+            if (event.text == Key.End) { root.nudge(root.maximum - root.position); return accept; }
+            return reject;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        pointer-event(event) => {
+            if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
+                focus.focus();
+                root.set-from-x(self.mouse-x);
+            }
+            if (event.button == PointerEventButton.left && event.kind == PointerEventKind.up) {
+                root.committed(root.position);
+            }
+        }
+        moved => {
+            if (self.pressed) { root.set-from-x(self.mouse-x); }
+        }
+        scroll-event(event) => { return reject; }
+    }
+}

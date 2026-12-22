@@ -78,6 +78,13 @@ pub struct Extensions {
     pub overlay: Option<overlay::OverlayStatus>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugin_ui: Vec<plugin_ui::UiContribution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power_profiles: Option<PowerProfiles>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub power_profile_apply_failed: bool,
+    /// Lenovo power plans present on this computer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub power_plans: Vec<PowerPlan>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -313,6 +320,34 @@ impl PowerLimit {
         if self.is_temperature() { "°C" } else { "W" }
     }
 
+    /// Whether the setting belongs to the graphics card group in the UI.
+    pub const fn is_gpu(self) -> bool {
+        matches!(
+            self,
+            Self::GpuTgp
+                | Self::GpuBoost
+                | Self::GpuTempLimit
+                | Self::GpuTppOffset
+                | Self::GpuToCpuBoost
+        )
+    }
+
+    /// Short, unabbreviated name shown inside its 处理器 / 显卡 group.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::CpuPl1 => "持续功耗上限",
+            Self::CpuPl2 => "短时加速功耗上限",
+            Self::CpuPeak => "瞬时峰值功耗上限",
+            Self::CpuCrossLoad => "与显卡同时满载时的功耗上限",
+            Self::CpuTempLimit | Self::GpuTempLimit => "温度上限",
+            Self::GpuTgp => "基础功耗上限",
+            Self::GpuBoost => "动态加速功耗",
+            Self::GpuToCpuBoost => "处理器动态功耗加成上限",
+            Self::GpuTppOffset => "插电时处理器功耗目标",
+        }
+    }
+
+    /// Labels used by the automation and game scheduler editors.
     pub const fn label(self) -> &'static str {
         match self {
             Self::CpuPl1 => "CPU PL1",
@@ -325,6 +360,42 @@ impl PowerLimit {
             Self::GpuTempLimit => "GPU",
             Self::GpuTppOffset => "GPU TPP Offset",
             Self::GpuToCpuBoost => "GPU-to-CPU Boost",
+        }
+    }
+
+    /// Plain-language help shown from the "?" next to the setting.
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::CpuPl1 => {
+                "长时间满载时，处理器允许持续使用的功耗上限（Intel 称为 PL1）。调高可能提升持续性能，同时增加发热。"
+            }
+            Self::CpuPl2 => {
+                "短时高负载下，处理器允许使用的功耗上限（Intel 称为 PL2）。持续时间由设备和固件决定。不能低于持续功耗上限。"
+            }
+            Self::CpuPeak => {
+                "极短时间内处理器能达到的最大功耗，用来保护供电。不能低于短时加速功耗上限，一般不需要修改。"
+            }
+            Self::CpuCrossLoad => {
+                "处理器和显卡同时满载时（例如玩游戏），处理器最多使用的功耗。调低可以把更多散热留给显卡。"
+            }
+            Self::CpuTempLimit => {
+                "处理器达到这个温度后会自动降频保护。调低会更凉更安静，但满载性能会下降。"
+            }
+            Self::GpuTgp => {
+                "显卡的基础持续功耗上限（可配置总图形功耗，cTGP），不含动态加速功耗。调高可能提升游戏性能，同时增加发热。"
+            }
+            Self::GpuBoost => {
+                "根据负载及功耗预算，显卡可从处理器侧动态借用的最大额外功耗（NVIDIA Dynamic Boost）。"
+            }
+            Self::GpuToCpuBoost => {
+                "根据负载及功耗预算，处理器可从显卡侧动态借用的最大额外功耗（GPU-to-CPU Dynamic Boost）。"
+            }
+            Self::GpuTppOffset => {
+                "接通电源时，用于触发显卡动态功耗调整的处理器功耗阈值（TPP）。它会影响处理器与显卡之间的功耗分配。"
+            }
+            Self::GpuTempLimit => {
+                "显卡达到这个温度后会自动降频保护。调低会更凉更安静，但满载性能会下降。"
+            }
         }
     }
 }
@@ -352,11 +423,240 @@ pub struct PowerSetting {
     pub watts: u32,
 }
 
+/// Legacy desktop-only preset record. No longer read by the UI; kept so the old registry value
+/// still deserializes for anyone inspecting it.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PowerPreset {
     pub device: String,
     pub name: String,
     pub limits: Vec<PowerSetting>,
+}
+
+pub const DEFAULT_POWER_PROFILE_ID: &str = "default";
+pub const DEFAULT_POWER_PROFILE_NAME: &str = "默认配置";
+pub const MAX_POWER_PROFILES: usize = 16;
+pub const MAX_POWER_PROFILE_NAME_CHARS: usize = 32;
+
+/// A named Custom-mode configuration owned by the Agent: power limits, fan and power plan.
+/// Limits that are not stored fall back to the firmware's Extreme-mode value.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct PowerProfile {
+    pub id: String,
+    pub name: String,
+    pub limits: Vec<PowerSetting>,
+    pub fan: ProfileFan,
+    pub power_plan: PowerPlan,
+}
+
+/// Fields of a profile to replace on save; `None` keeps the stored value.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct ProfileChanges {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limits: Option<Vec<PowerSetting>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fan: Option<ProfileFan>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub power_plan: Option<PowerPlan>,
+}
+
+/// Fan behaviour of a Custom-mode profile.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ProfileFan {
+    /// The firmware's own curve (written as the identity table, full speed off).
+    #[default]
+    FirmwareDefault,
+    FullSpeed,
+    /// One level (1–10) per firmware temperature point, never decreasing.
+    Table {
+        levels: [u16; 10],
+    },
+}
+
+impl ProfileFan {
+    pub fn validate(&self) -> Result<(), HalError> {
+        match self {
+            Self::Table { levels } => validate_fan_table(levels),
+            _ => Ok(()),
+        }
+    }
+
+    /// `(table, full_speed)` written to the firmware.
+    pub const fn target(&self) -> ([u16; 10], bool) {
+        match self {
+            Self::FirmwareDefault => (DEFAULT_FAN_TABLE, false),
+            Self::FullSpeed => (DEFAULT_FAN_TABLE, true),
+            Self::Table { levels } => (*levels, false),
+        }
+    }
+}
+
+/// Windows power plan selected together with a thermal mode. Only Lenovo's three
+/// preinstalled plans are offered.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PowerPlan {
+    Keep,
+    Quiet,
+    Balanced,
+    #[default]
+    Performance,
+}
+
+impl PowerPlan {
+    pub const LENOVO: [Self; 3] = [Self::Quiet, Self::Balanced, Self::Performance];
+
+    pub const fn guid(self) -> Option<&'static str> {
+        match self {
+            Self::Keep => None,
+            Self::Quiet => Some("16edbccd-dee9-4ec4-ace5-2f0b5f2a8975"),
+            Self::Balanced => Some("85d583c5-cf2e-4197-80fd-3789a227a72c"),
+            Self::Performance => Some("52521609-efc9-4268-b9ba-67dea73f18b2"),
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Keep => "不切换",
+            Self::Quiet => "安静模式",
+            Self::Balanced => "均衡模式",
+            Self::Performance => "野兽模式",
+        }
+    }
+
+    /// The plan Lenovo pairs with an official thermal mode.
+    pub const fn for_mode(mode: PerformanceMode) -> Self {
+        match mode {
+            PerformanceMode::Quiet => Self::Quiet,
+            PerformanceMode::Balanced => Self::Balanced,
+            PerformanceMode::Performance => Self::Performance,
+        }
+    }
+}
+
+/// All power profiles plus the one written whenever Custom mode is entered.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct PowerProfiles {
+    pub active: String,
+    pub profiles: Vec<PowerProfile>,
+    /// Next durable ID for a user-created profile, including after deletions.
+    pub next_profile_id: u64,
+    /// Switching to Quiet / Balanced / Performance also selects Lenovo's matching power plan.
+    pub link_power_plans: bool,
+}
+
+impl Default for PowerProfiles {
+    fn default() -> Self {
+        Self {
+            active: DEFAULT_POWER_PROFILE_ID.into(),
+            profiles: vec![PowerProfile {
+                id: DEFAULT_POWER_PROFILE_ID.into(),
+                name: DEFAULT_POWER_PROFILE_NAME.into(),
+                ..PowerProfile::default()
+            }],
+            next_profile_id: 1,
+            link_power_plans: true,
+        }
+    }
+}
+
+impl PowerProfiles {
+    /// Repairs a loaded value so the default profile exists, ids are unique and the active
+    /// profile points at an existing entry.
+    pub fn normalized(mut self) -> Self {
+        let mut seen = std::collections::BTreeSet::new();
+        self.profiles.retain(|profile| {
+            !profile.id.is_empty()
+                && is_valid_profile_name(&profile.name)
+                && seen.insert(profile.id.clone())
+        });
+        self.profiles.truncate(MAX_POWER_PROFILES);
+        match self
+            .profiles
+            .iter()
+            .position(|profile| profile.id == DEFAULT_POWER_PROFILE_ID)
+        {
+            Some(0) => {}
+            Some(index) => {
+                let default = self.profiles.remove(index);
+                self.profiles.insert(0, default);
+            }
+            None => {
+                self.profiles.truncate(MAX_POWER_PROFILES - 1);
+                self.profiles
+                    .insert(0, PowerProfiles::default().profiles.remove(0));
+            }
+        }
+        if self.find(&self.active).is_none() {
+            self.active = DEFAULT_POWER_PROFILE_ID.into();
+        }
+        self
+    }
+
+    pub fn find(&self, id: &str) -> Option<&PowerProfile> {
+        self.profiles.iter().find(|profile| profile.id == id)
+    }
+
+    /// The profile used when Custom mode is entered.
+    pub fn active_profile(&self) -> Option<&PowerProfile> {
+        self.find(&self.active)
+            .or_else(|| self.find(DEFAULT_POWER_PROFILE_ID))
+    }
+
+    /// `None` follows the active profile; an unknown (deleted) id falls back to it as well.
+    pub fn resolve_id(&self, id: Option<&str>) -> Option<&PowerProfile> {
+        id.and_then(|id| self.find(id))
+            .or_else(|| self.active_profile())
+    }
+}
+
+pub fn is_valid_profile_name(name: &str) -> bool {
+    let count = name.chars().count();
+    name.trim() == name
+        && (1..=MAX_POWER_PROFILE_NAME_CHARS).contains(&count)
+        && !name.chars().any(char::is_control)
+}
+
+/// One resolved value of a profile against the current firmware ranges.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ResolvedLimit {
+    pub setting: PowerSetting,
+    /// The stored value no longer fit the firmware range and was moved to the nearest one.
+    pub adjusted: bool,
+    /// The value came from the profile rather than the Extreme-mode seed.
+    pub stored: bool,
+}
+
+/// Every limit the firmware exposes, taken from `profile` when stored and valid, otherwise
+/// from the Extreme-mode seed, always moved onto a value the firmware accepts.
+pub fn resolve_power_profile(
+    profile: Option<&PowerProfile>,
+    limits: &[LimitState],
+) -> Vec<ResolvedLimit> {
+    limits
+        .iter()
+        .map(|state| {
+            let stored = profile.and_then(|profile| {
+                profile
+                    .limits
+                    .iter()
+                    .find(|setting| setting.limit == state.limit)
+            });
+            let wanted = stored.map_or_else(|| state.seed_watts(), |setting| setting.watts);
+            let watts = state.nearest(wanted);
+            ResolvedLimit {
+                setting: PowerSetting {
+                    limit: state.limit,
+                    watts,
+                },
+                adjusted: stored.is_some() && watts != wanted,
+                stored: stored.is_some(),
+            }
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -655,6 +955,9 @@ pub struct LimitState {
     pub default_watts: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<u32>,
+    /// The firmware's Extreme-mode value, the starting point for new power profiles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extreme_watts: Option<u32>,
 }
 
 impl LimitState {
@@ -665,6 +968,33 @@ impl LimitState {
             } else {
                 (watts - self.min_watts).is_multiple_of(self.step_watts)
             }
+    }
+
+    /// The accepted value closest to `watts` (ties round down).
+    pub fn nearest(&self, watts: u32) -> u32 {
+        if self.step_watts == 0 {
+            return self
+                .steps
+                .iter()
+                .copied()
+                .min_by_key(|step| (step.abs_diff(watts), *step))
+                .unwrap_or(self.watts);
+        }
+        let step = self.step_watts;
+        let highest = self.max_watts - (self.max_watts - self.min_watts) % step;
+        let clamped = watts.clamp(self.min_watts, highest);
+        let below = self.min_watts + (clamped - self.min_watts) / step * step;
+        let above = (below + step).min(highest);
+        if above - clamped < clamped - below {
+            above
+        } else {
+            below
+        }
+    }
+
+    /// Initial value for a new profile: Extreme mode when known, else the Custom default.
+    pub fn seed_watts(&self) -> u32 {
+        self.nearest(self.extreme_watts.unwrap_or(self.default_watts))
     }
 }
 
@@ -994,5 +1324,93 @@ mod tests {
         let bios = BiosVersion::parse("1.32".into());
         assert_eq!(bios.raw, "1.32");
         assert_eq!(bios.version, None);
+    }
+
+    fn range(limit: PowerLimit, min: u32, max: u32, step: u32, steps: Vec<u32>) -> LimitState {
+        LimitState {
+            limit,
+            watts: min,
+            min_watts: min,
+            max_watts: max,
+            step_watts: step,
+            default_watts: min,
+            steps,
+            extreme_watts: None,
+        }
+    }
+
+    #[test]
+    fn nearest_stays_on_the_firmware_grid() {
+        let stepped = range(PowerLimit::CpuPl1, 20, 73, 5, vec![]);
+        assert_eq!(stepped.nearest(0), 20);
+        assert_eq!(stepped.nearest(52), 50);
+        assert_eq!(stepped.nearest(53), 55);
+        assert_eq!(
+            stepped.nearest(72),
+            70,
+            "73 is not reachable with 5 W steps"
+        );
+        assert_eq!(stepped.nearest(999), 70);
+        let discrete = range(PowerLimit::GpuBoost, 0, 25, 0, vec![0, 5, 15, 25]);
+        assert_eq!(discrete.nearest(20), 15, "ties round down");
+        assert_eq!(discrete.nearest(21), 25);
+    }
+
+    #[test]
+    fn profiles_resolve_stored_values_seeds_and_out_of_range_adjustments() {
+        let mut pl1 = range(PowerLimit::CpuPl1, 20, 70, 5, vec![]);
+        pl1.extreme_watts = Some(65);
+        let pl2 = range(PowerLimit::CpuPl2, 40, 120, 5, vec![]);
+        let profile = PowerProfile {
+            id: "x".into(),
+            name: "x".into(),
+            limits: vec![PowerSetting {
+                limit: PowerLimit::CpuPl2,
+                watts: 200,
+            }],
+            ..PowerProfile::default()
+        };
+        let resolved = resolve_power_profile(Some(&profile), &[pl1, pl2]);
+        assert_eq!(resolved[0].setting.watts, 65);
+        assert!(!resolved[0].stored && !resolved[0].adjusted);
+        assert_eq!(resolved[1].setting.watts, 120);
+        assert!(resolved[1].stored && resolved[1].adjusted);
+    }
+
+    #[test]
+    fn normalized_profiles_keep_the_default_first_and_a_valid_active_id() {
+        let profiles = PowerProfiles {
+            active: "missing".into(),
+            profiles: vec![
+                PowerProfile {
+                    id: "a".into(),
+                    name: "A".into(),
+                    limits: vec![],
+                    ..PowerProfile::default()
+                },
+                PowerProfile {
+                    id: "a".into(),
+                    name: "dup".into(),
+                    limits: vec![],
+                    ..PowerProfile::default()
+                },
+                PowerProfile {
+                    id: "b".into(),
+                    name: " bad".into(),
+                    limits: vec![],
+                    ..PowerProfile::default()
+                },
+            ],
+            ..PowerProfiles::default()
+        }
+        .normalized();
+        let ids: Vec<_> = profiles.profiles.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, [DEFAULT_POWER_PROFILE_ID, "a"]);
+        assert_eq!(profiles.active, DEFAULT_POWER_PROFILE_ID);
+        assert_eq!(
+            profiles.resolve_id(Some("gone")).unwrap().id,
+            DEFAULT_POWER_PROFILE_ID
+        );
+        assert_eq!(profiles.resolve_id(Some("a")).unwrap().id, "a");
     }
 }

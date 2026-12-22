@@ -210,7 +210,7 @@ GetDataByPackage(Input: UInt8Array) -> (Data: UInt8Array, DataSize: UInt32) [ret
 | `GPUPowerBoost` | `0x0201FF00` | `0x02010000` | GPU Dynamic Boost 动态功耗加成，单位 W |
 | `GPUConfigurableTGP` | `0x0202FF00` | `0x02020000` | GPU 可配基础功耗 cTGP，单位 W |
 | `GPUTemperatureLimit` | `0x0203FF00` | `0x02030000` | GPU 温度墙，单位 °C |
-| `GPUTotalProcessingPowerTargetOnAcOffsetFromBaseline` | `0x0204FF00` | `0x02040000` | AC 下 GPU 总处理功耗偏移（>255 时需转 NVAPI PCF） |
+| `GPUTotalProcessingPowerTargetOnAcOffsetFromBaseline` | `0x0204FF00` | `0x02040000` | 插电时用于触发显卡动态功耗调整的处理器功耗目标（TPP；>255 时需转 NVAPI PCF） |
 | `GPUStatus` | `0x02070000` | `0x02070000` | 独显状态通知（与 `SetDGPUDeviceStatus` 对应） |
 | `GPUDidVid` | `0x02090000` | `0x02090000` | 独显 VID/DID |
 | `GPUToCPUDynamicBoost` | `0x020BFF00` | `0x020B0000` | GPU 向 CPU 动态功率分配，单位 W |

@@ -2,9 +2,9 @@ export enum Page { dashboard, performance, gpu, battery, keyboard, automation, p
 export struct Info { label: string, value: string }
 export struct Metric { name: string, value: string, detail: string, fill: float, rows: [Info] }
 export struct Choice { label: string, value: int }
-export struct PowerControl { name: string, id: int, watts: int, low: int, high: int, step: int, unit: string, thermal: bool, choices: [int], choice-index: int }
+// `draft` is the value shown on the slider; it differs from `watts` until the user applies it.
+export struct PowerControl { name: string, help: string, id: int, watts: int, draft: int, low: int, high: int, step: int, unit: string, thermal: bool, gpu: bool, choices: [int], choice-index: int }
 export struct CpuOcControl { tune-id: int, name: string, unit: string, value: int, low: int, high: int, step: int, default-value: int, oc-default: int, negative-display: bool, editable: bool }
-export struct Curve { label: string, plot: string, points: string }
 export struct PluginRow { id: string, enabled: bool, can-enable: bool, permissions: string, trust: string, has-sidebar-view: bool, sidebar-view-id: string }
 export struct PluginNavItem { plugin-id: string, view-id: string, title: string, symbol: string }
 export struct LibraryDirectory { path: string, enabled: bool }
@@ -103,11 +103,6 @@ export struct GameProfileFields {
     enabled: bool, name: string, target: int, path-match: bool, executable: string,
     memory-mode: int, fn-lock: int, touchpad-lock: int, win-lock: int,
 }
-export struct GamePowerRow {
-    id: int, label: string, included: bool, editable: bool, value: int,
-    low: int, high: int, step: int, choices: [string], choice-index: int,
-}
-export struct GameFanPoint { value: int, low: int }
 export enum GameOption {
     enabled, target, popup, popup-seconds, memory, standby, memory-percent,
     fn-lock, touchpad-lock, win-lock, delay, battery-safe, pause-manual, game-store, gpu-detection,
@@ -218,21 +213,17 @@ export global Device {
     in property <bool> game-scan-warning;
     in property <int> game-ignored-count;
     in property <bool> game-can-create;
-    in property <bool> game-can-copy;
-    in property <[GamePowerRow]> game-power;
-    in property <[GameFanPoint]> game-fan-points;
-    in property <int> game-fan;
-    in property <int> game-default-fan;
+    // Index 0 follows the active power profile; the rest are the profiles in order.
+    in property <[string]> game-power-profile-choices: ["跟随生效配置"];
+    in property <int> game-default-power-profile;
+    in property <int> game-power-profile;
     out property <bool> game-browsable: connected && game-live.supported && game-loaded;
     out property <bool> game-editable: game-browsable && !game-busy;
     callback game-option(GameOption, int);
     callback game-text(GameText, string);
     callback game-action(GameAction);
     callback game-select(int);
-    callback game-copy-custom(bool);
-    callback game-set-power(int, bool, int);
-    callback game-set-fan(bool, int);
-    callback game-set-fan-point(int, int);
+    callback game-set-power-profile(bool, int);
 
     in-out property <Page> page: Page.dashboard;
     in property <bool> connected;
@@ -297,15 +288,46 @@ export global Device {
     in property <int> gpu-mem-default-oc: 200;
     out property <bool> performance-visible: custom-mode || cpu-oc-supported || gpu-oc-supported;
     in property <[PowerControl]> limits;
-    in property <[Curve]> fans;
+    in property <[PowerControl]> cpu-power-limits;
+    in property <[PowerControl]> cpu-thermal-limits;
+    in property <[PowerControl]> gpu-power-limits;
+    in property <[PowerControl]> gpu-thermal-limits;
+    in property <int> power-dirty-count;
+    // Unsaved fan / power plan changes, counted into power-dirty-count.
+    in property <int> power-extra-dirty;
+    in property <bool> power-pending;
+    // Sliders edit a saved power profile in any mode. Saving never switches modes; the
+    // active profile is written whenever Custom mode is entered.
+    out property <bool> power-editable: connected && writable && custom-warning == "" && !busy && !power-pending;
+    in property <[string]> power-profile-names;
+    in property <int> power-active-index;
+    in property <int> power-edit-index;
+    in property <bool> power-edit-is-default;
+    in property <int> power-adjusted-count;
+    out property <bool> power-editing-active: power-edit-index == power-active-index;
+    out property <bool> power-applies-now: mode == 3 && power-editing-active;
+    in property <bool> power-profile-apply-failed;
+    out property <bool> power-profiles-ready: power-editable && power-dirty-count == 0;
     in property <string> custom-warning;
     in property <bool> has-power-limits;
     in property <bool> has-thermal-limits;
-    in property <int> fan-full-speed: -1;
-    in property <[int]> fan-committed;
-    in property <[int]> fan-draft;
-    in property <string> fan-plot;
-    in property <bool> fan-dirty;
+    // Fan of the edited profile. Mode: 0 firmware default, 1 custom curve, 2 full speed.
+    in property <bool> fan-supported;
+    in property <int> fan-mode;
+    in property <[int]> fan-levels;
+    // Level (1-10) -> percentage of the selected fan's top speed.
+    in property <[int]> fan-percents;
+    in property <[string]> fan-temps;
+    in property <[string]> fan-sensors;
+    in property <int> fan-sensor;
+    // Percentage drawn at each of the ten points for the edited profile.
+    in property <[int]> fan-curve;
+    in property <string> fan-hint;
+    // Power plan of the edited profile; options start with "不切换".
+    in property <[string]> power-plan-options;
+    in property <int> power-plan-index;
+    in property <bool> link-power-plans: true;
+    in property <bool> link-power-plans-supported;
     in property <int> graphics: -1;
     in property <[Choice]> graphics-modes;
     in property <bool> graphics-reboot;
@@ -341,8 +363,6 @@ export global Device {
     in property <bool> conservation;
     in property <bool> rapid-supported;
     in property <bool> rapid;
-    in property <bool> presets-supported;
-    in property <[string]> power-presets;
     in property <int> keyboard;
     in property <bool> logo-supported;
     in property <bool> logo-enabled;
@@ -414,16 +434,23 @@ export global Device {
     callback set-night-charge(bool);
     callback set-flip-to-start(bool);
     callback set-instant-boot(int);
-    callback save-preset(string);
-    callback apply-preset(string);
-    callback delete-preset(string);
+    callback power-select-edit(int);
+    callback power-set-active(int);
+    callback power-profile-new(string);
+    callback power-profile-rename(string);
+    callback power-profile-delete();
     callback set-refresh(int);
     callback set-graphics(int);
-    callback set-power(int, int);
-    callback edit-fan-point(int, int);
-    callback apply-fan-table();
-    callback reset-fan-table();
-    callback toggle-fan-full-speed(bool);
+    callback power-draft(int, int);
+    callback apply-power-drafts();
+    callback reset-power-drafts();
+    callback fan-set-mode(int);
+    callback fan-step(int, int);
+    callback fan-drag(int, float);
+    callback fan-drag-end();
+    callback fan-select-sensor(int);
+    callback power-plan-select(int);
+    callback set-link-power-plans(bool);
     callback set-brightness(int);
     callback set-zones(string, string, string, string);
     callback set-theme(int);
