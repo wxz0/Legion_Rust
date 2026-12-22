@@ -1,3 +1,5 @@
+//! Software-rendered Slint desktop control UI, view bindings, and offline UI regression tests.
+
 #![cfg(windows)]
 
 mod bindings;

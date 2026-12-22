@@ -1,3 +1,5 @@
+//! Core agent orchestration: manual-priority arbitration, snapshots, automation, and game scheduling.
+
 mod arbitration;
 mod automation;
 pub mod game_scheduler;

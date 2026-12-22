@@ -1,3 +1,5 @@
+//! Windows Named Pipe transport, explicit DACL security descriptors, and framed IPC.
+
 #![cfg(windows)]
 
 mod frame;

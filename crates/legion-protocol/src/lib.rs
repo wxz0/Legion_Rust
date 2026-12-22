@@ -1,3 +1,5 @@
+//! Versioned IPC request/response protocol and client capability adaptation.
+
 use legion_common::{
     AdvancedAction, AutomationRule, HalError, PerformanceMode, PowerSetting, Snapshot,
 };

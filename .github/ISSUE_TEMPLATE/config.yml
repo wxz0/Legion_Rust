@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 诊断与常见问题排查 / Troubleshooting & FAQ
+    url: https://github.com/wxz0/Legion_Rust/blob/main/docs/guide/troubleshooting.md
+    about: 提交问题前，请先查看常见权限、联想冲突服务与自启排查指南 / Check common permission, Lenovo conflict, and autostart guides first.
+  - name: 私密上报安全漏洞 / Report a Security Vulnerability (Private)
+    url: https://github.com/wxz0/Legion_Rust/security/advisories/new
+    about: 请勿公开提交安全漏洞（提权、管道越权、沙箱逃逸、签名绕过等）/ Do NOT report security vulnerabilities in public issues.
+  - name: Lua 插件问题与插件提交 / Lua Plugins Repository
+    url: https://github.com/wxz0/legion-rust-plugins
+    about: 官方与社区插件的源码、问题反馈与新插件提交请前往独立插件仓库 / Report plugin issues or submit new Lua plugins in the dedicated plugins repo.

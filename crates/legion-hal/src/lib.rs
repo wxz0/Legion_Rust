@@ -1,3 +1,5 @@
+//! Hardware abstraction traits, official Windows/Lenovo/NVIDIA backends, and [`MockHardware`].
+
 use std::future::Future;
 
 mod cpu_oc;

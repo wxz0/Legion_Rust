@@ -38,7 +38,7 @@ Legion Rust 的所有写入路径均按以下顺序校验，任一项不满足�
 5. **BIOS Quirks 屏蔽**：若机型与 BIOS 版本命中了 `disable_features` 规则，对应功能会自动禁用，详见 [BIOS 兼容规则](../hardware/quirks.md)。
 
 ### 管理员自启按钮被禁用
-- `\LegionRust\LegionAgent` 计划任务要求 `LegionAgent.exe` 位于受系统 ACL 保护的 `%ProgramFiles%\LegionRust\` 目录，防止普通用户替换提权可执行文件。开发目录（如 `target/`）下运行会主动禁用该开关，属于安全保护设计。
+- `\LegionRust\LegionAgent` 计划任务要求 `LegionAgent.exe` 位于通过安装向导写入 `HKLM\SOFTWARE\LegionRust\Installation` 的安全安装目录（默认为 `%ProgramFiles%\LegionRust\`，或首次安装时在固定本地磁盘上选择并通过 ACL、所有者与重解析点校验的独立安全目录，例如 `D:\LegionRust`），以防止普通用户替换提权可执行文件。开发目录（如 `target/`）下运行会主动禁用该开关，属于安全保护设计。
 
 ### `LegionUI` 无法同时打开两个窗口
 - `LegionUI.exe` 使用命名互斥锁 `Local\LegionRust.UI` 保持单实例；再次启动时若已有界面运行，请先检查最小化/后台窗口或通过托盘图标唤起。

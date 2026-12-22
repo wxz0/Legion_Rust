@@ -1,3 +1,5 @@
+//! Shared domain models, device snapshots, capability types, and pure validators.
+
 pub mod game_scheduler;
 pub mod overlay;
 pub mod plugin_discovery;

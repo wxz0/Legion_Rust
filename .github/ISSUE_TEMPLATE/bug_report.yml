@@ -1,0 +1,82 @@
+name: Bug 反馈 / Bug Report
+description: 报告程序崩溃、功能异常、UI 闪烁或控制失败 / Report a crash, bug, UI glitch, or control failure
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈问题！请先查阅 [诊断与故障排查](https://github.com/wxz0/Legion_Rust/blob/main/docs/guide/troubleshooting.md)。
+        如涉及**安全漏洞**（提权、管道越权、沙箱逃逸等），请勿提交公开 Issue，改用 [私密安全上报](https://github.com/wxz0/Legion_Rust/security/advisories/new)。
+
+        Thank you for reporting a bug! For **security vulnerabilities**, please use [Private Vulnerability Reporting](https://github.com/wxz0/Legion_Rust/security/advisories/new) instead of opening a public issue.
+
+  - type: input
+    id: version
+    attributes:
+      label: Legion Rust 版本 / Version
+      description: 填写版本号或 Git Commit SHA（例如 v0.1.7 或 main@abc1234） / Release version or git commit
+      placeholder: "v0.1.7"
+    validations:
+      required: true
+
+  - type: input
+    id: device
+    attributes:
+      label: 机型与 BIOS 版本 / Laptop Model & BIOS Version
+      description: 如仅在 --mock 模式下复现，请填写 mock / Write "mock" if reproduced in mock mode
+      placeholder: "例如：Legion R9000P ARX8 (82WM) / BIOS LPCN65WW / Windows 11 24H2"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: 问题所属模块 / Affected Area
+      options:
+        - 性能模式 / 功耗墙 / 风扇曲线 (Performance / Power / Fan)
+        - 超频 (CPU / GPU Overclocking)
+        - 显卡 / 显示 / 悬浮窗 OSD (GPU / Display / OSD)
+        - 电池 / 电源 (Battery / Power)
+        - 键盘背光 / 外设锁 (Keyboard / Peripherals)
+        - 自动化规则 / 游戏自动调度 (Automation / Game Scheduler)
+        - Lua 插件与扩展 (Plugins)
+        - 安装 / 更新 / 自启 / 托盘 (Installer / Updater / Autostart / Tray)
+        - 桌面界面 UI / CLI (Desktop UI / CLI)
+        - 其他 (Other)
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题现象与复现步骤 / Description & Steps to Reproduce
+      description: 请描述发生了什么、预期行为是什么，以及如何复现 / Describe what happened, expected behavior, and reproduction steps
+      placeholder: |
+        1. 启动 LegionAgent 与 LegionUI...
+        2. 切换到「...」页面并点击「...」...
+        3. 实际结果：...
+        4. 预期结果：...
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: 脱敏诊断输出 / Sanitized Diagnostics (`LegionCLI diagnose` or `LegionAgent --probe`)
+      description: |
+        强烈建议粘贴脱敏诊断 JSON（可在桌面端「设置与诊断」导出，或执行 `LegionCLI diagnose` / `LegionAgent --probe`）。
+        请确认已移除任何个人路径或敏感信息。
+      render: json
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 排查确认 / Pre-submission Checklist
+      options:
+        - label: 我已确认联想官方软件（Vantage / Legion Zone / Legion Space）未同时抢占控制权，或已在描述中注明当前冲突服务状态 / I checked for conflicting Lenovo services (or noted them above)
+          required: false
+        - label: 我已确认粘贴的诊断日志不包含个人敏感信息 / I confirmed no sensitive personal data is included
+          required: true

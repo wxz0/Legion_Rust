@@ -1,0 +1,69 @@
+name: 新机型适配与 BIOS 兼容规则 / Hardware Support & BIOS Quirks
+description: 提交新拯救者机型探测数据、功能缺失反馈或 BIOS Quirks 规则建议 / Submit probe output for a Legion model or propose a BIOS quirk
+title: "[Hardware]: "
+labels: ["hardware-support"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        欢迎协助扩展 Legion Rust 的机型兼容性！请参考 [BIOS 兼容规则（Quirks）](https://github.com/wxz0/Legion_Rust/blob/main/docs/hardware/quirks.md)。
+        只需运行只读命令 `LegionAgent --probe` 或 `LegionCLI diagnose`，不会向硬件写入任何数据。
+
+        Help expand Legion Rust's device support! Running `LegionAgent --probe` or `LegionCLI diagnose` is read-only and safe.
+
+  - type: input
+    id: model
+    attributes:
+      label: 机器型号与 Machine Type / Model & Machine Type
+      placeholder: "例如：Legion Y9000P IRX9 / 83DF"
+    validations:
+      required: true
+
+  - type: input
+    id: bios
+    attributes:
+      label: BIOS 版本 / BIOS Version
+      placeholder: "例如：N0CN24WW"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: kind
+    attributes:
+      label: 提交类型 / Request Type
+      options:
+        - 新机型实机探测报告 / New model probe report
+        - 部分硬件功能不可用或异常 / Feature missing or misbehaving on this model
+        - 提交 BIOS Quirks 兼容规则 / Propose a new BIOS quirk rule
+    validations:
+      required: true
+
+  - type: textarea
+    id: details
+    attributes:
+      label: 硬件表现说明 / Hardware Behavior Details
+      description: 哪些功能正常工作？哪些功能缺失、报错或存在固件异常？ / Which features work, and which are missing or misbehaving?
+      placeholder: |
+        - 正常功能：性能模式、电池养护、刷新率...
+        - 异常/缺失功能：自定义风扇曲线 / 白光键盘背光...
+        - 复现步骤与现象：...
+    validations:
+      required: true
+
+  - type: textarea
+    id: probe_output
+    attributes:
+      label: 脱敏探测输出 / Output of `LegionAgent --probe` or `LegionCLI diagnose`
+      description: 请粘贴完整的脱敏 JSON 输出（含机型、BIOS、驱动健康、能力掩码与冲突状态） / Paste full sanitized JSON output
+      render: json
+    validations:
+      required: true
+
+  - type: textarea
+    id: quirk_toml
+    attributes:
+      label: 建议的 Quirks TOML（可选）/ Proposed Quirks TOML (Optional)
+      description: 如已使用 `LegionAgent --validate-quirks FILE` 验证过兼容规则，可粘贴在此 / Paste validated quirk TOML if applicable
+      render: toml
+    validations:
+      required: false

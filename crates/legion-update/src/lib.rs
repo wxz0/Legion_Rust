@@ -1,3 +1,5 @@
+//! Signed release manifest parsing, multi-source update checks, and official plugin catalog storage.
+
 mod catalog;
 #[cfg(windows)]
 mod storage;

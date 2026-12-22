@@ -1,6 +1,11 @@
 # 构建、打包与签名发布
 
-本文档说明 Legion Rust 的本地发版构建、Inno Setup 安装包制作、Ed25519 签名校验以及 GitHub Actions 自动发布流程。
+**简体中文** | [English](../en/maintainers/release-and-signing.md)
+
+本文档面向仓库维护者，说明 Legion Rust 的本地发版构建、Inno Setup 安装包制作、Ed25519 双密钥签名校验以及 GitHub / Gitee / Cloudflare R2 多源自动发布流程。
+
+> [!NOTE]
+> **普通代码贡献者无需配置签名私钥或镜像凭据**：日常开发、提交 PR 与本地调试请直接查阅 [贡献指南](../../CONTRIBUTING.md) 与 [测试与回归验证指南](../dev/testing.md)。
 
 ## 1. 构建目录与环境约定
 

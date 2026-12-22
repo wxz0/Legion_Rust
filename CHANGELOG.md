@@ -1,0 +1,95 @@
+# 变更日志（Changelog）
+
+**简体中文** | [English](docs/en/CHANGELOG.md)
+
+本文档记录 **Legion Rust** 的主要版本演进，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本（Semantic Versioning）](https://semver.org/lang/zh-CN/)。各版本的完整发布说明位于 `release-notes/` 目录及 [GitHub Releases](https://github.com/wxz0/Legion_Rust/releases)。
+
+---
+
+## [Unreleased]
+
+### Documentation
+- 补全开源协作与社区健康文档：`CONTRIBUTING.md`、`SECURITY.md`、`CODE_OF_CONDUCT.md`、`CHANGELOG.md` 及其英文版本与 `README.en.md`。
+- 新增 `.github/PULL_REQUEST_TEMPLATE.md` 与双语 `.github/ISSUE_TEMPLATE/`（Bug 反馈、新机型适配 / Quirks、功能建议）。
+- 修复文档版本漂移（`Lua 插件 SDK v3`）、自定义安装路径说明及 `82WM` 接口清单中的失效链接。
+
+---
+
+## [0.1.7] - 2026-12-22
+
+详见 [release-notes/v0.1.7.md](release-notes/v0.1.7.md)。
+
+### Changed & Optimized
+- **硬件监控**：修复部分处理器 CPU 频率始终显示基准频率的问题，首页与游戏悬浮窗统一每秒刷新动态睿频/降频后的实时频率，采集失败时自动回退。
+- **后台内存优化**：监控停止且游戏调度空闲约 10 秒后，后台 Agent 主动释放可回收内存及闲置 WMI 组件，重连、监控恢复或进入游戏时自动取消/延后。
+- **多源分发可靠性**：主程序发布与 Gitee / Cloudflare R2 镜像同步解耦运行；完善 R2 插件包与目录的定期巡检、SHA-256 校验与失败重试补传机制。
+
+### Fixed
+- 修复插件游戏发现集成测试未正确使用隔离 Mock 目录的问题，完善测试覆盖。
+
+---
+
+## [0.1.6] - 2026-12-19
+
+详见 [release-notes/v0.1.6.md](release-notes/v0.1.6.md)。
+
+### Added
+- **Lua 插件 SDK v3 与游戏发现**：支持声明式游戏发现 Provider、注册表提示与安全已知目录占位符；新增受限 JSON/XML 解析、插件私有 KV 存储与用户目录授权能力。
+- 更新桌面端插件 UI 与游戏自动调度编辑器，支持插件自定义发现配置。
+- 改进 Steam、Epic、EA、Ubisoft 等游戏库发现流程与测试覆盖。
+
+### Changed
+- 优化插件发现、运行时与自动调度状态同步，完善桌面端插件配置界面与错误处理。
+
+---
+
+## [0.1.5] - 2026-12-19
+
+详见 [release-notes/v0.1.5.md](release-notes/v0.1.5.md)。
+
+### Added
+- **Cloudflare R2 多源分发**：GitHub Actions 正式发布同步上传至 Cloudflare R2，客户端支持 GitHub / R2 / Gitee 自动故障切换，沿用 Ed25519 签名与 SHA-256 校验。
+- 插件镜像补传工作流同时支持 Gitee 与 R2，并配置分级缓存策略。
+
+---
+
+## [0.1.4] - 2026-12-18
+
+详见 [release-notes/v0.1.4.md](release-notes/v0.1.4.md)。
+
+### Added
+- **GPU 超频**：在「性能调优」页新增 GPU 超频页签，支持核心/显存频率偏移、官方默认参数、归零重置、自动识别固件范围与步长，以及拔电/切模式/休眠恢复/异常退出保护。
+- **CPU 超频**：新增 CPU 超频页签，适配 Legion Zone 官方协议与 AMD PBO（Scalar / Boost Clock Override / Curve Optimizer）识别与状态展示。
+- **联想服务管理**：新增 `LenovoLightingService` 自启动禁用与恢复支持。
+- **NVML + NVAPI 双通道监控**：GPU 功耗优先使用 NVML 并自动回退 NVAPI，温度/利用率/频率/显存增加 NVML 备用读取，保持独显按需采样红线。
+
+### Changed & Fixed
+- 统一桌面端视觉风格、分段控件与游戏调度表单布局。
+- 修复部分机型悬浮窗 GPU 功耗显示 `--`、GPU 超频页签未显示、超频开关状态不同步、CPU 超频功能 ID 识别等问题。
+
+---
+
+## [0.1.3] - 2026-12-17
+
+详见 [release-notes/v0.1.3.md](release-notes/v0.1.3.md)。
+
+### Added
+- 后台定期同步 Windows 识别的游戏记录至游戏清单，并保留用户正在编辑的配置及删除记忆。
+- 桌面端「设置」页新增版本更新提示与安装前更新内容预览。
+- 安装向导支持自定义安全安装路径及桌面/开始菜单快捷方式选项；中文卸载向导支持保留个人配置与按需恢复联想启动项。
+
+---
+
+## [0.1.0] ~ [0.1.2] - 2026-12-16 ~ 2026-12-17
+
+- 首个公开迭代系列：建立零自研内核驱动的双进程权限分离架构（`LegionAgent` / `LegionUI` / `LegionCLI`）、基础性能与功耗/风扇/显示/电池/键盘控制、通用自动化与游戏自动调度、BIOS Quirks、Lua 插件沙箱、Inno Setup 安装包与 Ed25519 签名发布流水线。
+
+---
+
+[Unreleased]: https://github.com/wxz0/Legion_Rust/compare/v0.1.7...HEAD
+[0.1.7]: https://github.com/wxz0/Legion_Rust/compare/v0.1.6...v0.1.7
+[0.1.6]: https://github.com/wxz0/Legion_Rust/compare/v0.1.5...v0.1.6
+[0.1.5]: https://github.com/wxz0/Legion_Rust/compare/v0.1.4...v0.1.5
+[0.1.4]: https://github.com/wxz0/Legion_Rust/compare/v0.1.3...v0.1.4
+[0.1.3]: https://github.com/wxz0/Legion_Rust/compare/v0.1.2...v0.1.3
+[0.1.0]: https://github.com/wxz0/Legion_Rust/releases/tag/v0.1.0

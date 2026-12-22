@@ -1,3 +1,5 @@
+//! Client-side IPC wrapper, configuration helpers, and sanitized diagnostic report generation.
+
 #![cfg(windows)]
 
 pub mod config;

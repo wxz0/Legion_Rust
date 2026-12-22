@@ -1,6 +1,6 @@
 # 本机硬件可用接口清单（Legion R9000P ARX8 / 82WM）
 
-> 文档定位：结合 [Lenovo Legion Toolkit（LLT）](https://github.com/LenovoLegionToolkit-Team/LenovoLegionToolkit) 的硬件协议定义、[Legion Rust v1.2 架构规划](../plan/legion_rust_v1_2.md) 以及本机实测探测结果，汇总当前电脑所有可用的底层硬件接口、精确常量、结构体布局、权限要求与已知踩坑点，供 `legion-hal` / `legion-device` / `legion-service` 开发时直接查阅，避免重复逆向与试错。  
+> 文档定位：结合 [Lenovo Legion Toolkit（LLT）](https://github.com/LenovoLegionToolkit-Team/LenovoLegionToolkit) 的硬件协议定义、[软件架构概览](../architecture/overview.md) 以及本机实测探测结果，汇总 82WM 机型所有可用的底层硬件接口、精确常量、结构体布局、权限要求与已知硬件踩坑点，供 `legion-hal` / `legion-device` / `legion-service` 开发时直接查阅，避免重复逆向与试错。  
 > 探测时间：2026-12-15  
 > 参考上游：LLT `master`（及 `README.md` 固定基线 `ab16eb1`）
 
@@ -45,10 +45,10 @@
 
 ---
 
-## 2. 高优先级发现与当前代码避坑清单
+## 2. 硬件协议关键发现与避坑清单（2026-12-15 实机基线记录）
 
-> [!IMPORTANT]
-> 本次实机扫描直接定位到当前仓库（`legion-hal` / `legion-device`）中 **6 个高价值开发问题**，修复后可立刻解锁 82WM 的完整自定义功耗与多项缺失功能。
+> [!NOTE]
+> 以下 6 项为 `2026-12-15` 首次全量实机扫描时记录的底层协议细节与早期实现避坑点，其中多项已在后续版本中修复或接入。保留本节作为 `legion-hal` / `legion-device` 硬件协议注意事项参考，实际代码现状请以当前仓库源码与 `LegionAgent --probe` 输出为准。
 
 1. **【核心 Bug】自定义功耗 V2 在 82WM 上被误判为 V1 且 `limits` 为空**
    - **现状**：`LegionCLI diagnose` 输出 `"custom_power": { "limits": [], "version": "v1" }`。
@@ -68,9 +68,9 @@
 
 ---
 
-## 3. 规划功能 × 实机接口总览矩阵
+## 3. 功能模块 × 实机接口总览矩阵
 
-对照 [legion_rust_v1_2.md](../plan/legion_rust_v1_2.md) 第 4.3 节各业务服务：
+对照 [软件架构概览](../architecture/overview.md) 中的硬件与业务分层（下表「当前代码状态」列为 `2026-12-15` 探测当日快照，仅供参考）：
 
 | 业务服务 | 功能项 | 本机可用性 | 推荐主通道（实机有效） | 备选 / 多机型回退通道 | 当前代码状态 |
 |---|---|---|---|---|---|
