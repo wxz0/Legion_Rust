@@ -1211,7 +1211,7 @@ pub(crate) fn show_dashboard(device: &Device<'_>, sample: Telemetry) {
         "",
         [
             info("利用率", sample.cpu_percent, "%"),
-            info("平均频率", sample.cpu_mhz, "MHz"),
+            info("实时频率", sample.cpu_mhz, "MHz"),
         ],
     ));
     device.set_gpu_metric(metric(

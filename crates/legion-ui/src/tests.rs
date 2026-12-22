@@ -468,6 +468,7 @@ fn dashboard_shows_gpu_and_two_aligned_fan_readouts_without_a_toggle() {
         "performance_mode": null,
         "conflicts": [],
         "telemetry": {
+            "cpu_mhz": 4825,
             "gpu_celsius": 61,
             "memory_percent": 48,
             "memory_used_mb": 15770,
@@ -481,6 +482,9 @@ fn dashboard_shows_gpu_and_two_aligned_fan_readouts_without_a_toggle() {
     state.update(&window, snapshot.clone());
 
     let device = window.global::<Device>();
+    let cpu = device.get_cpu_metric();
+    let frequency = cpu.rows.iter().find(|row| row.label == "实时频率").unwrap();
+    assert_eq!(frequency.value, "4825 MHz");
     assert_eq!(device.get_gpu_metric().value, "61 °C");
     let mem = device.get_memory_metric();
     assert_eq!(mem.value, "48 %");
