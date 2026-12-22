@@ -8,10 +8,32 @@ All notable changes to **Legion Rust** are documented in this file. The format i
 
 ## [Unreleased]
 
+---
+
+## [0.1.8] - 2026-12-22
+
+See [release-notes/v0.1.8.md](../../release-notes/v0.1.8.md).
+
+### Added
+
+- Performance Tuning now saves named profiles with CPU and GPU power and temperature limits, fan settings, and a Windows power plan. Profiles can be edited in other modes and applied when entering Custom mode.
+- The game scheduler can use the selected Custom profile or a profile assigned to a game.
+
+### Changed
+
+- Added batch approval for game library directories. Rescans refresh the list when the game scheduler editor is ready to accept the results.
+- The desktop app respects the automatic update preference at startup and while running, with randomized intervals of about three hours between periodic checks.
+- Recreate desktop power presets and game rules' previous inline power and fan settings in the new profile editor after upgrading.
+
+### Fixed
+
+- Game cleanup preserves Windows power plans selected manually during a game.
+- A Custom profile becomes active after its settings are applied successfully. If applying the profile fails on entry to Custom mode, the desktop app offers a retry.
+- New profiles no longer reuse deleted profile IDs, so existing game rules cannot resolve to an unrelated new profile.
+
 ### Documentation
-- Added open-source community health documents (`CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, `CHANGELOG.md`) with English versions and `README.en.md`.
-- Added bilingual `.github/PULL_REQUEST_TEMPLATE.md` and `.github/ISSUE_TEMPLATE/` forms (Bug Report, Hardware Support / BIOS Quirks, Feature Request).
-- Fixed documentation drift (`Lua Plugin SDK v3`), custom installation path details, and broken links in the `82WM` hardware interface reference.
+
+- Expanded bilingual contributor and maintainer guides, community policies, and issue templates. Updated the Lua Plugin SDK v3, custom installation paths, and 82WM hardware interface documentation.
 
 ---
 
@@ -86,7 +108,8 @@ See [release-notes/v0.1.3.md](../../release-notes/v0.1.3.md).
 
 ---
 
-[Unreleased]: https://github.com/wxz0/Legion_Rust/compare/v0.1.7...HEAD
+[Unreleased]: https://github.com/wxz0/Legion_Rust/compare/v0.1.8...HEAD
+[0.1.8]: https://github.com/wxz0/Legion_Rust/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/wxz0/Legion_Rust/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/wxz0/Legion_Rust/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/wxz0/Legion_Rust/compare/v0.1.4...v0.1.5

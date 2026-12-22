@@ -12,7 +12,7 @@ Welcome to the **Legion Rust** documentation hub. Core community, onboarding, de
 | User Guide | [Supported Devices & Compatibility](guide/supported-devices.md) | Dynamic probing requirements, verified Legion models, and expected firmware differences |
 | Community | [Contributing Guide](CONTRIBUTING.md) | Prerequisites, `--mock` workflow, codebase map, safety invariants, and PR process |
 | Community | [Security Policy](SECURITY.md) | Supported versions, private vulnerability reporting, and security boundaries |
-| Community | [Changelog](CHANGELOG.md) | Version history and highlights (`v0.1.0` ~ `v0.1.7`) |
+| Community | [Changelog](CHANGELOG.md) | Version history and highlights (`v0.1.0` ~ `v0.1.8`) |
 | Community | [Code of Conduct](CODE_OF_CONDUCT.md) | Contributor Covenant v2.1 |
 | Developer | [Adding a Hardware Control Feature](dev/adding-a-feature.md) | Vertical-slice walkthrough from `legion-common` & `legion-hal` to `legion-ui` / `legion-cli` |
 | Developer | [Testing & Verification Guide](dev/testing.md) | Workspace tests, headless Slint UI tests, `--mock` runs, scheduler & plugin fixture regressions |

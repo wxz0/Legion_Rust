@@ -8,10 +8,32 @@
 
 ## [Unreleased]
 
+---
+
+## [0.1.8] - 2026-12-22
+
+详见 [release-notes/v0.1.8.md](release-notes/v0.1.8.md)。
+
+### Added
+
+- 「性能调优」支持保存多套命名配置，每套可设置 CPU 和 GPU 功耗及温度上限、风扇策略和 Windows 电源计划。可在其他性能模式下编辑，切入自定义模式时应用选用的配置。
+- 游戏自动调度可为游戏指定一套自定义配置，也可跟随当前选用的配置。
+
+### Changed
+
+- 游戏库目录支持批量授权，重新扫描会等待游戏调度编辑器可接收结果后再更新列表。
+- 桌面端按自动更新偏好在启动后及运行期间检查更新，运行期间的检查间隔在约 3 小时上下浮动。
+- 旧版桌面功耗预设和旧游戏规则中单独保存的功耗与风扇设置需要在新版中重新配置。
+
+### Fixed
+
+- 游戏结束时保留用户手动选择的 Windows 电源计划。
+- 自定义配置应用成功后才更新生效状态。进入自定义模式后若配置应用失败，可从页面重新应用。
+- 已删除的配置 ID 不再分配给新配置，避免旧游戏规则关联到无关的配置。
+
 ### Documentation
-- 补全开源协作与社区健康文档：`CONTRIBUTING.md`、`SECURITY.md`、`CODE_OF_CONDUCT.md`、`CHANGELOG.md` 及其英文版本与 `README.en.md`。
-- 新增 `.github/PULL_REQUEST_TEMPLATE.md` 与双语 `.github/ISSUE_TEMPLATE/`（Bug 反馈、新机型适配 / Quirks、功能建议）。
-- 修复文档版本漂移（`Lua 插件 SDK v3`）、自定义安装路径说明及 `82WM` 接口清单中的失效链接。
+
+- 补充双语贡献指南、维护手册、社区规范和 Issue 模板。修订 Lua 插件 SDK v3、自定义安装路径和 82WM 硬件接口说明。
 
 ---
 
@@ -86,7 +108,8 @@
 
 ---
 
-[Unreleased]: https://github.com/wxz0/Legion_Rust/compare/v0.1.7...HEAD
+[Unreleased]: https://github.com/wxz0/Legion_Rust/compare/v0.1.8...HEAD
+[0.1.8]: https://github.com/wxz0/Legion_Rust/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/wxz0/Legion_Rust/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/wxz0/Legion_Rust/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/wxz0/Legion_Rust/compare/v0.1.4...v0.1.5
