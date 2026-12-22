@@ -402,6 +402,9 @@ pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::
         });
         drain_on_tick();
         if let Ok(mut state) = refresh_state.try_borrow_mut() {
+            if releases.take_rescan_request() {
+                state.game_editor.queue_discovery(&device);
+            }
             game::refresh(&mut state, &device, active == Demand::Game, |request| {
                 game_reads.try_send(Command::Game(request)).is_ok()
             });

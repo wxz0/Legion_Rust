@@ -638,23 +638,20 @@ fn discovery_plugin_slot_lives_in_game_scheduler_and_hides_when_disabled() {
         .mock_single_click(PointerEventButton::Left);
     assert_eq!(uninstalled.borrow().as_str(), "community-game-finder");
 
-    // GameSchedulerPage retains only scan trigger + host-owned pending-directory approval queue.
-    let approved = Rc::new(RefCell::new(Vec::<(String, String, String, bool)>::new()));
-    let captured_path = approved.clone();
-    device.on_library_path(move |plugin, source, path, ok| {
-        captured_path.borrow_mut().push((
-            plugin.to_string(),
-            source.to_string(),
-            path.to_string(),
-            ok,
-        ));
-    });
+    // GameSchedulerPage retains only scan trigger + host-owned pending-directory approval queue,
+    // reviewed in one in-app dialog instead of a system message box per directory.
+    let submitted = Rc::new(Cell::new(0));
+    let captured_submit = submitted.clone();
+    device.on_library_grant_submit(move || captured_submit.set(captured_submit.get() + 1));
     device.set_library_pending(crate::bindings::model([crate::LibraryPath {
         plugin: "community-game-finder".into(),
         source: "gog".into(),
-        label: "community-game-finder · GOG Galaxy".into(),
+        label: "community-game-finder".into(),
+        provider: "GOG Galaxy".into(),
         path: r"D:\Games\GOG".into(),
+        choice: 1,
     }]));
+    device.set_library_grant_approved(1);
     let mut live = device.get_game_live();
     live.supported = true;
     device.set_game_live(live);
@@ -666,22 +663,21 @@ fn discovery_plugin_slot_lives_in_game_scheduler_and_hides_when_disabled() {
     assert!(find("扫描并保存").is_some());
     assert!(find("官方扫描器").is_none());
     assert!(find("扫描来源设置").is_none());
-    find("授权此目录")
+    assert!(find("授权并扫描 (1)").is_none());
+    find("查看并授权")
         .unwrap()
         .mock_single_click(PointerEventButton::Left);
-    assert_eq!(
-        approved.borrow().as_slice(),
-        [(
-            "community-game-finder".to_string(),
-            "gog".to_string(),
-            r"D:\Games\GOG".to_string(),
-            true
-        )]
-    );
+    assert!(device.get_library_grant_open());
+    assert!(find(r"授权 D:\Games\GOG").is_some());
+    find("授权并扫描 (1)")
+        .unwrap()
+        .mock_single_click(PointerEventButton::Left);
+    assert_eq!(submitted.get(), 1);
 
+    device.set_library_grant_open(false);
     device.set_library_pending(crate::bindings::model([]));
     assert!(find("扫描并保存").is_some());
-    assert!(find("授权此目录").is_none());
+    assert!(find("查看并授权").is_none());
 }
 
 #[test]

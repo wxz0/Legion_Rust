@@ -699,6 +699,199 @@ fn editor_fetches_on_demand_and_conflict_preserves_draft_until_reload() {
 }
 
 #[test]
+fn queued_discovery_waits_for_busy_editor_and_full_command_queue() {
+    let window = window();
+    let device = window.global::<Device>();
+    let mut state = ViewState::default();
+    let snap = || {
+        snapshot(Some(GameSchedulerStatus {
+            config_revision: 7,
+            ..Default::default()
+        }))
+    };
+    state.update(&window, snap());
+    state.game_editor.finish(
+        &device,
+        None,
+        Ok(Response::Read(fixture(), Box::new(snap()))),
+    );
+    let requests = RefCell::new(Vec::new());
+    let send = |request| {
+        requests.borrow_mut().push(request);
+        true
+    };
+
+    state.game_editor.queue_discovery(&device);
+    device.set_game_busy(true);
+    refresh(&mut state, &device, false, send);
+    assert!(requests.borrow().is_empty());
+    assert!(device.get_library_rescan_pending());
+    device.set_game_busy(false);
+    device.set_library_grant_busy(true);
+    refresh(&mut state, &device, false, send);
+    assert!(requests.borrow().is_empty());
+    assert!(device.get_library_rescan_pending());
+    device.set_library_grant_busy(false);
+
+    refresh(&mut state, &device, false, |_| false);
+    assert!(device.get_library_rescan_pending());
+    assert!(!device.get_game_busy());
+    assert!(device.get_game_message().is_empty());
+    refresh(&mut state, &device, false, send);
+    assert!(matches!(
+        requests.borrow_mut().pop(),
+        Some(Request::Discover {
+            clear_ignored: false,
+            ..
+        })
+    ));
+    assert!(device.get_game_scanning());
+    assert!(!device.get_library_rescan_pending());
+
+    // Another successful authorization during the scan is a separate pending request.
+    state.game_editor.queue_discovery(&device);
+    refresh(&mut state, &device, false, send);
+    assert!(requests.borrow().is_empty());
+    state.game_editor.finish(
+        &device,
+        None,
+        Ok(Response::Discover {
+            report: ScanResult::default(),
+            added: 0,
+            skipped: 0,
+            ignored_skipped: 0,
+            cleared_ignored: false,
+            current: Box::new((fixture(), Box::new(snap()))),
+        }),
+    );
+    assert!(device.get_library_rescan_pending());
+    refresh(&mut state, &device, false, send);
+    assert!(matches!(
+        requests.borrow_mut().pop(),
+        Some(Request::Discover { .. })
+    ));
+    assert!(!device.get_library_rescan_pending());
+    refresh(&mut state, &device, false, send);
+    assert!(requests.borrow().is_empty());
+}
+
+#[test]
+fn queued_discovery_survives_revision_conflict_without_discarding_draft() {
+    let window = window();
+    let device = window.global::<Device>();
+    let mut state = ViewState::default();
+    let snap = |revision| {
+        snapshot(Some(GameSchedulerStatus {
+            config_revision: revision,
+            ..Default::default()
+        }))
+    };
+    state.update(&window, snap(7));
+    state.game_editor.finish(
+        &device,
+        None,
+        Ok(Response::Read(fixture(), Box::new(snap(7)))),
+    );
+    state.game_editor.set_text(GameText::Name, "Unsaved name");
+    let requests = RefCell::new(Vec::new());
+    let send = |request| {
+        requests.borrow_mut().push(request);
+        true
+    };
+    state.game_editor.queue_discovery(&device);
+    refresh(&mut state, &device, true, send);
+    assert!(matches!(
+        requests.borrow_mut().pop(),
+        Some(Request::Discover { .. })
+    ));
+
+    // A concurrent change after the request was accepted puts the scan back in the queue.
+    state.game_editor.finish(
+        &device,
+        None,
+        Err(IpcError::Api(ApiError::AutomationChanged)),
+    );
+    assert!(device.get_library_rescan_pending());
+    assert!(device.get_game_stale());
+    state.update(&window, snap(8));
+    refresh(&mut state, &device, true, send);
+    assert!(matches!(requests.borrow_mut().pop(), Some(Request::Read)));
+
+    let mut current = fixture();
+    current.revision = 8;
+    current.config.restore_delay_seconds = 40;
+    state.game_editor.finish(
+        &device,
+        None,
+        Ok(Response::Read(current.clone(), Box::new(snap(8)))),
+    );
+    assert!(device.get_game_stale());
+    assert_eq!(state.game_editor.draft.profiles[0].name, "Unsaved name");
+    refresh(&mut state, &device, true, send);
+    assert!(requests.borrow().is_empty());
+    assert!(device.get_library_rescan_pending());
+
+    // After the user resolves the conflict, the queued scan uses the latest revision.
+    state.game_editor.finish(
+        &device,
+        None,
+        Ok(Response::Reload(current.clone(), Box::new(snap(8)))),
+    );
+    assert!(!device.get_game_stale());
+    refresh(&mut state, &device, true, send);
+    assert!(matches!(
+        requests.borrow_mut().pop(),
+        Some(Request::Discover { base, draft, clear_ignored: false })
+            if *base == current && *draft == current.config
+    ));
+    assert!(!device.get_library_rescan_pending());
+}
+
+#[test]
+fn queued_discovery_reloads_stale_configuration_before_scanning() {
+    let window = window();
+    let device = window.global::<Device>();
+    let mut state = ViewState::default();
+    let snap = snapshot(Some(GameSchedulerStatus {
+        config_revision: 7,
+        ..Default::default()
+    }));
+    state.update(&window, snap.clone());
+    state.game_editor.finish(
+        &device,
+        None,
+        Ok(Response::Read(fixture(), Box::new(snap.clone()))),
+    );
+    state.game_editor.finish(
+        &device,
+        None,
+        Err(IpcError::Api(ApiError::AutomationChanged)),
+    );
+    assert!(device.get_game_stale());
+    assert!(!device.get_game_dirty());
+
+    let requests = RefCell::new(Vec::new());
+    let send = |request| {
+        requests.borrow_mut().push(request);
+        true
+    };
+    state.game_editor.queue_discovery(&device);
+    refresh(&mut state, &device, false, send);
+    assert!(matches!(requests.borrow_mut().pop(), Some(Request::Read)));
+    assert!(device.get_library_rescan_pending());
+    state
+        .game_editor
+        .finish(&device, None, Ok(Response::Read(fixture(), Box::new(snap))));
+    assert!(!device.get_game_stale());
+    refresh(&mut state, &device, false, send);
+    assert!(matches!(
+        requests.borrow_mut().pop(),
+        Some(Request::Discover { .. })
+    ));
+    assert!(!device.get_library_rescan_pending());
+}
+
+#[test]
 #[ignore = "requires the private Mock Agent started by mock_scheduler.ps1 -DesktopEditor"]
 fn game_editor_mock_ipc() {
     let instance = std::env::var("LEGION_MOCK_INSTANCE").expect("private mock instance");

@@ -64,7 +64,8 @@ export struct InstalledPluginRow {
     sidebar-view-id: string,
     error: string,
 }
-export struct LibraryPath { plugin: string, source: string, label: string, path: string }
+// `choice`: 0 = 暂不处理, 1 = 授权, 2 = 不再询问（拒绝）。
+export struct LibraryPath { plugin: string, source: string, label: string, provider: string, path: string, choice: int }
 export struct LocalPluginRow {
     id: string,
     name: string,
@@ -163,6 +164,13 @@ export global Device {
     in property <[LibraryPath]> library-pending;
     in property <string> library-scan-status;
     in property <[string]> library-errors;
+    in-out property <bool> library-grant-open;
+    in property <bool> library-grant-followup;
+    in property <bool> library-grant-busy;
+    in property <bool> library-rescan-pending;
+    in property <string> library-grant-error;
+    in property <int> library-grant-approved;
+    in property <int> library-grant-rejected;
     callback release-action(ReleaseAction);
     callback set-auto-check-update(bool);
     callback registry-download(string);
@@ -173,7 +181,10 @@ export global Device {
     callback local-import();
     callback local-toggle(string, string, bool);
     callback local-remove(string);
-    callback library-path(string, string, string, bool);
+    callback library-grant-choice(int, int);
+    callback library-grant-all(bool);
+    callback library-grant-submit();
+    callback library-grant-close();
 
     in-out property <bool> overlay-detail: false;
     in property <OverlayLive> overlay-live;

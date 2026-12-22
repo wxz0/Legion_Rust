@@ -4,6 +4,7 @@ import { Theme } from "theme/tokens.slint";
 import { Action, Badge, Detail } from "components/controls.slint";
 import { Sidebar, Navigation } from "components/sidebar.slint";
 import { UpdateDialog } from "components/update_dialog.slint";
+import { LibraryGrantDialog } from "components/library_grant_dialog.slint";
 import { DashboardPage } from "pages/dashboard.slint";
 import { PerformancePage } from "pages/performance.slint";
 import { GpuPage } from "pages/gpu.slint";
@@ -103,5 +104,6 @@ export component AppWindow inherits Window {
             horizontal-alignment: center; vertical-alignment: center;
         }
     }
+    if Device.library-grant-open && Device.library-pending.length > 0 && !Device.release-dialog-open: LibraryGrantDialog {}
     if Device.release-dialog-open: UpdateDialog {}
 }

@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use legion_app::{Client, LocalPluginAction, config};
+use legion_app::{Client, IpcError, LocalPluginAction, config};
 use legion_common::{
     game_scheduler::GameSchedulerPhase,
     plugin_discovery::{LocalPlugins, ScanResult, Settings},
@@ -53,7 +53,6 @@ const RELEASE: usize = 0;
 const REGISTRY: usize = 1;
 const LOCAL: usize = 2;
 
-type SettingsEdit = Box<dyn FnOnce(&mut Settings) + Send>;
 type Result = std::result::Result<Output, String>;
 
 enum Job {
@@ -64,9 +63,27 @@ enum Job {
     Install(Arc<Catalog>, String),
     SetInstalledEnabled(String, bool),
     Uninstall(String),
-    Settings(String, Option<SettingsEdit>),
+    Grant(Vec<PluginGrant>),
     Local(LocalPluginAction),
 }
+
+/// One batched directory decision set for a single plugin, applied in one settings write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PluginGrant {
+    id: String,
+    /// `(provider_id, path, approve)`; `approve == false` records a persistent rejection.
+    choices: Vec<(String, String, bool)>,
+}
+
+struct GrantResult {
+    id: String,
+    approves: bool,
+    result: std::result::Result<Settings, String>,
+}
+
+const CHOICE_SKIP: i32 = 0;
+const CHOICE_APPROVE: i32 = 1;
+const CHOICE_REJECT: i32 = 2;
 
 enum Output {
     Update(Option<Update>),
@@ -74,7 +91,7 @@ enum Output {
     Launched,
     Catalog(Catalog),
     Installed { id: String, local: LocalPlugins },
-    Settings { id: String, settings: Settings },
+    Granted(Vec<GrantResult>),
     Uninstalled { id: String, local: LocalPlugins },
     Local(LocalPlugins),
 }
@@ -154,20 +171,24 @@ impl Job {
                     let local = client.local_plugins(LocalPluginAction::Status).await?;
                     Output::Uninstalled { id, local }
                 }
-                Self::Settings(id, edit) => {
+                Self::Grant(grants) => {
                     let client = Client::for_desktop(mock)?;
-                    let mut settings = client.plugin_discovery_settings(id.clone()).await?;
-                    if let Some(edit) = edit {
-                        edit(&mut settings);
-                        settings = client
+                    let outcomes = save_grants(grants, async |grant| {
+                        let mut settings =
+                            client.plugin_discovery_settings(grant.id.clone()).await?;
+                        for (provider, path, approve) in &grant.choices {
+                            apply_root_choice(&mut settings, provider, path, *approve);
+                        }
+                        client
                             .replace_plugin_discovery_settings(
-                                id.clone(),
+                                grant.id.clone(),
                                 settings.revision,
                                 settings,
                             )
-                            .await?;
-                    }
-                    Output::Settings { id, settings }
+                            .await
+                    })
+                    .await;
+                    Output::Granted(outcomes)
                 }
                 Self::Local(action) => {
                     Output::Local(Client::for_desktop(mock)?.local_plugins(action).await?)
@@ -206,6 +227,8 @@ pub(crate) struct Controls {
     was_connected: Cell<bool>,
     loaded_local: Cell<bool>,
     local_allow_rollback: Cell<Option<bool>>,
+    granting: Cell<bool>,
+    rescan_requested: Cell<bool>,
     output: mpsc::Sender<WorkerEvent>,
     incoming: mpsc::Receiver<WorkerEvent>,
 }
@@ -323,10 +346,17 @@ fn notify_worker_event(output: &mpsc::Sender<WorkerEvent>, event: WorkerEvent) {
 }
 
 impl Controls {
-    fn start(&self, device: &Device, slot: usize, job: Job, feedback: Feedback, message: &str) {
+    fn start(
+        &self,
+        device: &Device,
+        slot: usize,
+        job: Job,
+        feedback: Feedback,
+        message: &str,
+    ) -> bool {
         let mut working = self.working.borrow_mut();
         if working[slot].is_some() {
-            return;
+            return false;
         }
         let (cancel, stop) = oneshot::channel();
         let output = self.output.clone();
@@ -375,7 +405,7 @@ impl Controls {
                     self.message(device, slot, &error.to_string());
                 }
             }
-            return;
+            return false;
         }
         working[slot] = Some(Work {
             cancel: Some(cancel),
@@ -401,6 +431,7 @@ impl Controls {
                 _ => device.set_local_busy(true),
             }
         }
+        true
     }
 
     fn message(&self, device: &Device, slot: usize, text: &str) {
@@ -577,7 +608,16 @@ impl Controls {
                         }
                     }
                 }
-                REGISTRY => device.set_registry_busy(false),
+                REGISTRY => {
+                    device.set_registry_busy(false);
+                    if self.granting.take() {
+                        device.set_library_grant_busy(false);
+                        if let Err(error) = &result {
+                            device.set_library_grant_error(format!("授权失败：{error}").into());
+                            continue;
+                        }
+                    }
+                }
                 _ => device.set_local_busy(false),
             }
             match result {
@@ -651,33 +691,7 @@ impl Controls {
                         &format!("已安装 {id}，可在下方「已安装插件」中启用。"),
                     );
                 }
-                Ok(Output::Settings { id, settings }) => {
-                    let remaining = device
-                        .get_library_pending()
-                        .iter()
-                        .filter(|row| {
-                            if row.plugin != id {
-                                return true;
-                            }
-                            let provider_id = row.source.as_str();
-                            [&settings.approved_roots, &settings.rejected_roots]
-                                .iter()
-                                .all(|roots| {
-                                    roots.get(provider_id).is_none_or(|paths| {
-                                        !paths.iter().any(|path| {
-                                            path.eq_ignore_ascii_case(row.path.as_str())
-                                        })
-                                    })
-                                })
-                        })
-                        .collect::<Vec<_>>();
-                    sync_model(&device.get_library_pending(), remaining, |next| {
-                        device.set_library_pending(next)
-                    });
-                    if !device.get_registry_status().is_empty() {
-                        self.message(&device, REGISTRY, "");
-                    }
-                }
+                Ok(Output::Granted(outcomes)) => self.finish_grants(&device, outcomes),
                 Ok(Output::Uninstalled { id, local }) => {
                     self.loaded_local.set(true);
                     self.local_allow_rollback.set(None);
@@ -711,14 +725,38 @@ impl Controls {
         }
     }
 
-    fn change(&self, device: &Device, id: &str, edit: impl FnOnce(&mut Settings) + Send + 'static) {
-        self.start(
-            device,
-            REGISTRY,
-            Job::Settings(id.into(), Some(Box::new(edit))),
-            Feedback::Quiet,
-            "",
-        );
+    fn finish_grants(&self, device: &Device, outcomes: Vec<GrantResult>) {
+        let mut errors = Vec::new();
+        let mut any_saved = false;
+        for outcome in outcomes {
+            match outcome.result {
+                Ok(settings) => {
+                    any_saved = true;
+                    prune_pending(device, &outcome.id, &settings);
+                    if outcome.approves {
+                        self.rescan_requested.set(true);
+                    }
+                }
+                Err(error) => errors.push(format!("{}：{error}", outcome.id)),
+            }
+        }
+        if errors.is_empty() {
+            device.set_library_grant_open(false);
+            device.set_library_grant_error("".into());
+            device.set_library_grant_followup(false);
+        } else {
+            let prefix = if any_saved {
+                "部分授权失败"
+            } else {
+                "授权失败"
+            };
+            device.set_library_grant_error(format!("{prefix}：{}", errors.join("；")).into());
+        }
+    }
+
+    /// The window forwards successful directory grants to the game editor's scan queue.
+    pub(crate) fn take_rescan_request(&self) -> bool {
+        self.rescan_requested.take()
     }
 }
 
@@ -736,6 +774,8 @@ pub(crate) fn bind(window: &AppWindow, mock: bool) -> Rc<Controls> {
         was_connected: Default::default(),
         loaded_local: Default::default(),
         local_allow_rollback: Default::default(),
+        granting: Default::default(),
+        rescan_requested: Default::default(),
         output,
         incoming,
     });
@@ -819,13 +859,15 @@ pub(crate) fn bind(window: &AppWindow, mock: bool) -> Rc<Controls> {
                     let _ = signal.send(());
                 }
             }
-            ReleaseAction::Catalog => control.start(
-                &device,
-                REGISTRY,
-                Job::Catalog,
-                Feedback::Busy,
-                "正在下载并验签插件目录…",
-            ),
+            ReleaseAction::Catalog => {
+                control.start(
+                    &device,
+                    REGISTRY,
+                    Job::Catalog,
+                    Feedback::Busy,
+                    "正在下载并验签插件目录…",
+                );
+            }
             ReleaseAction::LibraryRefresh => {
                 control.start(
                     &device,
@@ -1000,58 +1042,189 @@ pub(crate) fn bind(window: &AppWindow, mock: bool) -> Rc<Controls> {
             device.set_page(Page::Automation);
         }
     });
-    let control = controls.clone();
+    bind_library_grant(window, &controls);
+    controls
+}
+
+/// Wires the in-app directory grant dialog: rows are toggled locally, then every decision is
+/// written in one batch and, when anything was approved, the scan reruns automatically.
+fn bind_library_grant(window: &AppWindow, controls: &Rc<Controls>) {
+    let device = window.global::<Device>();
     let view = window.as_weak();
-    device.on_library_path(move |id, source, path, approve| {
-        if source.is_empty() {
+    device.on_library_grant_choice(move |index, choice| {
+        let Some(window) = view.upgrade() else { return };
+        let device = window.global::<Device>();
+        if device.get_library_grant_busy() {
             return;
         }
-        let apply = {
-            let control = control.clone();
-            let id = id.clone();
-            let source = source.clone();
-            let path = path.clone();
-            move |window: &AppWindow| {
-                let device = window.global::<Device>();
-                if device
-                    .get_library_pending()
-                    .iter()
-                    .any(|row| row.plugin == id && row.source == source && row.path == path)
-                {
-                    let provider_id = source.to_string();
-                    control.change(&device, id.as_str(), move |settings| {
-                        for paths in [&mut settings.approved_roots, &mut settings.rejected_roots] {
-                            paths
-                                .entry(provider_id.clone())
-                                .or_default()
-                                .retain(|entry| !entry.eq_ignore_ascii_case(path.as_str()));
-                        }
-                        let choices = if approve {
-                            &mut settings.approved_roots
-                        } else {
-                            &mut settings.rejected_roots
-                        };
-                        choices
-                            .entry(provider_id)
-                            .or_default()
-                            .push(path.to_string());
-                    });
-                }
-            }
+        let rows = device.get_library_pending();
+        let Some(mut row) = usize::try_from(index).ok().and_then(|i| rows.row_data(i)) else {
+            return;
         };
-        if !approve {
-            if let Some(window) = view.upgrade() {
-                apply(&window);
+        if !(CHOICE_SKIP..=CHOICE_REJECT).contains(&choice) || row.choice == choice {
+            return;
+        }
+        row.choice = choice;
+        rows.set_row_data(index as usize, row);
+        update_grant_counts(&device);
+    });
+    let view = window.as_weak();
+    device.on_library_grant_all(move |approve| {
+        let Some(window) = view.upgrade() else { return };
+        let device = window.global::<Device>();
+        if device.get_library_grant_busy() {
+            return;
+        }
+        let rows = device.get_library_pending();
+        let target = if approve { CHOICE_APPROVE } else { CHOICE_SKIP };
+        for index in 0..rows.row_count() {
+            if let Some(mut row) = rows.row_data(index)
+                && row.choice != CHOICE_REJECT
+                && row.choice != target
+            {
+                row.choice = target;
+                rows.set_row_data(index, row);
             }
+        }
+        update_grant_counts(&device);
+    });
+    let view = window.as_weak();
+    device.on_library_grant_close(move || {
+        let Some(window) = view.upgrade() else { return };
+        let device = window.global::<Device>();
+        if device.get_library_grant_busy() {
+            return;
+        }
+        device.set_library_grant_open(false);
+        device.set_library_grant_followup(false);
+        device.set_library_grant_error("".into());
+    });
+    let control = controls.clone();
+    let view = window.as_weak();
+    device.on_library_grant_submit(move || {
+        let Some(window) = view.upgrade() else { return };
+        let device = window.global::<Device>();
+        if device.get_library_grant_busy() || !device.get_connected() {
+            return;
+        }
+        let grants = collect_grants(device.get_library_pending().iter());
+        if grants.is_empty() {
+            return;
+        }
+        device.set_library_grant_error("".into());
+        if control.start(&device, REGISTRY, Job::Grant(grants), Feedback::Quiet, "") {
+            control.granting.set(true);
+            device.set_library_grant_busy(true);
         } else {
-            confirm_deferred(
-                view.clone(),
-                format!("授权插件 {id} 读取此目录？\n\n{path}"),
-                apply,
-            );
+            device.set_library_grant_error("插件服务正忙，请稍后再试。".into());
         }
     });
-    controls
+}
+
+fn collect_grants(rows: impl Iterator<Item = LibraryPath>) -> Vec<PluginGrant> {
+    let mut grants: Vec<PluginGrant> = Vec::new();
+    for row in rows {
+        let approve = match row.choice {
+            CHOICE_APPROVE => true,
+            CHOICE_REJECT => false,
+            _ => continue,
+        };
+        if row.plugin.is_empty() || row.source.is_empty() || row.path.is_empty() {
+            continue;
+        }
+        let choice = (row.source.to_string(), row.path.to_string(), approve);
+        match grants
+            .iter_mut()
+            .find(|grant| grant.id == row.plugin.as_str())
+        {
+            Some(grant) => grant.choices.push(choice),
+            None => grants.push(PluginGrant {
+                id: row.plugin.to_string(),
+                choices: vec![choice],
+            }),
+        }
+    }
+    grants
+}
+
+/// Each plugin has its own settings revision and write. Preserve every result and continue
+/// processing other plugins even when one write fails.
+async fn save_grants(
+    grants: Vec<PluginGrant>,
+    mut save: impl AsyncFnMut(&PluginGrant) -> std::result::Result<Settings, IpcError>,
+) -> Vec<GrantResult> {
+    let mut outcomes = Vec::with_capacity(grants.len());
+    for grant in grants {
+        let result = save(&grant).await.map_err(|error| error.to_string());
+        outcomes.push(GrantResult {
+            id: grant.id,
+            approves: grant.choices.iter().any(|(_, _, approve)| *approve),
+            result,
+        });
+    }
+    outcomes
+}
+
+fn apply_root_choice(settings: &mut Settings, provider: &str, path: &str, approve: bool) {
+    for roots in [&mut settings.approved_roots, &mut settings.rejected_roots] {
+        roots
+            .entry(provider.to_owned())
+            .or_default()
+            .retain(|entry| !entry.eq_ignore_ascii_case(path));
+    }
+    let target = if approve {
+        &mut settings.approved_roots
+    } else {
+        &mut settings.rejected_roots
+    };
+    target
+        .entry(provider.to_owned())
+        .or_default()
+        .push(path.to_owned());
+}
+
+fn update_grant_counts(device: &Device) {
+    let (mut approved, mut rejected) = (0, 0);
+    for row in device.get_library_pending().iter() {
+        match row.choice {
+            CHOICE_APPROVE => approved += 1,
+            CHOICE_REJECT => rejected += 1,
+            _ => {}
+        }
+    }
+    device.set_library_grant_approved(approved);
+    device.set_library_grant_rejected(rejected);
+    if device.get_library_pending().row_count() == 0 {
+        device.set_library_grant_open(false);
+        device.set_library_grant_followup(false);
+    }
+}
+
+/// Drops pending rows that the saved settings now approve or reject.
+fn prune_pending(device: &Device, id: &str, settings: &Settings) {
+    let remaining = device
+        .get_library_pending()
+        .iter()
+        .filter(|row| {
+            if row.plugin != id {
+                return true;
+            }
+            let provider_id = row.source.as_str();
+            [&settings.approved_roots, &settings.rejected_roots]
+                .iter()
+                .all(|roots| {
+                    roots.get(provider_id).is_none_or(|paths| {
+                        !paths
+                            .iter()
+                            .any(|path| path.eq_ignore_ascii_case(row.path.as_str()))
+                    })
+                })
+        })
+        .collect::<Vec<_>>();
+    sync_model(&device.get_library_pending(), remaining, |next| {
+        device.set_library_pending(next)
+    });
+    update_grant_counts(device);
 }
 
 fn unix_secs() -> u64 {
@@ -1113,6 +1286,7 @@ fn clear_scan_feedback(device: &Device, id: &str) {
     sync_model(&device.get_library_pending(), remaining, |next| {
         device.set_library_pending(next)
     });
+    update_grant_counts(device);
     if had_pending && device.get_library_pending().row_count() == 0 {
         device.set_library_scan_status("".into());
         device.set_library_errors(model(Vec::new()));
@@ -1388,6 +1562,11 @@ pub(crate) fn show_scan_details(device: &Device, report: &ScanResult) {
     sync_model(&device.get_library_errors(), errors, |next| {
         device.set_library_errors(next)
     });
+    let previous = device.get_library_pending().iter().collect::<Vec<_>>();
+    let same = |a: &LibraryPath, plugin: &str, source: &str, path: &str| {
+        a.plugin == plugin && a.source == source && a.path.eq_ignore_ascii_case(path)
+    };
+    let mut fresh = false;
     let pending = report
         .pending_paths
         .iter()
@@ -1397,17 +1576,44 @@ pub(crate) fn show_scan_details(device: &Device, report: &ScanResult) {
             } else {
                 item.provider_label.as_str()
             };
+            let earlier = previous
+                .iter()
+                .find(|row| same(row, &item.plugin_id, &item.provider_id, &item.path));
+            fresh |= earlier.is_none();
             LibraryPath {
                 plugin: item.plugin_id.as_str().into(),
                 source: item.provider_id.as_str().into(),
-                label: format!("{} · {}", item.plugin_id, provider).into(),
+                label: plugin_display_name(device, &item.plugin_id).into(),
+                provider: provider.into(),
                 path: item.path.as_str().into(),
+                // Keep the user's earlier pick for rows they already saw; new rows start selected.
+                choice: earlier.map_or(CHOICE_APPROVE, |row| row.choice),
             }
         })
         .collect::<Vec<_>>();
+    let any = !pending.is_empty();
     sync_model(&device.get_library_pending(), pending, |next| {
         device.set_library_pending(next)
     });
+    update_grant_counts(device);
+    if any && fresh {
+        if !device.get_library_grant_open() {
+            device.set_library_grant_error("".into());
+        }
+        device.set_library_grant_open(true);
+    } else if !device.get_library_grant_open() {
+        device.set_library_grant_followup(false);
+    }
+}
+
+fn plugin_display_name(device: &Device, id: &str) -> String {
+    device
+        .get_installed_plugins()
+        .iter()
+        .find(|row| row.id.as_str() == id && !row.name.is_empty())
+        .map(|row| row.name.to_string())
+        .or_else(|| registry_plugin_name(device, id))
+        .unwrap_or_else(|| id.to_owned())
 }
 
 fn confirm(window: &AppWindow, message: &str) -> bool {
@@ -1511,6 +1717,8 @@ mod tests {
             was_connected: Default::default(),
             loaded_local: Default::default(),
             local_allow_rollback: Default::default(),
+            granting: Default::default(),
+            rescan_requested: Default::default(),
             output,
             incoming,
         })
@@ -1688,5 +1896,228 @@ mod tests {
         assert_eq!(local.name, "local-finder");
         assert!(local.has_action);
         assert_eq!(local.action_label, "前往游戏调度");
+    }
+
+    fn pending(
+        plugin: &str,
+        provider: &str,
+        path: &str,
+    ) -> legion_common::plugin_discovery::PendingPath {
+        legion_common::plugin_discovery::PendingPath {
+            plugin_id: plugin.into(),
+            provider_id: provider.into(),
+            provider_label: provider.to_uppercase(),
+            path: path.into(),
+        }
+    }
+
+    #[test]
+    fn scan_opens_grant_dialog_once_for_new_directories_and_keeps_choices() {
+        i_slint_backend_testing::init_no_event_loop();
+        let window = AppWindow::new().unwrap();
+        let device = window.global::<Device>();
+        let report = ScanResult {
+            pending_paths: vec![
+                pending("scanner", "steam", r"C:\Steam"),
+                pending("scanner", "epic", r"D:\Epic\Game"),
+            ],
+            ..Default::default()
+        };
+        show_scan_details(&device, &report);
+        assert!(device.get_library_grant_open());
+        assert_eq!(device.get_library_grant_approved(), 2);
+        let row = device.get_library_pending().row_data(0).unwrap();
+        assert_eq!(row.provider, "STEAM");
+        assert_eq!(row.label, "scanner");
+
+        // The user unticks one row and closes the dialog: the same scan result must not
+        // pop the dialog again, and the earlier choice survives.
+        let rows = device.get_library_pending();
+        let mut first = rows.row_data(0).unwrap();
+        first.choice = CHOICE_SKIP;
+        rows.set_row_data(0, first);
+        device.set_library_grant_open(false);
+        show_scan_details(&device, &report);
+        assert!(!device.get_library_grant_open());
+        assert_eq!(
+            device.get_library_pending().row_data(0).unwrap().choice,
+            CHOICE_SKIP
+        );
+        assert_eq!(device.get_library_grant_approved(), 1);
+
+        // A nested directory found after granting reopens it.
+        let mut next = report.clone();
+        next.pending_paths
+            .push(pending("scanner", "steam", r"E:\SteamLibrary"));
+        show_scan_details(&device, &next);
+        assert!(device.get_library_grant_open());
+    }
+
+    #[test]
+    fn grants_batch_per_plugin_and_skip_undecided_rows() {
+        let row = |plugin: &str, source: &str, path: &str, choice| LibraryPath {
+            plugin: plugin.into(),
+            source: source.into(),
+            label: plugin.into(),
+            provider: source.into(),
+            path: path.into(),
+            choice,
+        };
+        let grants = collect_grants(
+            [
+                row("a", "steam", r"C:\Steam", CHOICE_APPROVE),
+                row("b", "gog", r"D:\GOG", CHOICE_REJECT),
+                row("a", "steam", r"E:\Lib", CHOICE_SKIP),
+                row("a", "epic", r"F:\Epic", CHOICE_APPROVE),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(
+            grants,
+            vec![
+                PluginGrant {
+                    id: "a".into(),
+                    choices: vec![
+                        ("steam".into(), r"C:\Steam".into(), true),
+                        ("epic".into(), r"F:\Epic".into(), true),
+                    ],
+                },
+                PluginGrant {
+                    id: "b".into(),
+                    choices: vec![("gog".into(), r"D:\GOG".into(), false)],
+                },
+            ]
+        );
+
+        let mut settings = Settings::default();
+        settings
+            .rejected_roots
+            .insert("steam".into(), vec![r"c:\steam".into()]);
+        apply_root_choice(&mut settings, "steam", r"C:\Steam", true);
+        assert_eq!(
+            settings.approved_roots["steam"],
+            vec![r"C:\Steam".to_string()]
+        );
+        assert!(settings.rejected_roots["steam"].is_empty());
+    }
+
+    #[test]
+    fn grants_keep_each_plugins_result_when_another_plugin_fails() {
+        i_slint_backend_testing::init_no_event_loop();
+        let window = AppWindow::new().unwrap();
+        let device = window.global::<Device>();
+        let controls = test_controls();
+        let path = r"D:\Games";
+        let report = ScanResult {
+            pending_paths: vec![
+                pending("first-finder", "library", path),
+                pending("other-finder", "library", path),
+                pending("last-finder", "library", path),
+            ],
+            ..Default::default()
+        };
+        show_scan_details(&device, &report);
+        let rows = device.get_library_pending();
+        let mut last = rows.row_data(2).unwrap();
+        last.choice = CHOICE_REJECT;
+        rows.set_row_data(2, last);
+        update_grant_counts(&device);
+
+        let mut attempted = Vec::new();
+        let outcomes = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(save_grants(collect_grants(rows.iter()), async |grant| {
+                attempted.push(grant.id.clone());
+                if grant.id == "other-finder" {
+                    return Err(IpcError::Api(legion_app::ApiError::PluginSettingsChanged));
+                }
+                let mut settings = Settings::default();
+                for (provider, path, approval) in &grant.choices {
+                    apply_root_choice(&mut settings, provider, path, *approval);
+                }
+                Ok(settings)
+            }));
+        assert_eq!(attempted, ["first-finder", "other-finder", "last-finder"]);
+
+        controls.granting.set(true);
+        device.set_library_grant_busy(true);
+        let _ = controls.output.send(WorkerEvent::Finished(
+            REGISTRY,
+            Box::new(Ok(Output::Granted(outcomes))),
+        ));
+        controls.drain(&window);
+
+        assert!(!device.get_library_grant_busy());
+        assert!(device.get_library_grant_open());
+        assert_eq!(device.get_library_pending(), rows);
+        assert_eq!(rows.row_count(), 1);
+        let failed = rows.row_data(0).unwrap();
+        assert_eq!(failed.plugin, "other-finder");
+        assert_eq!(failed.choice, CHOICE_APPROVE);
+        assert_eq!(device.get_library_grant_approved(), 1);
+        assert_eq!(device.get_library_grant_rejected(), 0);
+        assert!(device.get_library_grant_error().contains("other-finder"));
+        assert!(controls.take_rescan_request());
+        assert!(!controls.take_rescan_request());
+
+        // A follow-up scan may discover new directories while the failed grant is still open.
+        // Keep the failed choice and its error available for retry.
+        show_scan_details(
+            &device,
+            &ScanResult {
+                pending_paths: vec![
+                    pending("other-finder", "library", path),
+                    pending("first-finder", "library", r"E:\NewLibrary"),
+                ],
+                ..Default::default()
+            },
+        );
+        assert_eq!(rows.row_data(0).unwrap(), failed);
+        assert_eq!(rows.row_count(), 2);
+        assert!(device.get_library_grant_error().contains("other-finder"));
+    }
+
+    #[test]
+    fn failed_approvals_and_successful_rejections_do_not_request_a_rescan() {
+        i_slint_backend_testing::init_no_event_loop();
+        let window = AppWindow::new().unwrap();
+        let device = window.global::<Device>();
+        let controls = test_controls();
+        let path = r"D:\Games";
+        show_scan_details(
+            &device,
+            &ScanResult {
+                pending_paths: vec![
+                    pending("approved-finder", "library", path),
+                    pending("rejected-finder", "library", path),
+                ],
+                ..Default::default()
+            },
+        );
+        let mut settings = Settings::default();
+        apply_root_choice(&mut settings, "library", path, false);
+        controls.finish_grants(
+            &device,
+            vec![
+                GrantResult {
+                    id: "approved-finder".into(),
+                    approves: true,
+                    result: Err("save failed".into()),
+                },
+                GrantResult {
+                    id: "rejected-finder".into(),
+                    approves: false,
+                    result: Ok(settings),
+                },
+            ],
+        );
+        assert!(!controls.take_rescan_request());
+        assert_eq!(device.get_library_pending().row_count(), 1);
+        assert_eq!(
+            device.get_library_pending().row_data(0).unwrap().plugin,
+            "approved-finder"
+        );
+        assert!(device.get_library_grant_error().contains("save failed"));
     }
 }

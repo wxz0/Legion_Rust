@@ -1,0 +1,227 @@
+import { ScrollView } from "std-widgets.slint";
+import { Device } from "../model.slint";
+import { Theme } from "../theme/tokens.slint";
+import { Action, Badge, Detail, Heading, Panel } from "controls.slint";
+
+component GrantCheck inherits Rectangle {
+    in property <bool> checked;
+    in property <bool> enabled: true;
+    in property <string> label;
+    callback toggled(bool);
+    width: 20px; height: 20px;
+    border-radius: 4px;
+    border-width: focus.has-focus ? 2px : 1px;
+    border-color: root.checked || focus.has-focus ? Theme.accent : Theme.switch-border;
+    background: root.checked ? Theme.accent : touch.has-hover && root.enabled ? Theme.hover : Theme.card;
+    animate background { duration: 100ms; easing: ease-out; }
+    opacity: root.enabled ? 1 : 0.5;
+    accessible-role: checkbox;
+    accessible-label: root.label;
+    accessible-checked: root.checked;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if (root.enabled) { root.toggled(!root.checked); } }
+    forward-focus: focus;
+    if root.checked: Text {
+        text: "\u{E73E}"; font-family: "Segoe Fluent Icons"; font-size: 12px;
+        color: Theme.switch-thumb-on;
+        horizontal-alignment: center; vertical-alignment: center;
+    }
+    focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (event.text == " " || event.text == Key.Return) {
+                root.toggled(!root.checked);
+                return accept;
+            }
+            return reject;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled; mouse-cursor: pointer;
+        clicked => { focus.focus(); root.toggled(!root.checked); }
+    }
+}
+
+component GrantRow inherits Rectangle {
+    in property <int> index;
+    in property <string> provider;
+    in property <string> plugin;
+    in property <string> path;
+    in property <int> choice;
+    property <bool> rejected: root.choice == 2;
+    property <bool> busy: Device.library-grant-busy;
+    border-radius: Theme.control-radius;
+    border-width: 1px;
+    border-color: root.choice == 1 ? Theme.accent : Theme.border;
+    background: root.choice == 1 ? Theme.selected : Theme.window;
+    animate background, border-color { duration: 110ms; easing: ease-out; }
+    HorizontalLayout {
+        padding-left: 12px; padding-right: 8px; padding-top: 9px; padding-bottom: 9px;
+        spacing: 11px;
+        VerticalLayout {
+            alignment: center;
+            GrantCheck {
+                label: "授权 " + root.path;
+                checked: root.choice == 1;
+                enabled: !root.rejected && !root.busy;
+                toggled(value) => { Device.library-grant-choice(root.index, value ? 1 : 0); }
+            }
+        }
+        VerticalLayout {
+            spacing: 4px; horizontal-stretch: 1; alignment: center;
+            HorizontalLayout {
+                spacing: 6px; alignment: start;
+                Badge { label: root.provider; tint: root.rejected ? Theme.muted : Theme.accent; }
+                if root.plugin != "": Detail {
+                    text: root.plugin; font-size: Theme.font-caption; vertical-alignment: center;
+                }
+            }
+            Text {
+                text: root.path;
+                color: root.rejected ? Theme.muted : Theme.primary;
+                font-size: Theme.font-detail;
+                wrap: char-wrap;
+                opacity: root.rejected ? 0.7 : 1;
+            }
+            if root.rejected: Detail {
+                text: "将不再询问此目录";
+                font-size: Theme.font-caption;
+                color: Theme.warning;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            Action {
+                label: root.rejected ? "撤销" : "不再询问";
+                flat: true;
+                enabled: !root.busy;
+                activated => { Device.library-grant-choice(root.index, root.rejected ? 1 : 2); }
+            }
+        }
+    }
+}
+
+export component LibraryGrantDialog inherits Rectangle {
+    background: #00000070;
+    property <int> total: Device.library-pending.length;
+    property <int> undecided: root.total - Device.library-grant-approved - Device.library-grant-rejected;
+    property <bool> can-submit: !Device.library-grant-busy
+        && (Device.library-grant-approved > 0 || Device.library-grant-rejected > 0);
+    init => { dialog-focus.focus(); }
+
+    TouchArea {
+        clicked => {
+            if (!Device.library-grant-busy) { Device.library-grant-close(); }
+        }
+    }
+
+    dialog-focus := FocusScope {
+        focus-on-tab-navigation: false;
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                if (!Device.library-grant-busy) { Device.library-grant-close(); }
+                return accept;
+            }
+            if (event.text == Key.Return && root.can-submit) {
+                Device.library-grant-submit();
+                return accept;
+            }
+            return reject;
+        }
+
+        Panel {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: min(parent.width - 56px, 560px);
+            height: min(content.preferred-height, parent.height - 56px, 600px);
+            TouchArea {}
+            content := VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+                HorizontalLayout {
+                    spacing: 12px;
+                    Rectangle {
+                        width: 38px; height: 38px; border-radius: 19px;
+                        background: Theme.selected;
+                        Text {
+                            text: "\u{E8B7}"; font-family: "Segoe Fluent Icons"; font-size: 18px;
+                            color: Theme.accent;
+                            horizontal-alignment: center; vertical-alignment: center;
+                        }
+                    }
+                    VerticalLayout {
+                        spacing: 4px; horizontal-stretch: 1;
+                        Heading {
+                            text: Device.library-grant-followup
+                                ? "又发现 " + root.total + " 个游戏库目录"
+                                : "授权扫描 " + root.total + " 个游戏库目录";
+                            wrap: word-wrap;
+                        }
+                        Detail {
+                            text: Device.library-grant-followup
+                                ? "这些目录是在刚授权的目录中找到的。授权后会自动继续扫描。"
+                                : "扫描插件需要只读访问以下目录，用来识别已安装的游戏。授权后会自动扫描并保存。";
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 4px;
+                    Detail {
+                        text: "已选 " + Device.library-grant-approved + " / " + root.total
+                            + (Device.library-grant-rejected > 0 ? "  ·  不再询问 " + Device.library-grant-rejected : "");
+                        vertical-alignment: center; horizontal-stretch: 1;
+                    }
+                    Action {
+                        label: "全选"; flat: true;
+                        enabled: !Device.library-grant-busy && root.undecided > 0;
+                        activated => { Device.library-grant-all(true); }
+                    }
+                    Action {
+                        label: "全不选"; flat: true;
+                        enabled: !Device.library-grant-busy && Device.library-grant-approved > 0;
+                        activated => { Device.library-grant-all(false); }
+                    }
+                }
+                ScrollView {
+                    horizontal-scrollbar-policy: always-off;
+                    preferred-height: min(rows.preferred-height, 330px);
+                    max-height: 330px;
+                    vertical-stretch: 1;
+                    rows := VerticalLayout {
+                        spacing: 6px; padding-right: 8px;
+                        for row[i] in Device.library-pending: GrantRow {
+                            index: i;
+                            provider: row.provider;
+                            plugin: row.label;
+                            path: row.path;
+                            choice: row.choice;
+                        }
+                    }
+                }
+                if Device.library-grant-error != "": Detail {
+                    text: Device.library-grant-error; color: Theme.warning; wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    Detail {
+                        text: "仅读取游戏清单与安装目录，不会修改任何文件。";
+                        font-size: Theme.font-caption;
+                        vertical-alignment: center; horizontal-stretch: 1;
+                    }
+                    Action {
+                        label: "稍后"; enabled: !Device.library-grant-busy;
+                        activated => { Device.library-grant-close(); }
+                    }
+                    Action {
+                        label: Device.library-grant-busy ? "正在授权…"
+                            : Device.library-grant-approved > 0 ? "授权并扫描 (" + Device.library-grant-approved + ")"
+                            : "保存选择";
+                        primary: true;
+                        enabled: root.can-submit;
+                        activated => { Device.library-grant-submit(); }
+                    }
+                }
+            }
+        }
+    }
+}

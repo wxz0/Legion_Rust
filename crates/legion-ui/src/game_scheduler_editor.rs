@@ -281,6 +281,7 @@ pub(crate) struct Editor {
     attempted: Option<u32>,
     stale: bool,
     visible: bool,
+    rescan_in_flight: bool,
     power: Rc<VecModel<GamePowerRow>>,
     fan_points: Rc<VecModel<GameFanPoint>>,
 }
@@ -299,6 +300,14 @@ impl Editor {
             draft: Box::new(self.draft.clone()),
             clear_ignored,
         })
+    }
+
+    pub(crate) fn queue_discovery(&mut self, device: &Device) {
+        if !device.get_library_rescan_pending() && (self.stale || self.base.is_none()) {
+            // Reconcile against the latest saved configuration without discarding the draft.
+            self.attempted = None;
+        }
+        device.set_library_rescan_pending(true);
     }
 
     fn accept(&mut self, value: Versioned) {
@@ -350,7 +359,7 @@ impl Editor {
         self.visible = visible;
         let Some(live) = snapshot
             .and_then(status)
-            .filter(|_| visible && device.get_connected())
+            .filter(|_| (visible || device.get_library_rescan_pending()) && device.get_connected())
         else {
             return false;
         };
@@ -372,6 +381,7 @@ impl Editor {
         custom: Option<&CustomPower>,
         result: Result<Response, IpcError>,
     ) -> Option<Box<Snapshot>> {
+        let rescan = std::mem::take(&mut self.rescan_in_flight);
         device.set_game_busy(false);
         device.set_game_scanning(false);
         let mut snapshot = None;
@@ -416,6 +426,9 @@ impl Editor {
                 cleared_ignored,
                 current,
             }) => {
+                if rescan && !device.get_library_grant_open() {
+                    device.set_library_grant_followup(true);
+                }
                 crate::release_controls::show_scan_details(device, &report);
                 device.set_library_scan_status("".into());
                 if cleared_ignored {
@@ -461,7 +474,13 @@ impl Editor {
                 message(device, notice, false);
             }
             Err(error @ IpcError::Api(ApiError::AutomationChanged)) => {
-                self.show_sync_result(device, Err(error))
+                self.show_sync_result(device, Err(error));
+                if rescan {
+                    // The revision changed while scanning. Keep the request until a fresh
+                    // configuration can be reconciled or the user resolves the conflict.
+                    self.attempted = None;
+                    device.set_library_rescan_pending(true);
+                }
             }
             Err(error) => message(device, &crate::window::command_error(error), true),
         }
@@ -1001,19 +1020,33 @@ fn message(device: &Device, text: &str, error: bool) {
     device.set_game_message(text.into());
 }
 
-fn submit(device: &Device, send: &impl Fn(Request) -> bool, request: Request) -> bool {
-    if device.get_game_busy() || !device.get_connected() || !device.get_game_live().supported {
-        return false;
-    }
-    let scanning = matches!(request, Request::Discover { .. });
-    if send(request) {
-        message(device, "", false);
-        device.set_game_busy(true);
-        device.set_game_scanning(scanning);
-        true
-    } else {
-        message(device, "Agent 请求队列繁忙，请稍后重试。", true);
-        false
+impl Editor {
+    fn submit(
+        &mut self,
+        device: &Device,
+        send: &impl Fn(Request) -> bool,
+        request: Request,
+        report_busy: bool,
+    ) -> bool {
+        if device.get_game_busy() || !device.get_connected() || !device.get_game_live().supported {
+            return false;
+        }
+        let scanning = matches!(request, Request::Discover { .. });
+        if send(request) {
+            message(device, "", false);
+            device.set_game_busy(true);
+            device.set_game_scanning(scanning);
+            if scanning && device.get_library_rescan_pending() {
+                self.rescan_in_flight = true;
+                device.set_library_rescan_pending(false);
+            }
+            true
+        } else {
+            if report_busy {
+                message(device, "Agent 请求队列繁忙，请稍后重试。", true);
+            }
+            false
+        }
     }
 }
 
@@ -1023,12 +1056,22 @@ pub(crate) fn refresh(
     active: bool,
     send: impl Fn(Request) -> bool,
 ) {
-    if state
-        .game_editor
-        .needs_read(active, state.latest.as_ref(), device)
-        && !submit(device, &send, Request::Read)
+    let editor = &mut state.game_editor;
+    let pending = device.get_library_rescan_pending();
+    if editor.needs_read(active, state.latest.as_ref(), device) {
+        if !editor.submit(device, &send, Request::Read, !pending) {
+            editor.attempted = None;
+        }
+        return;
+    }
+    if pending
+        && !device.get_library_grant_busy()
+        && !device.get_game_busy()
+        && device.get_connected()
+        && device.get_game_live().supported
+        && let Some(request) = editor.discovery_request(false)
     {
-        state.game_editor.attempted = None;
+        editor.submit(device, &send, request, false);
     }
 }
 
@@ -1112,7 +1155,7 @@ pub(crate) fn bind(
             }
             _ => return,
         };
-        submit(&device, &send, request);
+        editor.submit(&device, &send, request, true);
     });
 
     // All edit callbacks share the same guard and re-project the typed draft.

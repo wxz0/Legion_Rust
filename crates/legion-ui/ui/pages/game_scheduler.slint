@@ -248,20 +248,26 @@ component DiscoveryHostFeedback inherits Rectangle {
     VerticalLayout {
         padding: 12px; spacing: 8px;
         if Device.library-scan-status != "": Detail { text: Device.library-scan-status; wrap: word-wrap; }
-        for row in Device.library-pending: VerticalLayout {
-            spacing: 3px;
-            Detail { text: row.label; }
-            Detail { text: row.path; wrap: char-wrap; }
-            HorizontalLayout {
-                alignment: start; spacing: 8px;
-                Action {
-                    label: "授权此目录"; enabled: Device.connected && !Device.registry-busy;
-                    activated => { Device.library-path(row.plugin, row.source, row.path, true); }
-                }
-                Action {
-                    label: "拒绝"; enabled: Device.connected && !Device.registry-busy;
-                    activated => { Device.library-path(row.plugin, row.source, row.path, false); }
-                }
+        if Device.library-rescan-pending: Detail {
+            text: Device.game-stale
+                ? "目录授权已保存，配置同步后将自动扫描。"
+                : "目录授权已保存，等待自动扫描。";
+            wrap: word-wrap;
+        }
+        if Device.library-pending.length > 0: HorizontalLayout {
+            spacing: 10px;
+            Text {
+                text: "\u{E8B7}"; font-family: "Segoe Fluent Icons"; font-size: 16px;
+                color: Theme.accent; vertical-alignment: center;
+            }
+            Detail {
+                text: Device.library-pending.length + " 个游戏库目录等待授权，授权后会自动扫描。";
+                color: Theme.primary; vertical-alignment: center; horizontal-stretch: 1;
+            }
+            Action {
+                label: "查看并授权"; primary: true;
+                enabled: Device.connected && !Device.library-grant-busy;
+                activated => { Device.library-grant-open = true; }
             }
         }
         for error in Device.library-errors: Detail { text: error; color: Theme.warning; wrap: word-wrap; }
@@ -292,7 +298,7 @@ component ProfilesCard inherits Panel {
                 activated => { Device.game-action(GameAction.discover-restore); }
             }
         }
-        if Device.library-scan-status != "" || Device.library-pending.length > 0 || Device.library-errors.length > 0: DiscoveryHostFeedback {}
+        if Device.library-scan-status != "" || Device.library-rescan-pending || Device.library-pending.length > 0 || Device.library-errors.length > 0: DiscoveryHostFeedback {}
         if Device.slot-game-discovery-sections.length > 0: PluginSlotHost {
             sections: Device.slot-game-discovery-sections;
             collapsible: true;
