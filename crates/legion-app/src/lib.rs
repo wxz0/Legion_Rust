@@ -173,6 +173,15 @@ impl Client {
         legion_ipc::subscribe_with_gpu(&self.endpoint, self.next_id(), poll_gpu).await
     }
 
+    pub async fn subscribe_with_options(
+        &self,
+        poll_gpu: bool,
+        gpu_processes: bool,
+    ) -> Result<(Snapshot, Subscription), IpcError> {
+        legion_ipc::subscribe_with_options(&self.endpoint, self.next_id(), poll_gpu, gpu_processes)
+            .await
+    }
+
     pub async fn game_scheduler_config(&self) -> Result<GameSchedulerConfig, IpcError> {
         match legion_ipc::request_outcome(
             &self.endpoint,

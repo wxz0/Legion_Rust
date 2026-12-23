@@ -21,10 +21,17 @@ const TEXT_FLAGS: u32 = DT_NOPREFIX | DT_SINGLELINE;
 
 #[derive(Default)]
 pub(super) struct Renderer {
-    buffers: Option<(Buffer, Buffer, SIZE)>,
+    buffers: Option<Surfaces>,
     fonts: Option<Fonts>,
     width: i32,
     layout: Option<OverlayLayout>,
+}
+
+struct Surfaces {
+    output: Buffer,
+    mask: Buffer,
+    size: SIZE,
+    mask_height: i32,
 }
 
 #[derive(Clone, Copy)]
@@ -61,24 +68,26 @@ impl Renderer {
         };
         self.width = width;
 
-        if self
-            .buffers
-            .as_ref()
-            .is_none_or(|(_, _, old)| (old.cx, old.cy) != (size.cx, size.cy))
-        {
-            let surface = Buffer::new(size.cx, size.cy).ok_or_else(io::Error::last_os_error)?;
-            let scratch = Buffer::new(size.cx, size.cy).ok_or_else(io::Error::last_os_error)?;
-            self.buffers = Some((surface, scratch, size));
+        let mask_height = runs.row_height.min(size.cy);
+        if self.buffers.as_ref().is_none_or(|old| {
+            (old.size.cx, old.size.cy, old.mask_height) != (size.cx, size.cy, mask_height)
+        }) {
+            self.buffers = Some(Surfaces {
+                output: Buffer::new(size.cx, size.cy).ok_or_else(io::Error::last_os_error)?,
+                mask: Buffer::new(size.cx, mask_height).ok_or_else(io::Error::last_os_error)?,
+                size,
+                mask_height,
+            });
         }
-        let (surface, scratch, _) = self.buffers.as_mut().expect("surfaces allocated");
+        let buffers = self.buffers.as_mut().expect("surfaces allocated");
         background(
-            surface.pixels_mut(),
+            buffers.output.pixels_mut(),
             size,
             config.opacity_percent,
             dpi,
             unlocked,
         );
-        runs.paint(scratch, surface, fonts, size);
+        runs.paint(&mut buffers.mask, &mut buffers.output, fonts, size);
 
         let position = origin(config, work, size, dpi);
         let source = POINT::default();
@@ -94,7 +103,7 @@ impl Renderer {
                 null_mut(),
                 &position,
                 &size,
-                surface.dc,
+                buffers.output.dc,
                 &source,
                 0,
                 &blend,
@@ -219,6 +228,7 @@ struct TextLayout {
     width: i32,
     height: i32,
     padding: i32,
+    row_height: i32,
 }
 
 impl TextLayout {
@@ -282,43 +292,75 @@ impl TextLayout {
             width: width + padding,
             height: y + scaled(7, dpi),
             padding,
+            row_height,
         })
     }
 
+    fn align_right(&mut self, width: i32) {
+        for run in &mut self.runs {
+            if run.align_right {
+                run.place((width - self.padding - run.rect.right).max(0), 0);
+            }
+        }
+    }
+
     fn paint(mut self, scratch: &mut Buffer, surface: &mut Buffer, fonts: &Fonts, size: SIZE) {
-        scratch.pixels_mut().fill(0);
+        self.align_right(size.cx);
         unsafe {
             SetBkMode(scratch.dc, TRANSPARENT as i32);
             SetTextColor(scratch.dc, 0x00ff_ffff);
         }
-        for run in &mut self.runs {
-            if run.align_right {
-                run.place((size.cx - self.padding - run.rect.right).max(0), 0);
+        // Runs on a line share a mask so clipping and any glyph overlap match the full surface.
+        for row in self
+            .runs
+            .chunk_by(|left, right| left.rect.top == right.rect.top)
+        {
+            let top = row[0].rect.top;
+            if top >= size.cy {
+                break;
             }
-            let previous = fonts.select(scratch.dc, run.color);
-            unsafe {
-                DrawTextW(
-                    scratch.dc,
-                    run.text.as_ptr(),
-                    run.text.len() as i32,
-                    &mut run.rect,
-                    TEXT_FLAGS,
-                );
-                SelectObject(scratch.dc, previous);
-            }
+            paint_mask(row, top, scratch, surface, fonts, size);
         }
-        unsafe { GdiFlush() };
-        let mask = scratch.pixels_mut();
-        let pixels = surface.pixels_mut();
-        for run in self.runs {
-            for y in run.rect.top.max(0)..run.rect.bottom.min(size.cy) {
-                let row = y * size.cx;
-                for x in run.rect.left.max(0)..run.rect.right.min(size.cx) {
-                    let index = (row + x) as usize;
-                    let coverage = ((mask[index] >> 8) & 255) as u8;
-                    if coverage != 0 {
-                        pixels[index] = source_over(pixels[index], run.color, coverage);
-                    }
+    }
+}
+
+fn paint_mask(
+    runs: &[Run],
+    top: i32,
+    scratch: &mut Buffer,
+    surface: &mut Buffer,
+    fonts: &Fonts,
+    size: SIZE,
+) {
+    scratch.pixels_mut().fill(0);
+    for run in runs {
+        let mut rect = run.rect;
+        rect.top -= top;
+        rect.bottom -= top;
+        let previous = fonts.select(scratch.dc, run.color);
+        unsafe {
+            DrawTextW(
+                scratch.dc,
+                run.text.as_ptr(),
+                run.text.len() as i32,
+                &mut rect,
+                TEXT_FLAGS,
+            );
+            SelectObject(scratch.dc, previous);
+        }
+    }
+    unsafe { GdiFlush() };
+    let mask = scratch.pixels_mut();
+    let pixels = surface.pixels_mut();
+    for run in runs {
+        for y in run.rect.top.max(0)..run.rect.bottom.min(size.cy) {
+            let mask_row = (y - top) * size.cx;
+            let output_row = y * size.cx;
+            for x in run.rect.left.max(0)..run.rect.right.min(size.cx) {
+                let coverage = ((mask[(mask_row + x) as usize] >> 8) & 255) as u8;
+                if coverage != 0 {
+                    let pixel = &mut pixels[(output_row + x) as usize];
+                    *pixel = source_over(*pixel, run.color, coverage);
                 }
             }
         }
@@ -358,4 +400,74 @@ pub(super) fn source_over(destination: u32, color: u32, alpha: u8) -> u32 {
     };
     let out_a = alpha + ((destination >> 24) * remaining + 127) / 255;
     (out_a << 24) | (channel(16) << 16) | (channel(8) << 8) | channel(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn row_mask_matches_full_surface_pixels_at_each_layout_and_dpi() {
+        let groups = [
+            Group {
+                label: "FPS",
+                values: vec!["144".into()],
+            },
+            Group {
+                label: "GPU",
+                values: vec!["98%".into(), "67°C".into(), "112W".into()],
+            },
+            Group {
+                label: "CPU",
+                values: vec!["5.02GHz".into(), "--".into()],
+            },
+        ];
+        for dpi in [96, 144, 192] {
+            let fonts = Fonts::new((dpi, OverlayFontSize::Medium)).unwrap();
+            for mode in [OverlayLayout::Horizontal, OverlayLayout::Vertical] {
+                for clipped in [false, true] {
+                    let mut reference = TextLayout::measure(&fonts, &groups, mode, dpi).unwrap();
+                    let size = if clipped {
+                        SIZE {
+                            cx: reference.width / 2,
+                            cy: reference.height - reference.row_height / 2,
+                        }
+                    } else {
+                        SIZE {
+                            cx: reference.width + scaled(12, dpi),
+                            cy: reference.height,
+                        }
+                    };
+                    let mut expected = Buffer::new(size.cx, size.cy).unwrap();
+                    let mut actual = Buffer::new(size.cx, size.cy).unwrap();
+                    background(expected.pixels_mut(), size, 75, dpi, clipped);
+                    background(actual.pixels_mut(), size, 75, dpi, clipped);
+
+                    let mut full_mask = Buffer::new(size.cx, size.cy).unwrap();
+                    unsafe {
+                        SetBkMode(full_mask.dc, TRANSPARENT as i32);
+                        SetTextColor(full_mask.dc, 0x00ff_ffff);
+                    }
+                    reference.align_right(size.cx);
+                    paint_mask(
+                        &reference.runs,
+                        0,
+                        &mut full_mask,
+                        &mut expected,
+                        &fonts,
+                        size,
+                    );
+
+                    let rows = TextLayout::measure(&fonts, &groups, mode, dpi).unwrap();
+                    let mut row_mask = Buffer::new(size.cx, rows.row_height.min(size.cy)).unwrap();
+                    assert!(row_mask.pixels_mut().len() < full_mask.pixels_mut().len());
+                    rows.paint(&mut row_mask, &mut actual, &fonts, size);
+                    assert!(
+                        actual.pixels_mut() == expected.pixels_mut(),
+                        "pixel mismatch for {mode:?} at {dpi} DPI with clipping {clipped}"
+                    );
+                }
+            }
+        }
+    }
 }

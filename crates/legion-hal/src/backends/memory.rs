@@ -79,19 +79,27 @@ impl Cooldown {
     }
 }
 
+/// Runs HeapCompact on the default process heap and returns its largest free block in bytes.
+/// Leaves the working set resident for the performance overlay.
+pub fn compact_current_process_heap() -> usize {
+    // Safety: operates strictly on the calling process's default serialized heap.
+    unsafe {
+        let heap = GetProcessHeap();
+        if heap.is_null() {
+            0
+        } else {
+            HeapCompact(heap, 0)
+        }
+    }
+}
+
 /// Compacts the default process heap and asks Windows to trim the current
 /// process's working set while idle. Self-only and best-effort; never touches
 /// other processes or hardware state.
 pub fn trim_current_process() -> bool {
-    // Safety: operates strictly on the calling process's default serialized heap
-    // and its own working set.
-    unsafe {
-        let heap = GetProcessHeap();
-        if !heap.is_null() {
-            let _ = HeapCompact(heap, 0);
-        }
-        SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0) != 0
-    }
+    let _ = compact_current_process_heap();
+    // Safety: operates strictly on the calling process's own working set.
+    unsafe { SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0) != 0 }
 }
 
 /// Runs on a blocking worker with an overall deadline. The worker checks the deadline

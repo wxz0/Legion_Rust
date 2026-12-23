@@ -10,7 +10,9 @@ use legion_hal::{
     backends::fps_etw::{FpsMonitor, FpsReading},
 };
 use legion_protocol::{ApiError, Call, Outcome};
-use legion_service::{LegionService, SamplingInterest, overlay_config::OverlayFiles};
+use legion_service::{
+    LegionService, SamplingInterest, TelemetryDemand, overlay_config::OverlayFiles,
+};
 use tokio::{
     sync::{mpsc, oneshot, watch},
     time::{Instant, Interval, MissedTickBehavior, interval},
@@ -38,7 +40,7 @@ impl Handle {
 struct Sampling {
     state: watch::Receiver<Snapshot>,
     _interest: SamplingInterest,
-    gpu: bool,
+    demand: TelemetryDemand,
 }
 
 const FSE_NOTICE_TTL: Duration = Duration::from_secs(60);
@@ -287,18 +289,17 @@ impl<H: Hardware> Runtime<H> {
             self.publish();
             return;
         }
-        let gpu = self.config.metrics.needs_gpu_poll();
+        let demand = TelemetryDemand::overlay(self.config.metrics);
         if self
             .sampling
             .as_ref()
-            .is_none_or(|sampling| sampling.gpu != gpu)
+            .is_none_or(|sampling| sampling.demand != demand)
         {
-            self.sampling.take();
-            let (state, interest) = self.service.subscribe(gpu);
+            let (state, interest) = self.service.subscribe_telemetry(demand);
             self.sampling = Some(Sampling {
                 state,
                 _interest: interest,
-                gpu,
+                demand,
             });
         }
         if !self.config.metrics.needs_fps() {

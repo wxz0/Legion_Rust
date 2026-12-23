@@ -89,6 +89,19 @@ pub(super) fn vram(total_bytes: u64, used_bytes: u64) -> Option<(u8, u32, u32)> 
     Some((percent, (used_bytes / MIB) as u32, total_mb))
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SampleRequest {
+    pub metrics: bool,
+    pub power: bool,
+    pub processes: bool,
+}
+
+impl SampleRequest {
+    pub const fn any(self) -> bool {
+        self.metrics || self.power || self.processes
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Sampler {
     nvapi: Option<Option<NvApi>>,
@@ -96,11 +109,19 @@ pub(super) struct Sampler {
 }
 
 impl Sampler {
-    pub fn sample(&mut self) -> (DiscreteGpu, GpuReadings) {
-        self.sample_device(find_device().ok())
+    pub fn sample(&mut self, request: SampleRequest) -> (Option<DiscreteGpu>, GpuReadings) {
+        if !request.any() {
+            *self = Self::default();
+            return (None, GpuReadings::default());
+        }
+        self.sample_device(find_device().ok(), request)
     }
 
-    fn sample_device(&mut self, device: Option<Device>) -> (DiscreteGpu, GpuReadings) {
+    fn sample_device(
+        &mut self,
+        device: Option<Device>,
+        request: SampleRequest,
+    ) -> (Option<DiscreteGpu>, GpuReadings) {
         let (mut status, mut metrics) = (
             DiscreteGpu {
                 state: State::Unavailable,
@@ -110,7 +131,7 @@ impl Sampler {
         );
         let Some(device) = device else {
             *self = Self::default();
-            return (status, metrics);
+            return (request.processes.then_some(status), metrics);
         };
         if device.monitor {
             status.state = State::MonitorConnected;
@@ -120,7 +141,7 @@ impl Sampler {
         if device.power != PowerDeviceD0 {
             // No driver loading or queries against an OS-suspended or unknown device.
             *self = Self::default();
-            return (status, metrics);
+            return (request.processes.then_some(status), metrics);
         }
         let ready = || device_power(&device.id).ok() == Some(PowerDeviceD0);
         let primary = self
@@ -134,53 +155,96 @@ impl Sampler {
             if !device.monitor {
                 status.state = State::PoweredOff;
             }
-            return (status, metrics);
+            return (request.processes.then_some(status), metrics);
         }
         // An active CCD route identifies a card already driving a screen. In headless Hybrid, don't
         // fall back to telemetry when the firmware can't give a positive awake answer.
         if (power.is_none() && !device.monitor) || !ready() {
             self.nvml = None;
-            return (status, metrics);
+            return (request.processes.then_some(status), metrics);
         }
         if let Some((api, gpu)) = primary {
-            metrics = api.readings(gpu);
-            status.processes = api.processes(gpu);
-            status.state = state_for(&device, power, api.connected_displays(gpu), &status);
+            if request.metrics {
+                metrics = api.readings(gpu);
+            }
+            if request.processes {
+                status.processes = api.processes(gpu);
+                status.state = state_for(&device, power, api.connected_displays(gpu), &status);
+            }
         }
-        let memory = primary.and_then(|(api, gpu)| api.memory_reading(gpu));
+        let memory = if request.metrics {
+            primary.and_then(|(api, gpu)| api.memory_reading(gpu))
+        } else {
+            None
+        };
         if !ready() {
             self.nvml = None;
-            return (status, GpuReadings::default());
+            return (request.processes.then_some(status), GpuReadings::default());
+        }
+        let need_nvml = request.power
+            || (request.metrics
+                && (metrics.celsius.is_none()
+                    || metrics.percent.is_none()
+                    || metrics.mhz.is_none()
+                    || memory.is_none()));
+        if !need_nvml {
+            self.nvml = None;
+            metrics.complete_for(request, memory, None, || None);
+            return (request.processes.then_some(status), metrics);
         }
         let opening = self.nvml.is_none();
         let ml = self.nvml.get_or_insert_with(Nvml::open).as_ref();
         if opening && !ready() {
             self.nvml = None;
-            return (status, GpuReadings::default());
+            return (request.processes.then_some(status), GpuReadings::default());
         }
         let secondary = ml.and_then(Nvml::single_gpu);
-        metrics.complete(memory, secondary.as_ref(), || {
+        metrics.complete_for(request, memory, secondary.as_ref(), || {
             primary.and_then(|(api, gpu)| api.power_mw(gpu))
         });
-        (status, metrics)
+        (request.processes.then_some(status), metrics)
     }
 }
 
 impl GpuReadings {
+    #[cfg(test)]
     pub(super) fn complete(
         &mut self,
         memory: Option<(u8, u32, u32)>,
         ml: Option<&super::nvml::Device<'_>>,
         nvapi_power: impl FnOnce() -> Option<u32>,
     ) {
-        self.power_mw = ml.and_then(|gpu| gpu.power_mw()).or_else(nvapi_power);
-        self.celsius = self.celsius.or_else(|| ml?.temperature());
-        self.percent = self.percent.or_else(|| ml?.utilization());
-        self.mhz = self.mhz.or_else(|| ml?.clock());
-        if let Some((percent, used, total)) = memory.or_else(|| ml?.memory()) {
-            self.vram_percent = Some(percent);
-            self.vram_used_mb = Some(used);
-            self.vram_total_mb = Some(total);
+        self.complete_for(
+            SampleRequest {
+                metrics: true,
+                power: true,
+                processes: false,
+            },
+            memory,
+            ml,
+            nvapi_power,
+        );
+    }
+
+    pub(super) fn complete_for(
+        &mut self,
+        request: SampleRequest,
+        memory: Option<(u8, u32, u32)>,
+        ml: Option<&super::nvml::Device<'_>>,
+        nvapi_power: impl FnOnce() -> Option<u32>,
+    ) {
+        if request.power {
+            self.power_mw = ml.and_then(|gpu| gpu.power_mw()).or_else(nvapi_power);
+        }
+        if request.metrics {
+            self.celsius = self.celsius.or_else(|| ml?.temperature());
+            self.percent = self.percent.or_else(|| ml?.utilization());
+            self.mhz = self.mhz.or_else(|| ml?.clock());
+            if let Some((percent, used, total)) = memory.or_else(|| ml?.memory()) {
+                self.vram_percent = Some(percent);
+                self.vram_used_mb = Some(used);
+                self.vram_total_mb = Some(total);
+            }
         }
     }
 }
@@ -432,15 +496,37 @@ mod tests {
     #[test]
     fn sleeping_unknown_or_missing_gpu_skips_both_libraries() {
         let mut sampler = Sampler::default();
+        let request = SampleRequest {
+            metrics: true,
+            power: true,
+            processes: true,
+        };
         for power in [Some(PowerDeviceD3), Some(0), None] {
-            let (_, metrics) = sampler.sample_device(power.map(|power| Device {
-                id: String::new(),
-                monitor: true,
-                power,
-            }));
+            let (status, metrics) = sampler.sample_device(
+                power.map(|power| Device {
+                    id: String::new(),
+                    monitor: true,
+                    power,
+                }),
+                request,
+            );
+            assert!(status.is_some());
             assert!(sampler.nvapi.is_none() && sampler.nvml.is_none());
             assert!(metrics.power_mw.is_none() && metrics.vram_percent.is_none());
         }
+        let (status, _) = sampler.sample_device(
+            Some(Device {
+                id: String::new(),
+                monitor: true,
+                power: PowerDeviceD3,
+            }),
+            SampleRequest {
+                metrics: true,
+                power: false,
+                processes: false,
+            },
+        );
+        assert!(status.is_none());
     }
 
     #[test]
@@ -463,7 +549,11 @@ mod tests {
     fn overlay_gpu_readings_respect_hardware_power() {
         let device = find_device().expect("a unique NVIDIA GPU");
         let mut sampler = Sampler::default();
-        let (_, metrics) = sampler.sample();
+        let (_, metrics) = sampler.sample(SampleRequest {
+            metrics: true,
+            power: true,
+            processes: true,
+        });
         if device.power == PowerDeviceD3 {
             assert!(sampler.nvapi.is_none() && sampler.nvml.is_none());
             assert_eq!(device_power(&device.id).ok(), Some(PowerDeviceD3));

@@ -92,21 +92,25 @@ impl FrameStats {
             (intervals > 0).then(|| frames_per_second(intervals, span))
         });
 
-        let mut previous = None;
-        let mut intervals = Vec::new();
-        for &timestamp in self
+        let start = self
             .timestamps
-            .iter()
-            .skip_while(|&&ts| ts < now_ns.saturating_sub(3 * SECOND))
-        {
-            if let Some(last) = previous.replace(timestamp) {
-                intervals.push(timestamp - last);
+            .partition_point(|&ts| ts < now_ns.saturating_sub(3 * SECOND));
+        let intervals = self.timestamps.len().saturating_sub(start + 1);
+        let one_percent_low = (intervals >= 19).then(|| {
+            let count = intervals.div_ceil(100);
+            // At most eleven intervals can contribute. Keep only those, in ascending order.
+            let mut slowest = [0; (CAPACITY - 1).div_ceil(100)];
+            let slowest = &mut slowest[..count];
+            let timestamps = self.timestamps.iter().skip(start);
+            for (&first, &last) in timestamps.clone().zip(timestamps.skip(1)) {
+                let interval = last - first;
+                if interval > slowest[0] {
+                    let end = slowest.partition_point(|&time| time < interval);
+                    slowest.copy_within(1..end, 0);
+                    slowest[end - 1] = interval;
+                }
             }
-        }
-        let one_percent_low = (intervals.len() >= 19).then(|| {
-            let count = intervals.len().div_ceil(100);
-            intervals.select_nth_unstable_by(count - 1, |a, b| b.cmp(a));
-            frames_per_second(count, intervals[..count].iter().sum())
+            frames_per_second(count, slowest.iter().sum())
         });
         FpsReading {
             fps,
@@ -505,6 +509,42 @@ mod tests {
         assert_eq!(stats.snapshot(280_000_000).one_percent_low, Some(10));
         stats.record_present(7, 280_000_000);
         assert_eq!(stats.timestamps.len(), 20);
+    }
+
+    #[test]
+    fn bounded_slowest_intervals_match_sorting_the_full_window() {
+        for scale in [1, 5] {
+            let mut stats = FrameStats::default();
+            let mut time = SECOND;
+            for frame in 0..(2 * CAPACITY) {
+                time += ([1, 3, 2, 6, 2, 1, 2, 1, 2][frame % 9] * scale) * 1_000_000;
+                stats.record_present(7, time);
+
+                if frame % 97 != 19 && frame != CAPACITY - 1 {
+                    continue;
+                }
+                for now in [time, time + 300_000_000] {
+                    let recent: Vec<_> = stats
+                        .timestamps
+                        .iter()
+                        .copied()
+                        .filter(|&ts| ts >= now.saturating_sub(3 * SECOND))
+                        .collect();
+                    let mut intervals: Vec<_> =
+                        recent.windows(2).map(|pair| pair[1] - pair[0]).collect();
+                    let expected = (intervals.len() >= 19).then(|| {
+                        let count = intervals.len().div_ceil(100);
+                        intervals.sort_unstable_by(|left, right| right.cmp(left));
+                        frames_per_second(count, intervals[..count].iter().sum())
+                    });
+                    assert_eq!(
+                        stats.snapshot(now).one_percent_low,
+                        expected,
+                        "frame {frame}, scale {scale}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

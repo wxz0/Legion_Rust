@@ -32,7 +32,9 @@ mod windows {
     use legion_service::game_scheduler::InteractiveGameFiles;
     use legion_service::overlay_config::OverlayFiles;
     use legion_service::plugin_discovery::{Error as DiscoveryError, Registry};
-    use legion_service::{AutomationEvent, ControlOrigin, LegionService, Pipelines};
+    use legion_service::{
+        AutomationEvent, ControlOrigin, LegionService, Pipelines, TelemetryDemand,
+    };
     use tokio::sync::Notify;
     use tokio::sync::{Mutex, broadcast, mpsc, oneshot, watch};
 
@@ -50,8 +52,17 @@ mod windows {
     }
 
     impl<H: Hardware> Handler for Agent<H> {
-        fn subscribe(&self, poll_gpu: bool) -> (watch::Receiver<Snapshot>, impl Send) {
-            self.service.subscribe(poll_gpu)
+        fn subscribe(
+            &self,
+            poll_gpu: bool,
+            gpu_processes: bool,
+        ) -> (watch::Receiver<Snapshot>, impl Send) {
+            let demand = match (poll_gpu, gpu_processes) {
+                (true, true) => TelemetryDemand::full(),
+                (true, false) => TelemetryDemand::dashboard(),
+                (false, _) => TelemetryDemand::passive(),
+            };
+            self.service.subscribe_telemetry(demand)
         }
 
         fn on_shutdown_acknowledged(&self) {

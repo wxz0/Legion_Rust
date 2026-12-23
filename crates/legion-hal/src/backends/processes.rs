@@ -25,6 +25,7 @@ pub struct ProcessInfo {
     pub pid: u32,
     pub exe_name: String,
     pub full_path: Option<PathBuf>,
+    pub creation_time: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -34,7 +35,22 @@ pub(super) struct ProcessEntry {
     pub exe_name: String,
 }
 
-pub(super) fn snapshot_entries() -> io::Result<Vec<ProcessEntry>> {
+fn write_lowercase_utf16(raw: &[u16], out: &mut String, ascii_only: bool) {
+    out.clear();
+    let end = raw.iter().position(|&ch| ch == 0).unwrap_or(raw.len());
+    let name = &raw[..end];
+    if ascii_only || name.iter().all(|&unit| unit <= 0x7f) {
+        out.extend(std::char::decode_utf16(name.iter().copied()).map(|ch| {
+            ch.unwrap_or(char::REPLACEMENT_CHARACTER)
+                .to_ascii_lowercase()
+        }));
+    } else {
+        // Keep whole-string Unicode casing consistent with configured names and Win32 paths.
+        out.push_str(&String::from_utf16_lossy(name).to_lowercase());
+    }
+}
+
+fn for_each_process(mut visit: impl FnMut(&PROCESSENTRY32W)) -> io::Result<()> {
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error());
@@ -44,25 +60,29 @@ pub(super) fn snapshot_entries() -> io::Result<Vec<ProcessEntry>> {
         dwSize: size_of::<PROCESSENTRY32W>() as u32,
         ..Default::default()
     };
-    let mut entries = Vec::new();
     let mut more = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) } != 0;
     while more {
-        let end = entry
-            .szExeFile
-            .iter()
-            .position(|&ch| ch == 0)
-            .unwrap_or(entry.szExeFile.len());
-        entries.push(ProcessEntry {
-            pid: entry.th32ProcessID,
-            parent_pid: entry.th32ParentProcessID,
-            exe_name: String::from_utf16_lossy(&entry.szExeFile[..end]).to_lowercase(),
-        });
+        visit(&entry);
         more = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) } != 0;
     }
     let error = io::Error::last_os_error();
     if error.raw_os_error() != Some(ERROR_NO_MORE_FILES as i32) {
         return Err(error);
     }
+    Ok(())
+}
+
+pub(super) fn snapshot_entries() -> io::Result<Vec<ProcessEntry>> {
+    let mut entries = Vec::new();
+    for_each_process(|entry| {
+        let mut exe_name = String::new();
+        write_lowercase_utf16(&entry.szExeFile, &mut exe_name, false);
+        entries.push(ProcessEntry {
+            pid: entry.th32ProcessID,
+            parent_pid: entry.th32ParentProcessID,
+            exe_name,
+        });
+    })?;
     Ok(entries)
 }
 
@@ -95,41 +115,70 @@ pub(super) fn session_id(pid: u32) -> Option<u32> {
 }
 
 pub fn enumerate_matching(index: &MatchIndex) -> io::Result<Vec<ProcessInfo>> {
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    use windows_sys::Win32::{
+        Foundation::FILETIME,
+        System::Threading::{
+            GetCurrentProcessId, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        },
     };
     if index.executables.is_empty() && index.pids.is_empty() {
         return Ok(Vec::new());
     }
     let own_session =
         session_id(unsafe { GetCurrentProcessId() }).ok_or_else(io::Error::last_os_error)?;
+    let has_executables = !index.executables.is_empty();
+    let mut exe_buf = String::with_capacity(64);
     let mut result = Vec::new();
-    for entry in snapshot_entries()? {
-        if !(index.executables.contains(&entry.exe_name) || index.pids.contains(&entry.pid))
-            || session_id(entry.pid) != Some(own_session)
-        {
-            continue;
+    for_each_process(|entry| {
+        let pid = entry.th32ProcessID;
+        let pid_match = index.pids.contains(&pid);
+        if !pid_match && !has_executables {
+            return;
         }
-        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.pid) };
-        let full_path = if handle.is_null() {
-            None
+        write_lowercase_utf16(&entry.szExeFile, &mut exe_buf, false);
+        if !(pid_match || index.executables.contains(exe_buf.as_str()))
+            || session_id(pid) != Some(own_session)
+        {
+            return;
+        }
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        let (full_path, creation_time) = if handle.is_null() {
+            (None, None)
         } else {
             let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
-            query_image(&handle).ok()
+            let creation_time = if pid_match {
+                let [mut creation, mut exit, mut kernel, mut user] = [FILETIME::default(); 4];
+                (unsafe {
+                    GetProcessTimes(
+                        handle.as_raw_handle(),
+                        &mut creation,
+                        &mut exit,
+                        &mut kernel,
+                        &mut user,
+                    )
+                } != 0)
+                    .then(|| {
+                        u64::from(creation.dwHighDateTime) << 32 | u64::from(creation.dwLowDateTime)
+                    })
+            } else {
+                None
+            };
+            (query_image(&handle).ok(), creation_time)
         };
         if full_path
             .as_ref()
             .and_then(|path| path.file_name())
-            .is_some_and(|name| name.to_string_lossy().to_lowercase() != entry.exe_name)
+            .is_some_and(|name| name.to_string_lossy().to_lowercase() != exe_buf)
         {
-            continue; // The PID may have been recycled between the snapshot and OpenProcess.
+            return; // The PID may have been recycled between the snapshot and OpenProcess.
         }
         result.push(ProcessInfo {
-            pid: entry.pid,
-            exe_name: entry.exe_name,
+            pid,
+            exe_name: exe_buf.clone(),
             full_path,
+            creation_time,
         });
-    }
+    })?;
     Ok(result)
 }
 
@@ -147,33 +196,17 @@ pub fn foreground_pid() -> Option<u32> {
 
 pub fn running(games: &[String]) -> io::Result<BTreeSet<String>> {
     // A local read-only snapshot supplies executable basenames without command lines.
-    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-    if snapshot == INVALID_HANDLE_VALUE {
-        return Err(io::Error::last_os_error());
+    if games.is_empty() {
+        return Ok(BTreeSet::new());
     }
-    let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
-    let mut entry = PROCESSENTRY32W {
-        dwSize: size_of::<PROCESSENTRY32W>() as u32,
-        ..Default::default()
-    };
+    let mut exe_buf = String::with_capacity(64);
     let mut found = BTreeSet::new();
-    let mut has_entry = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) } != 0;
-    while has_entry {
-        let size = entry
-            .szExeFile
-            .iter()
-            .position(|&character| character == 0)
-            .unwrap_or(entry.szExeFile.len());
-        let exe = String::from_utf16_lossy(&entry.szExeFile[..size]).to_ascii_lowercase();
-        if games.binary_search(&exe).is_ok() {
-            found.insert(exe);
+    for_each_process(|entry| {
+        write_lowercase_utf16(&entry.szExeFile, &mut exe_buf, true);
+        if games.binary_search(&exe_buf).is_ok() {
+            found.insert(exe_buf.clone());
         }
-        has_entry = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) } != 0;
-    }
-    let error = io::Error::last_os_error();
-    if error.raw_os_error() != Some(ERROR_NO_MORE_FILES as i32) {
-        return Err(error);
-    }
+    })?;
     Ok(found)
 }
 
@@ -457,11 +490,31 @@ mod matching_tests {
         .unwrap();
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].pid, own);
+        assert!(candidates[0].creation_time.is_some_and(|time| time > 0));
         assert!(
             candidates[0]
                 .full_path
                 .as_ref()
                 .is_some_and(|path| path.extension().is_some_and(|ext| ext == "exe"))
         );
+        let exe_name = candidates[0].exe_name.clone();
+        let by_name = enumerate_matching(&MatchIndex {
+            executables: [exe_name].into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(by_name.iter().any(|process| process.pid == own));
+    }
+
+    #[test]
+    fn matching_preserves_automation_and_scheduler_name_casing() {
+        let mut name = String::new();
+        let raw: Vec<_> = "Élite.EXE\0".encode_utf16().collect();
+        write_lowercase_utf16(&raw, &mut name, true);
+        assert_eq!(name, "Élite.exe");
+
+        let raw: Vec<_> = "ΟΣ1.EXE".encode_utf16().collect();
+        write_lowercase_utf16(&raw, &mut name, false);
+        assert_eq!(name, "ος1.exe");
     }
 }

@@ -36,7 +36,11 @@ pub enum IpcError {
 }
 
 pub trait Handler: Send + Sync + 'static {
-    fn subscribe(&self, poll_gpu: bool) -> (watch::Receiver<Snapshot>, impl Send);
+    fn subscribe(
+        &self,
+        poll_gpu: bool,
+        gpu_processes: bool,
+    ) -> (watch::Receiver<Snapshot>, impl Send);
     fn dispatch(&self, call: Call) -> impl Future<Output = Result<Snapshot, ApiError>> + Send;
     fn on_shutdown_acknowledged(&self) {}
     fn dispatch_game(
@@ -132,7 +136,9 @@ async fn serve_connection(pipe: NamedPipeServer, handler: &impl Handler) -> Resu
         } else if request.version == VERSION
             && matches!(request.call, Call::Subscribe | Call::SubscribePassive)
         {
-            let (mut stream, interest) = handler.subscribe(matches!(request.call, Call::Subscribe));
+            let poll_gpu = matches!(request.call, Call::Subscribe);
+            let gpu_processes = poll_gpu && !request.gpu_metrics_only;
+            let (mut stream, interest) = handler.subscribe(poll_gpu, gpu_processes);
             let initial = stream.borrow_and_update().clone();
             subscription = Some((stream, interest));
             Ok(Outcome::Result(Box::new(initial)))
@@ -247,12 +253,12 @@ pub async fn request_outcome(
     id: u64,
     call: Call,
 ) -> Result<Outcome, IpcError> {
-    let (_, outcome) = connect(endpoint, id, call, false).await?;
+    let (_, outcome) = connect(endpoint, id, call, false, false).await?;
     Ok(outcome)
 }
 
 pub async fn discovery_report(endpoint: &Endpoint, id: u64) -> Result<Outcome, IpcError> {
-    let (_, outcome) = connect(endpoint, id, Call::GameSchedulerDiscoverGames, true).await?;
+    let (_, outcome) = connect(endpoint, id, Call::GameSchedulerDiscoverGames, true, false).await?;
     Ok(outcome)
 }
 
@@ -281,12 +287,21 @@ pub async fn subscribe_with_gpu(
     id: u64,
     poll_gpu: bool,
 ) -> Result<(Snapshot, Subscription), IpcError> {
+    subscribe_with_options(endpoint, id, poll_gpu, poll_gpu).await
+}
+
+pub async fn subscribe_with_options(
+    endpoint: &Endpoint,
+    id: u64,
+    poll_gpu: bool,
+    gpu_processes: bool,
+) -> Result<(Snapshot, Subscription), IpcError> {
     let call = if poll_gpu {
         Call::Subscribe
     } else {
         Call::SubscribePassive
     };
-    let (pipe, outcome) = connect(endpoint, id, call, false).await?;
+    let (pipe, outcome) = connect(endpoint, id, call, false, poll_gpu && !gpu_processes).await?;
     match outcome {
         Outcome::Result(snapshot) => Ok((*snapshot, Subscription { pipe })),
         _ => Err(IpcError::UnexpectedResponse),
@@ -298,6 +313,7 @@ async fn connect(
     id: u64,
     call: Call,
     discovery: bool,
+    gpu_metrics_only: bool,
 ) -> Result<(BufStream<NamedPipeClient>, Outcome), IpcError> {
     let pipe = timeout(IO_TIMEOUT, async {
         loop {
@@ -337,6 +353,7 @@ async fn connect(
             include_steam: matches!(call, Call::GameSchedulerDiscoverGames),
             lifecycle: true,
             plugin_game_discovery: discovery || call.is_plugin_registry(),
+            gpu_metrics_only,
             call,
         },
     )
@@ -381,7 +398,11 @@ mod tests {
     struct TestHandler(watch::Sender<Snapshot>, Arc<tokio::sync::Notify>);
 
     impl Handler for TestHandler {
-        fn subscribe(&self, _poll_gpu: bool) -> (watch::Receiver<Snapshot>, impl Send) {
+        fn subscribe(
+            &self,
+            _poll_gpu: bool,
+            _gpu_processes: bool,
+        ) -> (watch::Receiver<Snapshot>, impl Send) {
             (self.0.subscribe(), ())
         }
 

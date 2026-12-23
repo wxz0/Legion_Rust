@@ -44,20 +44,152 @@ pub struct LegionService<H> {
     #[cfg(any(windows, test))]
     recent_software_mode: std::sync::Mutex<Option<(SoftwareMode, Instant)>>,
     #[cfg(windows)]
-    monitor_requested: Notify,
-    #[cfg(windows)]
     background_sampling: watch::Sender<bool>,
-    gpu_clients: std::sync::Arc<watch::Sender<usize>>,
+    demand: std::sync::Arc<watch::Sender<DemandCounts>>,
     game_active: watch::Sender<bool>,
 }
 
-pub struct SamplingInterest(Option<std::sync::Arc<watch::Sender<usize>>>);
+/// Declares which telemetry and control polling paths a subscriber actually needs.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TelemetryDemand {
+    pub control_refresh: bool,
+    pub cpu_freq: bool,
+    pub wmi_thermal: bool,
+    pub gpu_metrics: bool,
+    pub gpu_power: bool,
+    pub gpu_processes: bool,
+}
+
+impl TelemetryDemand {
+    pub const fn full() -> Self {
+        Self {
+            control_refresh: true,
+            cpu_freq: true,
+            wmi_thermal: true,
+            gpu_metrics: true,
+            gpu_power: true,
+            gpu_processes: true,
+        }
+    }
+
+    pub const fn dashboard() -> Self {
+        Self {
+            control_refresh: true,
+            cpu_freq: true,
+            wmi_thermal: true,
+            gpu_metrics: true,
+            gpu_power: false,
+            gpu_processes: false,
+        }
+    }
+
+    pub const fn passive() -> Self {
+        Self {
+            control_refresh: true,
+            cpu_freq: false,
+            wmi_thermal: false,
+            gpu_metrics: false,
+            gpu_power: false,
+            gpu_processes: false,
+        }
+    }
+
+    pub fn overlay(metrics: legion_common::overlay::OverlayMetrics) -> Self {
+        Self {
+            control_refresh: false,
+            cpu_freq: metrics.cpu_mhz,
+            wmi_thermal: metrics.cpu_celsius || metrics.cpu_fan_rpm || metrics.gpu_fan_rpm,
+            gpu_metrics: metrics.gpu_mhz
+                || metrics.gpu_percent
+                || metrics.gpu_celsius
+                || metrics.gpu_vram_percent,
+            gpu_power: metrics.gpu_power,
+            gpu_processes: false,
+        }
+    }
+}
+
+#[derive(Default)]
+struct DemandCounts {
+    subscribers: usize,
+    control_refresh: usize,
+    cpu_freq: usize,
+    wmi_thermal: usize,
+    gpu_metrics: usize,
+    gpu_power: usize,
+    gpu_processes: usize,
+}
+
+impl DemandCounts {
+    fn add(&mut self, demand: TelemetryDemand) {
+        self.subscribers += 1;
+        if demand.control_refresh {
+            self.control_refresh += 1;
+        }
+        if demand.cpu_freq {
+            self.cpu_freq += 1;
+        }
+        if demand.wmi_thermal {
+            self.wmi_thermal += 1;
+        }
+        if demand.gpu_metrics {
+            self.gpu_metrics += 1;
+        }
+        if demand.gpu_power {
+            self.gpu_power += 1;
+        }
+        if demand.gpu_processes {
+            self.gpu_processes += 1;
+        }
+    }
+
+    fn remove(&mut self, demand: TelemetryDemand) {
+        self.subscribers -= 1;
+        if demand.control_refresh {
+            self.control_refresh -= 1;
+        }
+        if demand.cpu_freq {
+            self.cpu_freq -= 1;
+        }
+        if demand.wmi_thermal {
+            self.wmi_thermal -= 1;
+        }
+        if demand.gpu_metrics {
+            self.gpu_metrics -= 1;
+        }
+        if demand.gpu_power {
+            self.gpu_power -= 1;
+        }
+        if demand.gpu_processes {
+            self.gpu_processes -= 1;
+        }
+    }
+
+    fn aggregate(&self) -> TelemetryDemand {
+        TelemetryDemand {
+            control_refresh: self.control_refresh > 0,
+            cpu_freq: self.cpu_freq > 0,
+            wmi_thermal: self.wmi_thermal > 0,
+            gpu_metrics: self.gpu_metrics > 0,
+            gpu_power: self.gpu_power > 0,
+            gpu_processes: self.gpu_processes > 0,
+        }
+    }
+
+    #[cfg(windows)]
+    fn trim_full(&self) -> Option<bool> {
+        (self.control_refresh == 0).then_some(self.subscribers == 0)
+    }
+}
+
+pub struct SamplingInterest {
+    counts: std::sync::Arc<watch::Sender<DemandCounts>>,
+    demand: TelemetryDemand,
+}
 
 impl Drop for SamplingInterest {
     fn drop(&mut self) {
-        if let Some(clients) = &self.0 {
-            clients.send_modify(|count| *count -= 1);
-        }
+        self.counts.send_modify(|counts| counts.remove(self.demand));
     }
 }
 
@@ -79,23 +211,37 @@ impl<H: Hardware> LegionService<H> {
             #[cfg(any(windows, test))]
             recent_software_mode: std::sync::Mutex::new(None),
             #[cfg(windows)]
-            monitor_requested: Notify::new(),
-            #[cfg(windows)]
             background_sampling: watch::channel(false).0,
-            gpu_clients: std::sync::Arc::new(watch::channel(0).0),
+            demand: std::sync::Arc::new(watch::channel(DemandCounts::default()).0),
             game_active: watch::channel(false).0,
         }
     }
 
     pub fn subscribe(&self, poll_gpu: bool) -> (watch::Receiver<Snapshot>, SamplingInterest) {
+        self.subscribe_telemetry(if poll_gpu {
+            TelemetryDemand::full()
+        } else {
+            TelemetryDemand::passive()
+        })
+    }
+
+    pub fn subscribe_telemetry(
+        &self,
+        demand: TelemetryDemand,
+    ) -> (watch::Receiver<Snapshot>, SamplingInterest) {
         let receiver = self.state.subscribe();
-        let gpu_clients = poll_gpu.then(|| {
-            self.gpu_clients.send_modify(|count| *count += 1);
-            self.gpu_clients.clone()
-        });
-        #[cfg(windows)]
-        self.monitor_requested.notify_one();
-        (receiver, SamplingInterest(gpu_clients))
+        self.demand.send_modify(|counts| counts.add(demand));
+        (
+            receiver,
+            SamplingInterest {
+                counts: self.demand.clone(),
+                demand,
+            },
+        )
+    }
+
+    pub fn telemetry_demand(&self) -> TelemetryDemand {
+        self.demand.borrow().aggregate()
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -677,74 +823,93 @@ impl<H: Hardware> LegionService<H> {
 
     pub async fn monitor(&self, mock: bool) {
         const IDLE_TRIM_DELAY: std::time::Duration = std::time::Duration::from_secs(10);
-        self.monitor_with_idle_trim(mock, IDLE_TRIM_DELAY, || {
-            let trimmed = legion_hal::backends::memory::trim_current_process();
-            tracing::debug!(trimmed, "idle memory trim completed");
-        })
-        .await;
+        let memory = self.monitor_memory(mock, IDLE_TRIM_DELAY, |full_trim| {
+            if full_trim {
+                let trimmed = legion_hal::backends::memory::trim_current_process();
+                tracing::debug!(trimmed, "idle memory trim completed");
+            } else {
+                let free_block_bytes = legion_hal::backends::memory::compact_current_process_heap();
+                tracing::debug!(
+                    free_block_bytes,
+                    "overlay steady-state heap check completed"
+                );
+            }
+        });
+        tokio::join!(self.monitor_telemetry(mock), memory);
     }
 
-    async fn monitor_with_idle_trim<F: FnMut()>(
+    async fn monitor_memory<F: FnMut(bool)>(
         &self,
         mock: bool,
         idle_trim_delay: std::time::Duration,
         mut on_idle_trim: F,
     ) {
+        use tokio::time::{Duration, Instant, sleep_until, timeout};
+
+        let mut demand = self.demand.subscribe();
+        let mut game_active = self.game_active.subscribe();
+        let mut previous_mode = None;
+        let mut deadline = None;
+        loop {
+            let mode = demand.borrow_and_update().trim_full();
+            if mode != previous_mode {
+                deadline = mode.map(|_| Instant::now() + idle_trim_delay);
+                previous_mode = mode;
+            }
+            tokio::select! {
+                biased;
+                _ = game_active.changed() => {
+                    deadline = mode.map(|_| Instant::now() + idle_trim_delay);
+                }
+                _ = demand.changed() => {}
+                () = async {
+                    match deadline {
+                        Some(at) => sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    deadline = None;
+                    let Some(full) = mode else { continue };
+                    let still_settled = || {
+                        game_active.has_changed().is_ok_and(|changed| !changed)
+                            && demand.borrow().trim_full() == mode
+                    };
+                    if !mock && still_settled() {
+                        let wmi = self.hardware.lock().await.0.thermal_monitor();
+                        let need_thermal = *self.background_sampling.borrow()
+                            || demand.borrow().wmi_thermal > 0;
+                        if let Some(wmi) = wmi && (full || !need_thermal) && still_settled() {
+                            let _ = timeout(Duration::from_secs(2), wmi.free_unused_com()).await;
+                        }
+                    }
+                    if still_settled() {
+                        on_idle_trim(full);
+                    } else {
+                        deadline = Some(Instant::now() + idle_trim_delay);
+                    }
+                }
+            }
+        }
+    }
+
+    async fn monitor_telemetry(&self, mock: bool) {
         use legion_common::{Telemetry, Trigger};
-        use legion_hal::backends::{telemetry::SystemTelemetry, wmi::ThermalReadings};
+        use legion_hal::backends::{
+            gpu,
+            telemetry::{SampleRequest, SystemTelemetry},
+            wmi::ThermalReadings,
+        };
         use tokio::time::{Duration, MissedTickBehavior, interval};
 
         let mut background = self.background_sampling.subscribe();
-        let mut game_active = self.game_active.subscribe();
-        let mut needs_idle_trim = true;
+        let mut subscribers = self.demand.subscribe();
         loop {
-            while !*background.borrow_and_update() && self.state.receiver_count() == 0 {
-                let in_game = *game_active.borrow_and_update();
-                if in_game {
-                    needs_idle_trim = true;
-                    tokio::select! {
-                        () = self.monitor_requested.notified() => {},
-                        _ = background.changed() => {},
-                        _ = game_active.changed() => {},
-                    }
-                } else if needs_idle_trim {
-                    tokio::select! {
-                        () = self.monitor_requested.notified() => {},
-                        _ = background.changed() => {},
-                        _ = game_active.changed() => {},
-                        () = tokio::time::sleep(idle_trim_delay) => {
-                            if !*background.borrow_and_update()
-                                && self.state.receiver_count() == 0
-                                && !*game_active.borrow_and_update()
-                            {
-                                needs_idle_trim = false;
-                                if !mock {
-                                    let wmi = self.hardware.lock().await.0.thermal_monitor();
-                                    if let Some(wmi) = wmi {
-                                        let _ = tokio::time::timeout(
-                                            Duration::from_secs(2),
-                                            wmi.free_unused_com(),
-                                        )
-                                        .await;
-                                    }
-                                }
-                                if !*background.borrow_and_update()
-                                    && self.state.receiver_count() == 0
-                                    && !*game_active.borrow_and_update()
-                                {
-                                    on_idle_trim();
-                                } else {
-                                    needs_idle_trim = true;
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    tokio::select! {
-                        () = self.monitor_requested.notified() => {},
-                        _ = background.changed() => {},
-                        _ = game_active.changed() => {},
-                    }
+            while !*background.borrow_and_update()
+                && subscribers.borrow_and_update().subscribers == 0
+            {
+                tokio::select! {
+                    _ = subscribers.changed() => {},
+                    _ = background.changed() => {},
                 }
             }
             let always_sample = *background.borrow_and_update();
@@ -763,23 +928,37 @@ impl<H: Hardware> LegionService<H> {
                 tokio::select! {
                     biased;
                     _ = background.changed() => break,
-                    _ = self.state.closed(), if !always_sample => break,
-                    _ = ticks.tick() => {
-                        if !always_sample && self.state.receiver_count() == 0 {
+                    _ = subscribers.changed(), if !always_sample => {
+                        if subscribers.borrow().subscribers == 0 {
                             break;
                         }
-                        let poll_gpu = *self.gpu_clients.borrow() > 0;
+                    }
+                    _ = ticks.tick() => {
+                        if !always_sample && subscribers.borrow().subscribers == 0 {
+                            break;
+                        }
+                        let demand = self.telemetry_demand();
+                        let sample_request = SampleRequest {
+                            cpu_freq: demand.cpu_freq,
+                            gpu: gpu::SampleRequest {
+                                metrics: demand.gpu_metrics,
+                                power: demand.gpu_power,
+                                processes: demand.gpu_processes,
+                            },
+                        };
+                        let need_thermal = always_sample || demand.wmi_thermal;
                         let (mut sample, gpu) = if let Some(source) = source.as_mut() {
-                            source.sample(poll_gpu)
+                            source.sample(sample_request)
                         } else {
+                            let poll_gpu = demand.gpu_metrics;
                             (Telemetry {
                                 cpu_percent: Some(21 + sample_number % 12),
-                                cpu_celsius: Some(52 + i32::from(sample_number % 7)),
-                                cpu_mhz: Some(3100 + u32::from(sample_number % 8) * 120),
+                                cpu_celsius: need_thermal.then(|| 52 + i32::from(sample_number % 7)),
+                                cpu_mhz: demand.cpu_freq.then(|| 3100 + u32::from(sample_number % 8) * 120),
                                 gpu_celsius: poll_gpu.then(|| 43 + i32::from(sample_number % 5)),
                                 gpu_percent: poll_gpu.then(|| 15 + sample_number % 10),
                                 gpu_mhz: poll_gpu.then(|| 1440 + u32::from(sample_number % 5) * 45),
-                                gpu_power_mw: poll_gpu.then(|| 18_000 + u32::from(sample_number % 8) * 1800),
+                                gpu_power_mw: demand.gpu_power.then(|| 18_000 + u32::from(sample_number % 8) * 1800),
                                 gpu_vram_percent: poll_gpu.then(|| 12 + sample_number % 17),
                                 gpu_vram_used_mb: poll_gpu.then(|| 8192 * u32::from(12 + sample_number % 17) / 100),
                                 gpu_vram_total_mb: poll_gpu.then_some(8192),
@@ -787,36 +966,42 @@ impl<H: Hardware> LegionService<H> {
                                 memory_used_mb: Some(15_100 + u32::from(sample_number % 6) * 180),
                                 memory_total_mb: Some(32_768),
                                 memory_mhz: Some(5200),
-                                fan1_rpm: Some(1700 + u32::from(sample_number % 4) * 100),
-                                fan2_rpm: Some(1600 + u32::from(sample_number % 4) * 100),
+                                fan1_rpm: need_thermal.then(|| 1700 + u32::from(sample_number % 4) * 100),
+                                fan2_rpm: need_thermal.then(|| 1600 + u32::from(sample_number % 4) * 100),
                                 battery_percent: Some(72),
-                                motherboard_celsius: Some(38),
-                            }, poll_gpu.then(|| legion_common::DiscreteGpu {
+                                motherboard_celsius: need_thermal.then_some(38),
+                            }, demand.gpu_processes.then(|| legion_common::DiscreteGpu {
                                 state: legion_common::GpuRuntimeState::Active,
                                 processes: Some(vec![legion_common::GpuProcess { pid: 1234, name: "MockGpuApp.exe".into() }]),
                             }))
                         };
-                        if let Some(thermal) = &thermal {
-                            if sample_number.is_multiple_of(4) {
-                                sensors = tokio::time::timeout(Duration::from_millis(400), thermal.thermal_readings())
-                                    .await.unwrap_or_default();
+                        if need_thermal {
+                            if let Some(thermal) = &thermal {
+                                if sample_number.is_multiple_of(4) {
+                                    sensors = tokio::time::timeout(Duration::from_millis(400), thermal.thermal_readings())
+                                        .await.unwrap_or_default();
+                                }
+                                sample.cpu_celsius = sensors.cpu_celsius;
+                                sample.fan1_rpm = sensors.fan1_rpm;
+                                sample.motherboard_celsius = sensors.motherboard_celsius;
+                                sample.fan2_rpm = sensors.fan2_rpm;
                             }
-                            sample.cpu_celsius = sensors.cpu_celsius;
-                            sample.fan1_rpm = sensors.fan1_rpm;
-                            sample.motherboard_celsius = sensors.motherboard_celsius;
-                            sample.fan2_rpm = sensors.fan2_rpm;
+                        } else {
+                            sensors = ThermalReadings::default();
                         }
                         self.update_telemetry(sample, gpu);
                         if always_sample && sample_number.is_multiple_of(2) {
                             self.emit(Trigger::Temperature.into());
                         }
-                        if sample_number.is_multiple_of(8) {
-                            self.refresh(false).await;
-                        } else if sample_number.is_multiple_of(2) {
-                            let mut controlled = self.hardware.lock().await;
-                            controlled.0.refresh_white_backlight().await;
-                            controlled.0.refresh_peripheral_locks().await;
-                            self.publish(controlled.2.snapshot(controlled.0.snapshot()));
+                        if demand.control_refresh {
+                            if sample_number.is_multiple_of(8) {
+                                self.refresh(false).await;
+                            } else if sample_number.is_multiple_of(2) {
+                                let mut controlled = self.hardware.lock().await;
+                                controlled.0.refresh_white_backlight().await;
+                                controlled.0.refresh_peripheral_locks().await;
+                                self.publish(controlled.2.snapshot(controlled.0.snapshot()));
+                            }
                         }
                         sample_number = sample_number.wrapping_add(1);
                     }
@@ -825,7 +1010,6 @@ impl<H: Hardware> LegionService<H> {
             drop(source);
             drop(thermal);
             self.update_telemetry(Telemetry::default(), None);
-            needs_idle_trim = true;
             tracing::debug!("telemetry sampling stopped");
         }
     }
@@ -1111,14 +1295,78 @@ async fn only_manual_cpu_overclock_commands_reach_the_device() {
 
 #[cfg(test)]
 #[test]
-fn battery_only_subscription_does_not_request_gpu_samples() {
+fn subscription_demand_tracks_gpu_metrics_processes_and_control_refresh() {
     let service = LegionService::new(legion_hal::MockHardware::default());
     let (_battery, _passive) = service.subscribe(false);
-    assert_eq!(*service.gpu_clients.borrow(), 0);
-    let (dashboard, active) = service.subscribe(true);
-    assert_eq!(*service.gpu_clients.borrow(), 1);
-    drop((dashboard, active));
-    assert_eq!(*service.gpu_clients.borrow(), 0);
+    assert_eq!(service.telemetry_demand(), TelemetryDemand::passive());
+
+    let (overlay, overlay_interest) = service.subscribe_telemetry(TelemetryDemand::overlay(
+        legion_common::overlay::OverlayMetrics {
+            gpu_power: false,
+            ..Default::default()
+        },
+    ));
+    assert!(service.telemetry_demand().gpu_metrics);
+    assert!(!service.telemetry_demand().gpu_power);
+    assert!(!service.telemetry_demand().gpu_processes);
+    assert!(service.telemetry_demand().control_refresh);
+
+    drop((_battery, _passive));
+    assert!(!service.telemetry_demand().control_refresh);
+    assert!(!service.telemetry_demand().wmi_thermal);
+
+    let (gpu_page, gpu_interest) = service.subscribe(true);
+    assert!(service.telemetry_demand().gpu_processes);
+    assert!(service.telemetry_demand().gpu_power);
+    drop((gpu_page, gpu_interest, overlay, overlay_interest));
+    assert_eq!(service.telemetry_demand(), TelemetryDemand::default());
+
+    let dashboard = service.subscribe_telemetry(TelemetryDemand::dashboard());
+    assert!(service.telemetry_demand().gpu_metrics);
+    assert!(!service.telemetry_demand().gpu_power);
+    assert!(!service.telemetry_demand().gpu_processes);
+    drop(dashboard);
+
+    let _power_only = service.subscribe_telemetry(TelemetryDemand::overlay(
+        legion_common::overlay::OverlayMetrics {
+            gpu_mhz: false,
+            gpu_percent: false,
+            gpu_vram_percent: false,
+            gpu_power: true,
+            ..Default::default()
+        },
+    ));
+    assert!(service.telemetry_demand().gpu_power);
+    assert!(!service.telemetry_demand().gpu_metrics);
+}
+
+#[cfg(test)]
+#[test]
+fn concurrent_dashboard_disconnect_and_gpu_subscription_preserve_current_demand() {
+    let service = LegionService::new(legion_hal::MockHardware::default());
+    let handoff = std::sync::Barrier::new(2);
+    let mut stale_reads = 0;
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            for _ in 0..128 {
+                handoff.wait();
+                let gpu_page = service.subscribe(true);
+                handoff.wait();
+                handoff.wait();
+                drop(gpu_page);
+            }
+        });
+        for _ in 0..128 {
+            let dashboard = service.subscribe_telemetry(TelemetryDemand::dashboard());
+            handoff.wait();
+            drop(dashboard);
+            handoff.wait();
+            stale_reads += usize::from(service.telemetry_demand() != TelemetryDemand::full());
+            handoff.wait();
+        }
+    });
+    assert_eq!(stale_reads, 0);
+    assert_eq!(service.telemetry_demand(), TelemetryDemand::default());
 }
 
 #[cfg(test)]
@@ -1165,8 +1413,10 @@ mod idle_trim_tests {
     async fn trims_once_when_idle_and_again_after_client_disconnects() {
         let service = LegionService::new(legion_hal::MockHardware::default());
         let trims = AtomicUsize::new(0);
-        let monitor = service.monitor_with_idle_trim(true, Duration::from_millis(35), || {
-            trims.fetch_add(1, Ordering::SeqCst);
+        let monitor = service.monitor_memory(true, Duration::from_millis(35), |full| {
+            if full {
+                trims.fetch_add(1, Ordering::SeqCst);
+            }
         });
         let scenario = async {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1192,12 +1442,14 @@ mod idle_trim_tests {
     }
 
     #[tokio::test]
-    async fn cancels_on_quick_reconnect_and_defers_while_game_is_active() {
+    async fn cancels_on_quick_reconnect_and_trims_once_after_game_transitions() {
         let service = LegionService::new(legion_hal::MockHardware::default());
         let trims = AtomicUsize::new(0);
         let initial = service.subscribe(false);
-        let monitor = service.monitor_with_idle_trim(true, Duration::from_millis(60), || {
-            trims.fetch_add(1, Ordering::SeqCst);
+        let monitor = service.monitor_memory(true, Duration::from_millis(60), |full| {
+            if full {
+                trims.fetch_add(1, Ordering::SeqCst);
+            }
         });
         let scenario = async {
             tokio::time::sleep(Duration::from_millis(30)).await;
@@ -1207,7 +1459,7 @@ mod idle_trim_tests {
             tokio::time::sleep(Duration::from_millis(90)).await;
             assert_eq!(trims.load(Ordering::SeqCst), 0);
 
-            // Active game without UI/overlay must defer trimming until gameplay ends.
+            // Active game without UI/overlay trims once after settling and does not repeat.
             service.update_game_scheduler_status(GameSchedulerStatus {
                 enabled: true,
                 phase: GameSchedulerPhase::Active,
@@ -1215,15 +1467,54 @@ mod idle_trim_tests {
             });
             drop(reconnected);
             tokio::time::sleep(Duration::from_millis(120)).await;
-            assert_eq!(trims.load(Ordering::SeqCst), 0);
+            assert_eq!(trims.load(Ordering::SeqCst), 1);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(trims.load(Ordering::SeqCst), 1);
 
+            // Returning to idle schedules one fresh post-game trim.
             service.update_game_scheduler_status(GameSchedulerStatus {
                 enabled: true,
                 phase: GameSchedulerPhase::Idle,
                 ..Default::default()
             });
             tokio::time::sleep(Duration::from_millis(130)).await;
-            assert_eq!(trims.load(Ordering::SeqCst), 1);
+            assert_eq!(trims.load(Ordering::SeqCst), 2);
+        };
+        tokio::select! {
+            () = monitor => unreachable!("monitor never exits"),
+            () = scenario => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn persistent_overlay_compacts_once_per_game_transition_with_background_sampling() {
+        let service = LegionService::new(legion_hal::MockHardware::default());
+        let _overlay = service.subscribe_telemetry(TelemetryDemand::default());
+        service.set_background_sampling(true);
+        let (trimmed, mut trims) = tokio::sync::mpsc::unbounded_channel();
+        let delay = Duration::from_millis(75);
+        let monitor = service.monitor_memory(true, delay, |full| trimmed.send(full).unwrap());
+        let scenario = async {
+            for phase in [
+                GameSchedulerPhase::Idle,
+                GameSchedulerPhase::Active,
+                GameSchedulerPhase::Idle,
+            ] {
+                let start = tokio::time::Instant::now();
+                service.update_game_scheduler_status(GameSchedulerStatus {
+                    enabled: true,
+                    phase,
+                    ..Default::default()
+                });
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(2), trims.recv())
+                        .await
+                        .unwrap(),
+                    Some(false)
+                );
+                assert!(start.elapsed() >= delay);
+                assert!(tokio::time::timeout(delay * 2, trims.recv()).await.is_err());
+            }
         };
         tokio::select! {
             () = monitor => unreachable!("monitor never exits"),

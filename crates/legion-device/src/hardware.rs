@@ -454,7 +454,10 @@ impl Hardware for WindowsHardware {
             }
         }
         if self.snapshot.advanced.custom_power.is_some() {
-            self.snapshot.advanced.custom_power_conflicts = self.wmi.tuning_conflicts().await.ok();
+            self.snapshot
+                .advanced
+                .custom_power_conflicts
+                .clone_from(&self.snapshot.conflicts);
             if let Ok(power) = self.wmi.custom_power().await {
                 self.snapshot.advanced.custom_power = Some(power);
             }

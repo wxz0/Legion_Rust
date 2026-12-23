@@ -76,7 +76,12 @@ async fn mock_game_visibility_releases_sampling_and_failed_revisions_preserve_di
     assert!(!runtime.status().exclusive_fullscreen);
     runtime.exclusive_fullscreen_at = Some(Instant::now());
     assert!(runtime.status().exclusive_fullscreen);
-    assert!(runtime.sampling.as_ref().unwrap().gpu);
+    let active_demand = runtime.sampling.as_ref().unwrap().demand;
+    assert!(active_demand.gpu_metrics);
+    assert!(active_demand.gpu_power);
+    assert!(!active_demand.gpu_processes);
+    assert!(!active_demand.control_refresh);
+    assert!(!active_demand.wmi_thermal);
     assert!(runtime.etw.is_none());
 
     let mut without_gpu = config.clone();
@@ -92,7 +97,11 @@ async fn mock_game_visibility_releases_sampling_and_failed_revisions_preserve_di
     ));
     assert_eq!(files.load().unwrap(), config);
     runtime.replace(1, without_gpu.clone()).await.unwrap();
-    assert!(!runtime.sampling.as_ref().unwrap().gpu);
+    let updated_demand = runtime.sampling.as_ref().unwrap().demand;
+    assert!(!updated_demand.gpu_metrics);
+    assert!(!updated_demand.gpu_power);
+    assert!(!updated_demand.gpu_processes);
+    assert!(updated_demand.wmi_thermal);
     assert_eq!(files.load().unwrap(), without_gpu);
 
     service.update_game_scheduler_status(GameSchedulerStatus {

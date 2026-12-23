@@ -151,13 +151,15 @@ enum Demand {
     Game,
     Overlay,
     Dashboard,
+    Gpu,
     Passive,
     Settings,
 }
 
 fn page_demand(page: Page, game_tab: bool, overlay_detail: bool) -> Demand {
     match page {
-        Page::Dashboard | Page::Gpu => Demand::Dashboard,
+        Page::Dashboard => Demand::Dashboard,
+        Page::Gpu => Demand::Gpu,
         Page::Automation if game_tab && overlay_detail => Demand::Overlay,
         Page::Automation if game_tab => Demand::Game,
         Page::Battery | Page::Keyboard => Demand::Passive,
@@ -1400,11 +1402,11 @@ async fn observe_while(client: &Client, events: &ui_channel::Sender<Event>, dema
             }))
             .await;
         },
-        Demand::Dashboard | Demand::Passive => loop {
-            let result = if demand == Demand::Dashboard {
-                client.subscribe().await
-            } else {
-                client.subscribe_with_gpu(false).await
+        Demand::Dashboard | Demand::Gpu | Demand::Passive => loop {
+            let result = match demand {
+                Demand::Dashboard => client.subscribe_with_options(true, false).await,
+                Demand::Gpu => client.subscribe_with_options(true, true).await,
+                _ => client.subscribe_with_gpu(false).await,
             };
             match result {
                 Ok((snapshot, mut subscription)) => {
@@ -2013,6 +2015,7 @@ mod battery_subscription_tests {
         assert!(page_demand(Page::Automation, false, true) == Demand::State);
         assert!(page_demand(Page::PluginView, false, false) == Demand::State);
         assert!(page_demand(Page::Dashboard, true, true) == Demand::Dashboard);
+        assert!(page_demand(Page::Gpu, false, false) == Demand::Gpu);
     }
 
     #[tokio::test]

@@ -36,6 +36,104 @@ impl Drop for IsolatedFiles {
     }
 }
 
+#[test]
+fn periodic_sources_keep_independent_intervals_and_share_the_post_game_delay() {
+    let start = Instant::now();
+    let mut schedule = DiscoverySchedule::new(start);
+    assert_eq!(schedule.take_due(start, Some(1)), (true, Some(1)));
+
+    let library_due = start + Duration::from_secs(120);
+    assert_eq!(schedule.deadline(start, Some(1)), library_due);
+    assert_eq!(schedule.take_due(library_due, Some(1)), (true, None));
+
+    let plugin_due = start + Duration::from_secs(180);
+    assert_eq!(schedule.deadline(library_due, Some(1)), plugin_due);
+    assert_eq!(schedule.take_due(plugin_due, Some(1)), (false, Some(1)));
+
+    let game_exit = start + Duration::from_secs(360);
+    schedule.resume_after = game_exit + POST_GAME_SCAN_DELAY;
+    assert_eq!(schedule.deadline(game_exit, Some(2)), schedule.resume_after);
+    assert_eq!(schedule.take_due(game_exit, Some(2)), (false, None));
+    assert_eq!(
+        schedule.take_due(schedule.resume_after, Some(2)),
+        (true, Some(2))
+    );
+}
+
+#[tokio::test]
+async fn in_flight_discovery_results_do_not_touch_the_library_during_a_game_or_grace_period() {
+    use legion_service::game_scheduler::GameObservation;
+
+    struct TestClock(Instant);
+    impl Clock for TestClock {
+        fn now(&self) -> Instant {
+            self.0
+        }
+    }
+
+    let dir = IsolatedFiles::new();
+    let settings = InteractiveGameFiles::isolated_mock(dir.0.clone());
+    let initial = GameSchedulerConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    settings.save_config(&initial).unwrap();
+    let service = Arc::new(LegionService::new(MockHardware::default()));
+    let (mut runtime, _) =
+        Runtime::initialize(service, settings.clone(), None, true, MockPower::Ac)
+            .await
+            .unwrap();
+    let epoch = runtime.power_epoch;
+    let start = Instant::now();
+    let game = [GameObservation {
+        pid: 42,
+        game: mock_game(),
+    }];
+    let mut discovered = mock_game();
+    discovered.executable = "discovered.exe".into();
+
+    for (observations, at, phase) in [
+        (game.as_slice(), start, GameSchedulerPhase::Active),
+        (
+            &[],
+            start + Duration::from_secs(1),
+            GameSchedulerPhase::RestorePending { remaining_secs: 8 },
+        ),
+        (
+            &[],
+            start + Duration::from_secs(10),
+            GameSchedulerPhase::Idle,
+        ),
+    ] {
+        runtime
+            .scheduler
+            .reconcile(
+                observations,
+                None,
+                &TestClock(at),
+                &runtime.power,
+                &*runtime.service,
+                &runtime.popup,
+            )
+            .await
+            .unwrap();
+        assert_eq!(runtime.scheduler.status().phase, phase);
+        runtime.publish();
+        runtime
+            .apply_periodic_scan(epoch, Some(Ok(vec![discovered.clone()])), None)
+            .await;
+        assert!(runtime.catalog.is_empty());
+        assert_eq!(settings.load_config().unwrap(), initial);
+    }
+    assert!(runtime.discovery_schedule.resume_after >= start + POST_GAME_SCAN_DELAY);
+    runtime.discovery_schedule.resume_after = Instant::now();
+    runtime
+        .apply_periodic_scan(epoch, Some(Ok(vec![discovered])), None)
+        .await;
+    assert_eq!(runtime.catalog.len(), 1);
+    assert_eq!(settings.load_config().unwrap().profiles.len(), 1);
+}
+
 #[tokio::test]
 async fn replacement_is_revision_checked_and_invalid_updates_do_not_touch_disk() {
     let dir = IsolatedFiles::new();

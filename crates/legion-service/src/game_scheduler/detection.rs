@@ -1,6 +1,7 @@
 //! Windows data sources for the scheduler. The Agent decides when to poll in WP-G4.
 use std::io;
 
+use legion_common::GpuProcess;
 use legion_common::game_scheduler::{
     DiscoveredGame, GameMatchTarget, GameSchedulerConfig, GameSource,
 };
@@ -12,18 +13,52 @@ use legion_hal::backends::{
 
 use super::GameObservation;
 
+#[derive(Default)]
 pub struct Detection {
     pub games: Vec<GameObservation>,
     pub foreground_pid: Option<u32>,
+    pub gpu_games: Vec<GpuGameIdentity>,
+    pub gpu_probed: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GpuGameIdentity {
+    pid: u32,
+    creation_time: u64,
 }
 
 /// This is a blocking, read-only pass. Run it from the caller's blocking worker.
 pub fn poll(config: &GameSchedulerConfig, catalog: &[DiscoveredGame]) -> io::Result<Detection> {
+    poll_with_gpu_cache(config, catalog, None)
+}
+
+/// Like [`poll`], optionally reusing a recently probed discrete-GPU PID list instead of
+/// reopening NVAPI on every scheduler tick while a game session is already active.
+pub fn poll_with_gpu_cache(
+    config: &GameSchedulerConfig,
+    catalog: &[DiscoveredGame],
+    cached_gpu_games: Option<&[GpuGameIdentity]>,
+) -> io::Result<Detection> {
+    detect(
+        config,
+        catalog,
+        cached_gpu_games,
+        processes::enumerate_matching,
+        gpu::active_processes_without_wake,
+        || game_store::windows_directory().ok(),
+    )
+}
+
+fn detect(
+    config: &GameSchedulerConfig,
+    catalog: &[DiscoveredGame],
+    cached_gpu_games: Option<&[GpuGameIdentity]>,
+    mut enumerate: impl FnMut(&MatchIndex) -> io::Result<Vec<ProcessInfo>>,
+    probe_gpu: impl FnOnce() -> Option<Vec<GpuProcess>>,
+    windows_directory: impl FnOnce() -> Option<String>,
+) -> io::Result<Detection> {
     if !config.enabled {
-        return Ok(Detection {
-            games: Vec::new(),
-            foreground_pid: None,
-        });
+        return Ok(Detection::default());
     }
     let catalog = if config.detection.use_game_config_store {
         catalog
@@ -41,23 +76,48 @@ pub fn poll(config: &GameSchedulerConfig, catalog: &[DiscoveredGame]) -> io::Res
         };
         index.executables.insert(name.to_lowercase());
     }
-    if config.detection.use_discrete_gpu_processes {
-        index.pids.extend(
-            gpu::active_processes_without_wake()
-                .into_iter()
-                .flatten()
-                .map(|p| p.pid),
-        );
-    }
-    let windows = if index.pids.is_empty() {
-        None
+    let mut gpu_probed = false;
+    let candidates = if config.detection.use_discrete_gpu_processes {
+        let mut reuse = None;
+        if let Some(cached) = cached_gpu_games {
+            index.pids.extend(cached.iter().map(|game| game.pid));
+            let candidates = enumerate(&index)?;
+            if cached.iter().all(|game| {
+                candidates.iter().any(|process| {
+                    process.pid == game.pid && process.creation_time == Some(game.creation_time)
+                })
+            }) {
+                reuse = Some(candidates);
+            }
+        }
+        if let Some(candidates) = reuse {
+            candidates
+        } else {
+            // Replace the PID hints before classifying any candidates from this poll.
+            index.pids = probe_gpu().into_iter().flatten().map(|p| p.pid).collect();
+            gpu_probed = true;
+            enumerate(&index)?
+        }
     } else {
-        game_store::windows_directory().ok()
+        enumerate(&index)?
     };
-    let candidates = processes::enumerate_matching(&index)?;
+    let windows = (!index.pids.is_empty()).then(windows_directory).flatten();
+    let mut gpu_games = Vec::new();
     let games: Vec<_> = candidates
         .into_iter()
-        .filter_map(|process| classify(config, catalog, &index, windows.as_deref(), process))
+        .filter_map(|process| {
+            let creation_time = process.creation_time;
+            let game = classify(config, catalog, &index, windows.as_deref(), process)?;
+            if index.pids.contains(&game.pid)
+                && let Some(creation_time) = creation_time
+            {
+                gpu_games.push(GpuGameIdentity {
+                    pid: game.pid,
+                    creation_time,
+                });
+            }
+            Some(game)
+        })
         .collect();
     let distinct: std::collections::BTreeSet<_> = games
         .iter()
@@ -75,6 +135,8 @@ pub fn poll(config: &GameSchedulerConfig, catalog: &[DiscoveredGame]) -> io::Res
     Ok(Detection {
         games,
         foreground_pid,
+        gpu_games,
+        gpu_probed,
     })
 }
 
@@ -278,6 +340,101 @@ mod tests {
             pid: 42,
             exe_name: name.into(),
             full_path: path.map(Into::into),
+            creation_time: None,
+        }
+    }
+
+    #[test]
+    fn surviving_dgpu_game_reuses_its_cached_identity() {
+        let mut config = GameSchedulerConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        config.detection.use_discrete_gpu_processes = true;
+        let cached = [GpuGameIdentity {
+            pid: 42,
+            creation_time: 100,
+        }];
+        let result = detect(
+            &config,
+            &[],
+            Some(&cached),
+            |index| {
+                assert!(index.pids.contains(&42));
+                let mut game = process("cached.exe", Some(r"C:\Games\cached.exe"));
+                game.creation_time = Some(100);
+                Ok(vec![game])
+            },
+            || panic!("live cached game should not require another GPU probe"),
+            || Some(r"C:\Windows".into()),
+        )
+        .unwrap();
+        assert!(!result.gpu_probed);
+        assert_eq!(result.gpu_games, cached);
+        assert_eq!(result.games[0].game.source, GameSource::DiscreteGpu);
+    }
+
+    #[test]
+    fn exited_or_recycled_dgpu_game_reprobes_in_the_same_pass_with_another_profile_running() {
+        let mut config = GameSchedulerConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        config.detection.use_discrete_gpu_processes = true;
+        config.profiles.push(GameProfile {
+            id: "profile".into(),
+            name: "Profile".into(),
+            enabled: true,
+            match_target: GameMatchTarget::Executable("profile.exe".into()),
+            overrides: GameProfileOverride::default(),
+        });
+        let cached = [GpuGameIdentity {
+            pid: 42,
+            creation_time: 100,
+        }];
+        for recycled in [false, true] {
+            let result = detect(
+                &config,
+                &[],
+                Some(&cached),
+                |index| {
+                    let mut profile = process("profile.exe", Some(r"C:\Games\profile.exe"));
+                    profile.pid = 9;
+                    let mut candidates = vec![profile];
+                    if recycled && index.pids.contains(&42) {
+                        let mut other = process("cached.exe", Some(r"C:\Games\cached.exe"));
+                        other.creation_time = Some(200);
+                        candidates.push(other);
+                    }
+                    if index.pids.contains(&71) {
+                        let mut next = process("next.exe", Some(r"C:\Games\next.exe"));
+                        next.pid = 71;
+                        next.creation_time = Some(300);
+                        candidates.push(next);
+                    }
+                    Ok(candidates)
+                },
+                || {
+                    Some(vec![GpuProcess {
+                        pid: 71,
+                        name: "next.exe".into(),
+                    }])
+                },
+                || Some(r"C:\Windows".into()),
+            )
+            .unwrap();
+            assert!(result.gpu_probed);
+            assert_eq!(
+                result.games.iter().map(|game| game.pid).collect::<Vec<_>>(),
+                [9, 71]
+            );
+            assert_eq!(
+                result.gpu_games,
+                [GpuGameIdentity {
+                    pid: 71,
+                    creation_time: 300
+                }]
+            );
         }
     }
 

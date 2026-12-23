@@ -16,6 +16,7 @@ use legion_common::{
     game_scheduler::{
         DiscoveredGame, GameSchedulerConfig, GameSchedulerPhase, GameSource, MemoryCleanupMode,
     },
+    plugin_discovery::ScanResult,
 };
 use legion_hal::{
     Hardware,
@@ -29,7 +30,7 @@ use legion_service::{
     game_scheduler::{
         Clock, GameScheduler, InteractiveGameFiles, ManualOverrideEvent, PeripheralLock,
         PowerProvider,
-        detection::{self, Detection},
+        detection::{self, Detection, GpuGameIdentity},
     },
     plugin_discovery::Registry,
 };
@@ -39,8 +40,59 @@ use tokio::{
     time::{Instant, sleep_until},
 };
 
-const LIBRARY_SCAN_INTERVAL: Duration = Duration::from_secs(30);
+const LIBRARY_SCAN_INTERVAL: Duration = Duration::from_secs(120);
 const PLUGIN_SCAN_INTERVAL: Duration = Duration::from_secs(180);
+const POST_GAME_SCAN_DELAY: Duration = Duration::from_secs(30);
+const ACTIVE_GPU_PROCESS_PROBE_INTERVAL: Duration = Duration::from_secs(10);
+
+struct DiscoverySchedule {
+    library: Instant,
+    plugins: Instant,
+    resume_after: Instant,
+    plugin_generation: Option<u64>,
+}
+
+impl DiscoverySchedule {
+    fn new(now: Instant) -> Self {
+        Self {
+            library: now,
+            plugins: now,
+            resume_after: now,
+            plugin_generation: None,
+        }
+    }
+
+    fn deadline(&self, now: Instant, generation: Option<u64>) -> Instant {
+        let next_plugin = generation.map(|generation| {
+            if self.plugin_generation == Some(generation) {
+                self.plugins
+            } else {
+                now
+            }
+        });
+        next_plugin
+            .map_or(self.library, |plugins| self.library.min(plugins))
+            .max(self.resume_after)
+    }
+
+    fn take_due(&mut self, now: Instant, generation: Option<u64>) -> (bool, Option<u64>) {
+        if now < self.resume_after {
+            return (false, None);
+        }
+        let library_due = now >= self.library;
+        if library_due {
+            self.library = now + LIBRARY_SCAN_INTERVAL;
+        }
+        let plugins_due = generation.filter(|&generation| {
+            now >= self.plugins || self.plugin_generation != Some(generation)
+        });
+        if plugins_due.is_some() {
+            self.plugins = now + PLUGIN_SCAN_INTERVAL;
+            self.plugin_generation = plugins_due;
+        }
+        (library_due, plugins_due)
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct SchedulerHandle(mpsc::Sender<Command>);
@@ -75,13 +127,13 @@ pub(super) struct Runtime<H> {
     events: broadcast::Receiver<AutomationEvent>,
     overrides: broadcast::Receiver<ManualOverrideEvent>,
     next_poll: Option<Instant>,
-    next_library_scan: Instant,
-    next_plugin_scan: Instant,
-    last_plugin_generation: Option<u64>,
+    discovery_schedule: DiscoverySchedule,
     library_writes_allowed: bool,
     power_epoch: u64,
     detection_failed: bool,
     last_phase: Option<GameSchedulerPhase>,
+    cached_gpu_games: Vec<GpuGameIdentity>,
+    next_gpu_process_probe: Instant,
 }
 
 impl<H: Hardware> Runtime<H> {
@@ -139,13 +191,13 @@ impl<H: Hardware> Runtime<H> {
             },
             commands,
             next_poll: Some(Instant::now()),
-            next_library_scan: Instant::now(),
-            next_plugin_scan: Instant::now(),
-            last_plugin_generation: None,
+            discovery_schedule: DiscoverySchedule::new(Instant::now()),
             library_writes_allowed,
             power_epoch: 0,
             detection_failed: false,
             last_phase: None,
+            cached_gpu_games: Vec::new(),
+            next_gpu_process_probe: Instant::now(),
         };
         runtime.publish();
         Ok((runtime, SchedulerHandle(sender)))
@@ -164,6 +216,12 @@ impl<H: Hardware> Runtime<H> {
                     .chain(self.scheduler.next_wakeup(&RealClock))
                     .min()
             };
+            let scan_deadline = self.discovery_schedule.deadline(
+                Instant::now(),
+                self.discoveries
+                    .as_ref()
+                    .map(|registry| registry.generation()),
+            );
             tokio::select! {
                 _ = &mut shutdown => break,
                 event = self.events.recv() => self.hardware_event(event),
@@ -181,26 +239,22 @@ impl<H: Hardware> Runtime<H> {
                 () = async {
                     match deadline { Some(deadline) => sleep_until(deadline).await, None => pending().await }
                 } => self.tick().await,
-                () = sleep_until(self.next_library_scan), if self.monitors_library() && scans.is_empty() => {
+                () = sleep_until(scan_deadline), if self.periodic_library_scan_allowed() && scans.is_empty() => {
                     self.drain_events();
-                    if self.monitors_library() {
-                        let now = Instant::now();
-                        self.next_library_scan = now + LIBRARY_SCAN_INTERVAL;
-                        let plugin_scan = self.discoveries.as_ref().and_then(|registry| {
-                            let generation = registry.generation();
-                            let due = now >= self.next_plugin_scan
-                                || self.last_plugin_generation != Some(generation);
-                            due.then(|| (registry.clone(), generation))
-                        });
-                        if let Some((_, generation)) = &plugin_scan {
-                            self.next_plugin_scan = now + PLUGIN_SCAN_INTERVAL;
-                            self.last_plugin_generation = Some(*generation);
+                    if self.periodic_library_scan_allowed() {
+                        let registry = self.discoveries.as_ref();
+                        let (library_due, plugin_generation) = self.discovery_schedule.take_due(
+                            Instant::now(), registry.map(|registry| registry.generation())
+                        );
+                        let plugin_scan = registry.cloned().zip(plugin_generation);
+                        if !library_due && plugin_scan.is_none() {
+                            continue;
                         }
                         let store = self.game_store.clone();
                         let mock = self.mock;
                         let epoch = self.power_epoch;
                         scans.spawn_blocking(move || {
-                            let windows = discover_library(mock, &store, true);
+                            let windows = library_due.then(|| discover_library(mock, &store, true));
                             let plugins = match plugin_scan {
                                 Some((registry, generation)) => match registry.scan(false) {
                                     Ok(result) if registry.generation() == generation => Some(result),
@@ -219,35 +273,8 @@ impl<H: Hardware> Runtime<H> {
                 Some(result) = scans.join_next(), if !scans.is_empty() => {
                     self.drain_events();
                     match result {
-                        Ok((epoch, windows, plugins)) if epoch == self.power_epoch && self.monitors_library() => {
-                            let windows = match windows {
-                                Ok(games) => {
-                                    self.catalog = games.clone().into();
-                                    games
-                                }
-                                Err(error) => {
-                                    tracing::debug!(%error, "Windows game catalog unavailable");
-                                    Vec::new()
-                                }
-                            };
-                            let combined: Vec<DiscoveredGame> = match plugins {
-                                Some(plugin_scan) if !plugin_scan.candidates.is_empty() => {
-                                    detection::merge_discovery(windows, plugin_scan, MAX_FRAME)
-                                        .candidates
-                                        .into_iter()
-                                        .map(|item| item.game)
-                                        .collect()
-                                }
-                                _ => windows,
-                            };
-                            if !combined.is_empty()
-                                && let Err(error) = self.save_discovered_games(&combined).await
-                            {
-                                tracing::warn!(%error, "could not save newly discovered games");
-                            }
-                        }
+                        Ok((epoch, windows, plugins)) => self.apply_periodic_scan(epoch, windows, plugins).await,
                         Err(error) => tracing::warn!(%error, "Windows game discovery worker stopped"),
-                        Ok(_) => {}
                     }
                 }
             }
@@ -258,6 +285,56 @@ impl<H: Hardware> Runtime<H> {
         self.library_writes_allowed
             && !self.scheduler.is_suspended()
             && self.scheduler.config().detection.use_game_config_store
+    }
+
+    fn periodic_library_scan_allowed(&self) -> bool {
+        self.monitors_library()
+            && !matches!(
+                self.scheduler.status().phase,
+                GameSchedulerPhase::Active | GameSchedulerPhase::RestorePending { .. }
+            )
+    }
+
+    async fn apply_periodic_scan(
+        &mut self,
+        epoch: u64,
+        windows: Option<io::Result<Vec<DiscoveredGame>>>,
+        plugins: Option<ScanResult>,
+    ) {
+        if epoch != self.power_epoch
+            || !self.periodic_library_scan_allowed()
+            || Instant::now() < self.discovery_schedule.resume_after
+        {
+            return;
+        }
+        let windows = match windows {
+            Some(Ok(games)) => {
+                self.catalog = games.clone().into();
+                Some(games)
+            }
+            Some(Err(error)) => {
+                tracing::debug!(%error, "Windows game catalog unavailable");
+                None
+            }
+            None => None,
+        };
+        let combined = match plugins {
+            Some(scan) if !scan.candidates.is_empty() => detection::merge_discovery(
+                windows.unwrap_or_else(|| self.catalog.to_vec()),
+                scan,
+                MAX_FRAME,
+            )
+            .candidates
+            .into_iter()
+            .map(|item| item.game)
+            .collect(),
+            _ => windows.unwrap_or_default(),
+        };
+        if !combined.is_empty()
+            && let Err(error) = self.save_discovered_games(&combined).await
+        {
+            tracing::warn!(%error, "could not save newly discovered games");
+        }
     }
 
     async fn save_discovered_games(&mut self, games: &[DiscoveredGame]) -> Result<(), ApiError> {
@@ -310,12 +387,14 @@ impl<H: Hardware> Runtime<H> {
                 self.power_epoch = self.power_epoch.wrapping_add(1);
                 self.scheduler.wake();
                 self.next_poll = Some(Instant::now());
-                self.next_library_scan = Instant::now();
-                self.next_plugin_scan = Instant::now();
+                self.next_gpu_process_probe = Instant::now();
+                self.discovery_schedule.library = Instant::now();
+                self.discovery_schedule.plugins = Instant::now();
             }
             Ok(Trigger::OnAc | Trigger::OnBattery)
             | Err(broadcast::error::RecvError::Lagged(_)) => {
                 self.next_poll = Some(Instant::now());
+                self.next_gpu_process_probe = Instant::now();
             }
             _ => {}
         }
@@ -366,23 +445,34 @@ impl<H: Hardware> Runtime<H> {
         }
     }
 
-    async fn detect(&self) -> io::Result<Detection> {
+    async fn detect(&mut self, force_gpu_probe: bool) -> io::Result<Detection> {
         let mut config = self.scheduler.config().clone();
         if !config.enabled {
-            return Ok(Detection {
-                games: Vec::new(),
-                foreground_pid: None,
-            });
+            self.cached_gpu_games.clear();
+            return Ok(Detection::default());
         }
         if self.mock {
             // Mock may match explicitly configured test processes, but never loads NVAPI or HKCU game sources.
             config.detection.use_game_config_store = false;
             config.detection.use_discrete_gpu_processes = false;
         }
+        let now = Instant::now();
+        let reuse_gpu_games = !force_gpu_probe
+            && config.detection.use_discrete_gpu_processes
+            && self.scheduler.status().phase == GameSchedulerPhase::Active
+            && now < self.next_gpu_process_probe;
+        let cached = reuse_gpu_games.then(|| self.cached_gpu_games.clone());
         let catalog = self.catalog.clone();
-        tokio::task::spawn_blocking(move || detection::poll(&config, &catalog))
-            .await
-            .map_err(io::Error::other)?
+        let detection = tokio::task::spawn_blocking(move || {
+            detection::poll_with_gpu_cache(&config, &catalog, cached.as_deref())
+        })
+        .await
+        .map_err(io::Error::other)??;
+        self.cached_gpu_games.clone_from(&detection.gpu_games);
+        if detection.gpu_probed {
+            self.next_gpu_process_probe = Instant::now() + ACTIVE_GPU_PROCESS_PROBE_INTERVAL;
+        }
+        Ok(detection)
     }
 
     async fn tick(&mut self) {
@@ -391,7 +481,7 @@ impl<H: Hardware> Runtime<H> {
             return;
         }
         let epoch = self.power_epoch;
-        let result = self.detect().await;
+        let result = self.detect(false).await;
         self.drain_events();
         if self.scheduler.is_suspended() || self.power_epoch != epoch {
             // An observation taken before suspend is not authoritative after waking.
@@ -444,6 +534,13 @@ impl<H: Hardware> Runtime<H> {
             != Some(std::mem::discriminant(&status.phase))
         {
             tracing::info!(?previous, phase = ?status.phase, active_games = status.active_games.len(), "game scheduler phase changed");
+            if matches!(
+                previous,
+                Some(GameSchedulerPhase::Active | GameSchedulerPhase::RestorePending { .. })
+            ) && status.phase == GameSchedulerPhase::Idle
+            {
+                self.discovery_schedule.resume_after = Instant::now() + POST_GAME_SCAN_DELAY;
+            }
         }
         // The full process set remains available to arbitration and memory protection.
         status.active_games.truncate(24);
@@ -467,10 +564,11 @@ impl<H: Hardware> Runtime<H> {
                 }
                 let was_monitoring = self.monitors_library();
                 self.persist_config(*config).await?;
+                self.next_gpu_process_probe = Instant::now();
                 self.library_writes_allowed = true;
                 if !was_monitoring && self.monitors_library() {
-                    self.next_library_scan = Instant::now();
-                    self.next_plugin_scan = Instant::now();
+                    self.discovery_schedule.library = Instant::now();
+                    self.discovery_schedule.plugins = Instant::now();
                 }
                 self.tick().await;
             }
@@ -494,7 +592,7 @@ impl<H: Hardware> Runtime<H> {
                 let protected: BTreeSet<_> = if self.mock {
                     BTreeSet::new()
                 } else {
-                    self.detect()
+                    self.detect(true)
                         .await
                         .map_err(backend)?
                         .games

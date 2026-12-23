@@ -183,6 +183,9 @@ pub struct Request {
     pub lifecycle: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plugin_game_discovery: bool,
+    /// Opt out of discrete-GPU process enumeration on `state.subscribe` when only metrics are needed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gpu_metrics_only: bool,
     #[serde(flatten)]
     pub call: Call,
 }
@@ -734,6 +737,7 @@ mod game_scheduler_compatibility {
                 include_steam: false,
                 lifecycle: false,
                 plugin_game_discovery: false,
+                gpu_metrics_only: false,
                 call,
             })
             .unwrap();
@@ -886,6 +890,7 @@ fn overlay_methods_round_trip_in_v1_and_old_extensions_ignore_overlay() {
             include_steam: false,
             lifecycle: false,
             plugin_game_discovery: false,
+            gpu_metrics_only: false,
             call,
         };
         let json = serde_json::to_value(request).unwrap();
@@ -941,6 +946,7 @@ fn plugin_ui_action_and_snapshot_extensions_round_trip_in_v1() {
         include_steam: false,
         lifecycle: true,
         plugin_game_discovery: false,
+        gpu_metrics_only: false,
         call: Call::PluginUiAction {
             plugin_id: "quick-controls".into(),
             view_id: "main".into(),
