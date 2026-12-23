@@ -10,6 +10,24 @@ All notable changes to **Legion Rust** are documented in this file. The format i
 
 ---
 
+## [0.1.9] - 2026-12-23
+
+See [release-notes/v0.1.9.md](../../release-notes/v0.1.9.md).
+
+### Changed
+
+- Plugins and Extensions now has Installed, Marketplace, and Local Plugins tabs. Search plugins, view versions and status, and manage official and local plugins together under Installed. The Marketplace fetches its catalog on first entry and offers a retry if the request fails.
+- Settings groups general preferences, startup, Lenovo software, and diagnostics. The update card shows the app version, update progress, and download or install controls. The Lenovo software details open automatically when a suite is running.
+- The game overlay requests telemetry for enabled metrics and reduces the work needed to render text and calculate 1% low FPS. The desktop app enumerates discrete GPU processes only when it needs to display them.
+- Periodic game library scans pause during gameplay and resume after a 30-second delay. The built-in game library now scans every two minutes.
+
+### Fixed
+
+- Real-time CPU clocks use Windows kernel processor performance data where available and fall back to the OS-reported frequency.
+- Improved discrete GPU game detection when switching games. The scheduler refreshes stale process identities to avoid treating an exited game or a reused PID as an active game.
+
+---
+
 ## [0.1.8] - 2026-12-22
 
 See [release-notes/v0.1.8.md](../../release-notes/v0.1.8.md).
@@ -108,7 +126,8 @@ See [release-notes/v0.1.3.md](../../release-notes/v0.1.3.md).
 
 ---
 
-[Unreleased]: https://github.com/wxz0/Legion_Rust/compare/v0.1.8...HEAD
+[Unreleased]: https://github.com/wxz0/Legion_Rust/compare/v0.1.9...HEAD
+[0.1.9]: https://github.com/wxz0/Legion_Rust/compare/v0.1.8...v0.1.9
 [0.1.8]: https://github.com/wxz0/Legion_Rust/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/wxz0/Legion_Rust/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/wxz0/Legion_Rust/compare/v0.1.5...v0.1.6

@@ -10,6 +10,24 @@
 
 ---
 
+## [0.1.9] - 2026-12-23
+
+详见 [release-notes/v0.1.9.md](release-notes/v0.1.9.md)。
+
+### Changed
+
+- 「插件与扩展」新增「已安装」「插件市场」「本地插件」三个页签。可搜索插件、查看版本和状态，并在「已安装」统一管理官方与本地插件。首次进入市场会自动获取目录，失败后可手动重试。
+- 「设置」按常规、启动、联想官方软件、关于与诊断组织选项。页面顶部集中显示应用版本、更新进度及下载或安装入口。检测到联想官方软件正在运行时，会自动展开对应详情。
+- 游戏悬浮窗按已开启的指标请求监控数据，并减少文字绘制和 1% Low 帧率计算的开销。桌面端只在需要显示时枚举独显进程。
+- 游戏运行期间暂停定期游戏库扫描，游戏结束后延迟 30 秒恢复。内置游戏库的定期扫描间隔调为 2 分钟。
+
+### Fixed
+
+- 实时 CPU 频率优先使用 Windows 内核提供的处理器性能数据。数据不可用时回退到系统报告的频率。
+- 改善游戏切换时的独显进程识别。缓存身份失效时会重新探测，避免把已退出或 PID 被复用的进程继续识别为游戏。
+
+---
+
 ## [0.1.8] - 2026-12-22
 
 详见 [release-notes/v0.1.8.md](release-notes/v0.1.8.md)。
@@ -108,7 +126,8 @@
 
 ---
 
-[Unreleased]: https://github.com/wxz0/Legion_Rust/compare/v0.1.8...HEAD
+[Unreleased]: https://github.com/wxz0/Legion_Rust/compare/v0.1.9...HEAD
+[0.1.9]: https://github.com/wxz0/Legion_Rust/compare/v0.1.8...v0.1.9
 [0.1.8]: https://github.com/wxz0/Legion_Rust/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/wxz0/Legion_Rust/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/wxz0/Legion_Rust/compare/v0.1.5...v0.1.6
