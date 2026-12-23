@@ -574,13 +574,130 @@ fn plugins_page_stays_focused_and_bios_quirks_live_in_settings() {
     assert!(find("运行日志").is_none());
     assert!(find("插件运行日志").is_none());
     assert!(find("生效的 BIOS 规则").is_none());
+    // No plugins yet: the page opens on the market tab.
     assert!(find("刷新目录").is_some());
+    assert!(find("重新读取").is_none());
+    let tab = |label| {
+        ElementHandle::find_by_accessible_label(&window, label)
+            .find(|el| el.accessible_role() == Some(AccessibleRole::Tab))
+            .unwrap()
+    };
+    tab("已安装").mock_single_click(PointerEventButton::Left);
     assert!(find("重新读取").is_some());
+    assert!(find("刷新目录").is_none());
+    tab("本地插件").mock_single_click(PointerEventButton::Left);
     assert!(find("导入本地插件").is_some());
+    assert!(find("允许本地未签名插件").is_some());
 
     device.set_page(Page::Settings);
     assert!(find("生效的 BIOS 规则").is_some());
+    // Rules stay folded behind a one-line summary until expanded.
+    assert!(find("1 条规则生效").is_some());
+    assert!(find("quirk: demo-bios-rule").is_none());
+    find("详情 生效的 BIOS 规则")
+        .unwrap()
+        .mock_single_click(PointerEventButton::Left);
     assert!(find("quirk: demo-bios-rule").is_some());
+}
+
+#[test]
+fn settings_expands_running_lenovo_software_by_default() {
+    i_slint_backend_testing::init_no_event_loop();
+    let window = AppWindow::new().unwrap();
+    window.window().set_size(PhysicalSize::new(1020, 1400));
+    window.show().unwrap();
+    let device = window.global::<Device>();
+    device.set_connected(true);
+    device.set_host_supported(true);
+    device.set_conflict_suites(crate::bindings::model([crate::ConflictRow {
+        id: 1,
+        name: "Lenovo Vantage".into(),
+        status: "运行中".into(),
+        can_stop: true,
+    }]));
+    device.set_can_stop_all_conflicts(true);
+    device.set_page(Page::Settings);
+    let find = |label| ElementHandle::find_by_accessible_label(&window, label).next();
+    // Coming from the dashboard's "去关闭" shows the running suite straight away.
+    assert!(find("Lenovo Vantage").is_some());
+    assert!(find("终止").is_some());
+    find("详情 正在运行的官方软件")
+        .unwrap()
+        .mock_single_click(PointerEventButton::Left);
+    assert!(find("Lenovo Vantage").is_none());
+}
+
+#[test]
+fn plugin_search_matches_case_insensitively() {
+    use crate::release_controls::plugin_matches;
+    assert!(plugin_matches("", "游戏库扫描"));
+    assert!(plugin_matches("  ", "anything"));
+    assert!(plugin_matches("steam", "从 Steam、Epic 读取"));
+    assert!(plugin_matches("游戏", "游戏库扫描 game-library"));
+    assert!(!plugin_matches("gog", "游戏库扫描 game-library"));
+}
+
+#[test]
+fn plugin_market_auto_fetches_once_and_offers_retry_after_failure() {
+    i_slint_backend_testing::init_no_event_loop();
+    let window = AppWindow::new().unwrap();
+    window.window().set_size(PhysicalSize::new(1020, 1200));
+    window.show().unwrap();
+    let device = window.global::<Device>();
+    let fetches = Rc::new(Cell::new(0));
+    let counter = fetches.clone();
+    device.on_release_action(move |action| {
+        if action == ReleaseAction::Catalog {
+            counter.set(counter.get() + 1);
+        }
+    });
+    // No plugins installed: the market tab opens and fetches the catalog by itself.
+    device.set_page(Page::Plugins);
+    let find = |label| ElementHandle::find_by_accessible_label(&window, label).next();
+    // Looking the page up instantiates it, which runs its `init`.
+    assert!(find("刷新目录").is_some());
+    assert_eq!(fetches.get(), 1);
+
+    let tab = |label| {
+        ElementHandle::find_by_accessible_label(&window, label)
+            .find(|el| el.accessible_role() == Some(AccessibleRole::Tab))
+            .unwrap()
+    };
+    device.set_registry_catalog_error("插件目录的签名校验没通过。".into());
+    device.set_registry_catalog_error_detail("release build has no valid public key".into());
+    assert!(find("重试").is_some());
+    // A failed fetch is not retried just by switching tabs.
+    tab("已安装").mock_single_click(PointerEventButton::Left);
+    tab("插件市场").mock_single_click(PointerEventButton::Left);
+    assert_eq!(fetches.get(), 1);
+    find("重试")
+        .unwrap()
+        .mock_single_click(PointerEventButton::Left);
+    assert_eq!(fetches.get(), 2);
+}
+
+#[test]
+fn plugins_page_opens_installed_tab_when_plugins_exist() {
+    i_slint_backend_testing::init_no_event_loop();
+    let window = AppWindow::new().unwrap();
+    window.window().set_size(PhysicalSize::new(1020, 1200));
+    window.show().unwrap();
+    let device = window.global::<Device>();
+    device.set_connected(true);
+    device.set_installed_plugins(crate::bindings::model([crate::InstalledPluginRow {
+        id: "game-library".into(),
+        name: "游戏库扫描".into(),
+        version: "2.0.0".into(),
+        kind: "game_discovery".into(),
+        trust: "官方签名".into(),
+        enabled: true,
+        ..Default::default()
+    }]));
+    device.set_page(Page::Plugins);
+    let find = |label| ElementHandle::find_by_accessible_label(&window, label).next();
+    assert!(find("启用游戏库扫描").is_some());
+    assert!(find("重新读取").is_some());
+    assert!(find("刷新目录").is_none());
 }
 
 #[test]
@@ -613,8 +730,13 @@ fn discovery_plugin_slot_lives_in_game_scheduler_and_hides_when_disabled() {
     device.set_page(Page::Plugins);
     assert!(find("启用社区游戏发现").is_some());
     assert!(find("前往游戏调度").is_some());
-    assert!(find("卸载").is_some());
     assert!(find("添加目录").is_none());
+    // Details (and uninstall) stay folded until the row is expanded.
+    assert!(find("卸载").is_none());
+    find("详情 社区游戏发现")
+        .unwrap()
+        .mock_single_click(PointerEventButton::Left);
+    assert!(find("卸载").is_some());
 
     // Inline uninstall confirmation avoids blocking Win32 modal dialogs inside click handlers.
     let uninstalled = Rc::new(RefCell::new(String::new()));

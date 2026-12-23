@@ -1,119 +1,270 @@
 import { Device, ReleaseAction } from "../model.slint";
 import { Theme } from "../theme/tokens.slint";
-import { Action, Detail, Divider, Heading, InfoRow, Panel, SegmentedControl, SettingRow, ToggleRow } from "../components/controls.slint";
+import { Action, Detail, Divider, InfoRow, Panel, SegmentedControl, ToggleSwitch } from "../components/controls.slint";
+
+// 组标题：卡片组上方的小字。
+component GroupTitle inherits Text {
+    color: Theme.muted; font-size: Theme.font-detail; font-weight: 600;
+}
+
+// 设置的一行：图标、名字、一句说明，右侧放控件；可展开的行点空白处展开。
+component SettingItem inherits Rectangle {
+    in property <string> symbol;
+    in property <string> title;
+    in property <string> description;
+    in property <color> description-color: Theme.muted;
+    in property <color> tint: Theme.accent;
+    in property <bool> expandable;
+    in property <bool> expanded;
+    callback clicked();
+    background: touch.has-hover && root.expandable ? Theme.hover : transparent;
+    animate background { duration: 100ms; easing: ease-out; }
+    border-radius: Theme.control-radius;
+    accessible-role: button;
+    accessible-label: root.expandable ? "详情 " + root.title : "";
+    accessible-expandable: root.expandable;
+    accessible-expanded: root.expanded;
+    accessible-action-default => { if (root.expandable) { root.clicked(); } }
+    touch := TouchArea {
+        enabled: root.expandable; mouse-cursor: root.expandable ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+    HorizontalLayout {
+        padding: 12px; spacing: 14px; min-height: 60px;
+        VerticalLayout {
+            alignment: center; horizontal-stretch: 0;
+            Text {
+                width: 22px; text: root.symbol; font-family: "Segoe Fluent Icons"; font-size: 18px;
+                color: root.tint; horizontal-alignment: center;
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1; spacing: 2px; alignment: center;
+            Text { text: root.title; color: Theme.primary; font-size: Theme.font-body; }
+            if root.description != "": Text {
+                text: root.description; color: root.description-color; font-size: Theme.font-detail;
+                wrap: word-wrap;
+            }
+        }
+        VerticalLayout {
+            alignment: center; horizontal-stretch: 0;
+            HorizontalLayout { spacing: 8px; @children }
+        }
+        if root.expandable: VerticalLayout {
+            alignment: center; horizontal-stretch: 0;
+            Text {
+                width: 16px; font-family: "Segoe Fluent Icons"; font-size: 11px; color: Theme.muted;
+                horizontal-alignment: center; text: root.expanded ? "\u{E70E}" : "\u{E70D}";
+            }
+        }
+    }
+}
+
+// 展开后的内容：和名字左对齐。
+component ItemDetails inherits VerticalLayout {
+    padding-left: 48px; padding-right: 14px; padding-bottom: 12px; spacing: 6px;
+    @children
+}
 
 export component SettingsPage inherits VerticalLayout {
-    spacing: Theme.gap;
-    if Device.link-power-plans-supported: Panel {
-        VerticalLayout {
-            padding: 16px; spacing: 10px;
-            Heading { text: "电源计划"; }
-            ToggleRow {
-                title: "切换模式时联动电源计划";
-                checked: Device.link-power-plans;
-                enabled: Device.connected && !Device.busy;
-                toggled(value) => { Device.set-link-power-plans(value); }
+    property <string> open-id;
+    // 有官方软件在跑时，默认把那一项展开（从首页「去关闭」跳过来能直接看到）。
+    property <bool> conflicts-open: root.open-id == "conflicts" || (root.open-id == "" && Device.can-stop-all-conflicts);
+    spacing: 8px;
+    alignment: start;
+
+    function toggle(id: string) {
+        root.open-id = root.open-id == id ? "-" : id;
+    }
+
+    // ── 更新卡片 ─────────────────────────────────────────────────
+    Panel {
+        HorizontalLayout {
+            padding: 16px; spacing: 14px;
+            Rectangle {
+                width: 48px; height: 48px; border-radius: 12px;
+                background: Device.release-available ? Theme.accent : Theme.accent-subtle;
+                Text {
+                    text: Device.release-available ? "\u{E896}" : "\u{E895}";
+                    font-family: "Segoe Fluent Icons"; font-size: 22px;
+                    color: Device.release-available ? Theme.switch-thumb-on : Theme.accent;
+                    horizontal-alignment: center; vertical-alignment: center;
+                }
             }
-            Detail {
-                text: "切到安静、均衡、野兽模式时，同时切换到联想对应的电源计划。自定义模式使用配置里选的电源计划。";
+            VerticalLayout {
+                horizontal-stretch: 1; spacing: 4px; alignment: center;
+                Text {
+                    text: "Legion Rust" + (Device.app-version != "" ? " v" + Device.app-version : "");
+                    color: Theme.primary; font-size: Theme.font-heading; font-weight: 650;
+                }
+                HorizontalLayout {
+                    spacing: 6px; alignment: start;
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 6px; height: 6px; border-radius: 3px;
+                            background: Device.release-error ? Theme.warning
+                                : Device.release-available ? Theme.accent
+                                : Device.release-busy ? Theme.muted
+                                : Theme.positive;
+                        }
+                    }
+                    Text {
+                        font-size: Theme.font-detail; wrap: word-wrap; horizontal-stretch: 1;
+                        color: Device.release-error ? Theme.warning
+                            : Device.release-available ? Theme.accent
+                            : Theme.muted;
+                        text: Device.release-status != "" ? Device.release-status
+                            : Device.release-available ? "有新版本 v" + Device.release-version
+                            : "点击「检查更新」查看是否有新版本。";
+                    }
+                }
+                if Device.release-downloading: VerticalLayout {
+                    spacing: 4px; padding-top: 4px;
+                    Rectangle {
+                        height: 6px; border-radius: 3px; background: Theme.switch-track; clip: true;
+                        Rectangle {
+                            x: 0; width: parent.width * max(0, min(1, Device.release-progress));
+                            border-radius: 3px; background: Theme.accent;
+                        }
+                    }
+                    if Device.release-progress-text != "": Detail { text: Device.release-progress-text; }
+                }
+            }
+            VerticalLayout {
+                alignment: center; horizontal-stretch: 0;
+                HorizontalLayout {
+                    spacing: 8px;
+                    if Device.release-cancellable: Action {
+                        label: "取消"; activated => { Device.release-action(ReleaseAction.cancel); }
+                    }
+                    if Device.release-available: Action {
+                        label: "查看更新内容"; activated => { Device.release-action(ReleaseAction.open-dialog); }
+                    }
+                    if Device.release-available && !Device.release-prepared: Action {
+                        label: "下载安装包"; primary: true; enabled: !Device.release-busy;
+                        activated => { Device.release-action(ReleaseAction.download); }
+                    }
+                    if Device.release-prepared: Action {
+                        label: "安装更新"; primary: true; enabled: !Device.release-busy;
+                        activated => { Device.release-action(ReleaseAction.open-dialog); }
+                    }
+                    if !Device.release-available: Action {
+                        label: "检查更新"; enabled: !Device.release-busy;
+                        activated => { Device.release-action(ReleaseAction.check); }
+                    }
+                }
             }
         }
     }
+
+    // ── 常规 ─────────────────────────────────────────────────────
+    Rectangle { height: 6px; }
+    GroupTitle { text: "常规"; }
     Panel {
         VerticalLayout {
-            padding: 16px; spacing: 10px;
-            Heading { text: "主程序更新"; }
-            if Device.app-version != "": Detail { text: "当前版本 v" + Device.app-version; }
-            ToggleRow {
-                title: "启动时自动检查更新";
-                checked: Device.auto-check-update;
-                toggled(value) => { Device.set-auto-check-update(value); }
-            }
-            if Device.release-status != "": Detail { text: Device.release-status; wrap: word-wrap; }
-            HorizontalLayout {
-                alignment: start; spacing: 8px;
-                Action { label: "检查更新"; enabled: !Device.release-busy; activated => { Device.release-action(ReleaseAction.check); } }
-                if Device.release-available: Action {
-                    label: "查看更新内容"; activated => { Device.release-action(ReleaseAction.open-dialog); }
-                }
-                if Device.release-available && !Device.release-prepared: Action {
-                    label: "下载安装包"; enabled: !Device.release-busy; activated => { Device.release-action(ReleaseAction.download); }
-                }
-                if Device.release-prepared: Action {
-                    label: "安装更新"; enabled: !Device.release-busy; activated => { Device.release-action(ReleaseAction.open-dialog); }
-                }
-                if Device.release-cancellable: Action {
-                    label: "取消"; activated => { Device.release-action(ReleaseAction.cancel); }
-                }
-            }
-        }
-    }
-    Panel {
-        VerticalLayout {
-            padding: 16px; spacing: 10px;
-            Heading { text: "外观"; }
-            HorizontalLayout {
-                spacing: 8px; alignment: start;
+            padding: 4px;
+            SettingItem {
+                symbol: "\u{E790}"; title: "外观"; description: "界面使用的颜色";
                 SegmentedControl {
                     options: ["跟随系统", "白天", "夜间"];
                     value: Device.theme-mode;
                     selected(i) => { Device.set-theme(i); }
                 }
             }
-        }
-    }
-    Panel {
-        VerticalLayout {
-            padding: 16px; spacing: 10px;
-            HorizontalLayout {
-                spacing: 8px;
-                Heading { text: "驱动与服务"; horizontal-stretch: 1; vertical-alignment: center; }
-                Action { label: "打开服务"; activated => { Device.open-services(); } }
-                Action {
-                    label: "导出诊断报告"; enabled: Device.connected;
-                    activated => { Device.export-report(); }
+            if Device.link-power-plans-supported: Divider {}
+            if Device.link-power-plans-supported: SettingItem {
+                symbol: "\u{E945}"; title: "切换模式时联动电源计划";
+                description: "安静、均衡、野兽模式同时换成联想对应的电源计划；自定义模式用配置里选的计划。";
+                ToggleSwitch {
+                    label: "切换模式时联动电源计划";
+                    checked: Device.link-power-plans;
+                    enabled: Device.connected && !Device.busy;
+                    toggled(value) => { Device.set-link-power-plans(value); }
                 }
             }
-            if Device.identity != "": Detail { text: Device.identity; }
-            if Device.drivers.length == 0: Detail { text: Device.mock ? "模拟模式" : "正在检测..."; }
-            for row in Device.drivers: InfoRow { label: row.label; value: row.value; }
+            Divider {}
+            SettingItem {
+                symbol: "\u{E895}"; title: "启动时自动检查更新"; description: "启动时检查一次，之后约每 3 小时检查一次。";
+                ToggleSwitch {
+                    label: "启动时自动检查更新";
+                    checked: Device.auto-check-update;
+                    toggled(value) => { Device.set-auto-check-update(value); }
+                }
+            }
         }
     }
+
+    // ── 启动 ─────────────────────────────────────────────────────
+    Rectangle { height: 6px; }
+    GroupTitle { text: "启动"; }
     Panel {
         VerticalLayout {
-            padding: 16px; spacing: 8px;
-            Heading { text: "生效的 BIOS 规则"; }
-            if Device.quirks.length == 0: Detail { text: "当前没有匹配的兼容规则。"; }
-            for rule in Device.quirks: Detail { text: rule; }
+            padding: 4px;
+            if Device.host-supported: SettingItem {
+                symbol: "\u{E9F5}"; title: "登录时启动后台 Agent";
+                description: Device.agent-autostart < 0 ? "无法读取后台自启状态。"
+                    : Device.agent-autostart != 1 && Device.agent-autostart-blocker != "" ? Device.agent-autostart-blocker
+                    : "托盘、自动调度和游戏识别都靠它在后台运行。";
+                description-color: Device.agent-autostart < 0
+                    || (Device.agent-autostart != 1 && Device.agent-autostart-blocker != "") ? Theme.warning : Theme.muted;
+                if Device.agent-autostart >= 0: ToggleSwitch {
+                    label: "登录时启动后台 Agent";
+                    checked: Device.agent-autostart == 1;
+                    enabled: Device.connected && !Device.busy && Device.agent-autostart-can-toggle;
+                    toggled(value) => { Device.set-agent-autostart(value); }
+                }
+            }
+            if Device.host-supported: Divider {}
+            SettingItem {
+                symbol: "\u{E7F4}"; title: "开机自动打开界面"; description: "登录 Windows 后自动打开这个窗口。";
+                ToggleSwitch {
+                    label: "开机自动打开界面";
+                    checked: Device.autostart;
+                    toggled(value) => { Device.set-autostart(value); }
+                }
+            }
         }
     }
+
+    // ── 联想官方软件 ─────────────────────────────────────────────
+    if Device.host-supported: Rectangle { height: 6px; }
+    if Device.host-supported: GroupTitle { text: "联想官方软件"; }
     if Device.host-supported: Panel {
         VerticalLayout {
-            padding: 16px; spacing: 10px;
-            HorizontalLayout {
-                spacing: 8px;
-                Heading { text: "联想官方软件"; horizontal-stretch: 1; vertical-alignment: center; }
+            padding: 4px;
+            SettingItem {
+                symbol: Device.can-stop-all-conflicts ? "\u{E7BA}" : "\u{E946}";
+                tint: Device.can-stop-all-conflicts ? Theme.warning : Theme.accent;
+                title: "正在运行的官方软件";
+                description: Device.conflict-suites.length == 0 ? "未检测到已安装的联想官方软件。"
+                    : Device.can-stop-all-conflicts ? "官方软件运行时会抢占控制权，可以在这里结束它们。"
+                    : "已安装 " + Device.conflict-suites.length + " 个，当前都没有运行。";
+                description-color: Device.can-stop-all-conflicts ? Theme.warning : Theme.muted;
+                expandable: Device.conflict-suites.length > 0;
+                expanded: root.conflicts-open;
+                clicked => { root.open-id = root.conflicts-open ? "-" : "conflicts"; }
                 if Device.can-stop-all-conflicts: Action {
                     label: "全部终止"; danger: true;
                     enabled: Device.connected && !Device.busy;
                     activated => { Device.stop-all-conflicts(); }
                 }
                 Action {
-                    label: "刷新"; enabled: Device.connected && !Device.busy;
+                    symbol: "\u{E72C}"; icon-only: true; label: "刷新";
+                    enabled: Device.connected && !Device.busy;
                     activated => { Device.refresh-host-settings(); }
                 }
             }
-            Detail { text: "官方软件运行期间会占用控制权，可在此直接结束其程序与服务。"; }
-            if Device.conflict-suites.length == 0: Detail { text: "未检测到已安装的联想官方软件。"; }
-            for row[index] in Device.conflict-suites: VerticalLayout {
-                spacing: 8px;
-                if index > 0: Divider {}
-                SettingRow {
-                    title: row.name;
-                    Detail {
-                        text: row.status;
+            if root.conflicts-open && Device.conflict-suites.length > 0: ItemDetails {
+                for row[index] in Device.conflict-suites: HorizontalLayout {
+                    spacing: 10px; min-height: 36px;
+                    Text {
+                        text: row.name; color: Theme.primary; font-size: Theme.font-detail;
+                        vertical-alignment: center; horizontal-stretch: 1;
+                    }
+                    Text {
+                        text: row.status; font-size: Theme.font-detail; vertical-alignment: center;
                         color: row.can-stop ? Theme.warning : Theme.muted;
-                        vertical-alignment: center;
                     }
                     if row.can-stop: Action {
                         label: "终止"; danger: true;
@@ -122,14 +273,15 @@ export component SettingsPage inherits VerticalLayout {
                     }
                 }
             }
-        }
-    }
-    if Device.host-supported: Panel {
-        VerticalLayout {
-            padding: 16px; spacing: 10px;
-            HorizontalLayout {
-                spacing: 8px;
-                Heading { text: "联想开机自启"; horizontal-stretch: 1; vertical-alignment: center; }
+            Divider {}
+            SettingItem {
+                symbol: "\u{E7E8}"; title: "联想开机自启";
+                description: !Device.lenovo-startup-known ? "暂时无法读取开机自启项。"
+                    : Device.lenovo-startup-items.length == 0 ? "未发现联想开机自启项。"
+                    : "共 " + Device.lenovo-startup-items.length + " 项。禁用后会停止 Vantage、Legion Zone 后台服务，恢复时还原。";
+                expandable: Device.lenovo-startup-items.length > 0;
+                expanded: root.open-id == "startup";
+                clicked => { root.toggle("startup"); }
                 if Device.lenovo-startup-can-pause: Action {
                     label: "禁用自启"; danger: true;
                     enabled: Device.connected && !Device.busy;
@@ -141,32 +293,54 @@ export component SettingsPage inherits VerticalLayout {
                     activated => { Device.manage-lenovo-startup(false); }
                 }
             }
-            Detail { text: "禁用识别到的开机和登录启动项，停止对应的 Vantage、Legion Zone 后台服务。恢复时会还原原启动类型。"; }
-            if !Device.lenovo-startup-known: Detail { text: "暂时无法读取开机自启项。"; }
-            if Device.lenovo-startup-known && Device.lenovo-startup-items.length == 0: Detail { text: "未发现联想开机自启项。"; }
-            for item in Device.lenovo-startup-items: InfoRow { label: item.label; value: item.value; }
+            if root.open-id == "startup": ItemDetails {
+                for item in Device.lenovo-startup-items: InfoRow { label: item.label; value: item.value; }
+            }
         }
     }
+
+    // ── 关于与诊断 ───────────────────────────────────────────────
+    Rectangle { height: 6px; }
+    GroupTitle { text: "关于与诊断"; }
     Panel {
         VerticalLayout {
-            padding: 16px; spacing: 10px;
-            Heading { text: "启动设置"; }
-            if Device.host-supported: VerticalLayout {
-                spacing: 8px;
-                if Device.agent-autostart >= 0: ToggleRow {
-                    title: "登录时启动后台 Agent";
-                    checked: Device.agent-autostart == 1;
-                    enabled: Device.connected && !Device.busy && Device.agent-autostart-can-toggle;
-                    toggled(value) => { Device.set-agent-autostart(value); }
-                }
-                if Device.agent-autostart < 0: Detail { text: "无法读取后台自启状态。"; }
-                if Device.agent-autostart != 1 && Device.agent-autostart-blocker != "": Detail { text: Device.agent-autostart-blocker; }
-                Divider {}
+            padding: 4px;
+            SettingItem {
+                symbol: "\u{E770}"; title: "本机";
+                description: Device.identity != "" ? Device.identity : Device.mock ? "模拟模式" : "正在读取…";
             }
-            ToggleRow {
-                title: "开机自动打开界面";
-                checked: Device.autostart;
-                toggled(value) => { Device.set-autostart(value); }
+            Divider {}
+            SettingItem {
+                symbol: "\u{E950}"; title: "驱动与服务状态";
+                description: Device.drivers.length == 0 ? (Device.mock ? "模拟模式" : "正在检测…")
+                    : "共 " + Device.drivers.length + " 项，点开查看";
+                expandable: Device.drivers.length > 0;
+                expanded: root.open-id == "drivers";
+                clicked => { root.toggle("drivers"); }
+            }
+            if root.open-id == "drivers": ItemDetails {
+                for row in Device.drivers: InfoRow { label: row.label; value: row.value; }
+            }
+            Divider {}
+            SettingItem {
+                symbol: "\u{E8A5}"; title: "生效的 BIOS 规则";
+                description: Device.quirks.length == 0 ? "当前没有匹配的兼容规则。"
+                    : Device.quirks.length + " 条规则生效";
+                expandable: Device.quirks.length > 0;
+                expanded: root.open-id == "quirks";
+                clicked => { root.toggle("quirks"); }
+            }
+            if root.open-id == "quirks": ItemDetails {
+                for rule in Device.quirks: Detail { text: rule; }
+            }
+            Divider {}
+            SettingItem {
+                symbol: "\u{E9D9}"; title: "诊断"; description: "打开 Windows 服务，或导出报告用于反馈问题。";
+                Action { label: "打开服务"; activated => { Device.open-services(); } }
+                Action {
+                    label: "导出诊断报告"; enabled: Device.connected;
+                    activated => { Device.export-report(); }
+                }
             }
         }
     }

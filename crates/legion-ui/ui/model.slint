@@ -156,6 +156,13 @@ export global Device {
     in property <[LocalPluginRow]> local-items;
     in property <[InstalledPluginRow]> installed-plugins;
     in property <[RegistryRow]> registry-items;
+    // 已安装且仓库有更高版本的插件数量（插件市场标签上的提示数字）。
+    in property <int> plugin-update-count;
+    // 获取插件目录失败：一句中文说明 + 原始错误；空 = 没有失败。
+    in property <string> registry-catalog-error;
+    in property <string> registry-catalog-error-detail;
+    // 插件页搜索：`query` 非空时由 Rust 侧做不区分大小写的包含匹配。
+    pure callback plugin-matches(string /* query */, string /* text */) -> bool;
     in property <[LibraryPath]> library-pending;
     in property <string> library-scan-status;
     in property <[string]> library-errors;

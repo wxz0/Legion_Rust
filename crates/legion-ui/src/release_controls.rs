@@ -230,6 +230,8 @@ pub(crate) struct Controls {
     loaded_local: Cell<bool>,
     local_allow_rollback: Cell<Option<bool>>,
     granting: Cell<bool>,
+    /// 正在获取插件目录：失败时写入 `registry-catalog-error`，不写通用状态行。
+    fetching_catalog: Cell<bool>,
     rescan_requested: Cell<bool>,
     update_timer: slint::Timer,
     output: mpsc::Sender<WorkerEvent>,
@@ -638,6 +640,13 @@ impl Controls {
                 }
                 REGISTRY => {
                     device.set_registry_busy(false);
+                    if self.fetching_catalog.take()
+                        && let Err(error) = &result
+                    {
+                        device.set_registry_catalog_error(catalog_error_reason(error).into());
+                        device.set_registry_catalog_error_detail(error.as_str().into());
+                        continue;
+                    }
                     if self.granting.take() {
                         device.set_library_grant_busy(false);
                         if let Err(error) = &result {
@@ -704,9 +713,7 @@ impl Controls {
                             ""
                         },
                     );
-                    sync_model(&device.get_registry_items(), rows, |next| {
-                        device.set_registry_items(next)
-                    });
+                    sync_registry_rows(&device, rows);
                     self.catalog.replace(Some(Arc::new(catalog)));
                 }
                 Ok(Output::Installed { id, local }) => {
@@ -716,7 +723,7 @@ impl Controls {
                     self.message(
                         &device,
                         REGISTRY,
-                        &format!("已安装 {id}，可在下方「已安装插件」中启用。"),
+                        &format!("已安装 {id}，可在「已安装」中启用。"),
                     );
                 }
                 Ok(Output::Granted(outcomes)) => self.finish_grants(&device, outcomes),
@@ -803,6 +810,7 @@ pub(crate) fn bind(window: &AppWindow, mock: bool) -> Rc<Controls> {
         loaded_local: Default::default(),
         local_allow_rollback: Default::default(),
         granting: Default::default(),
+        fetching_catalog: Default::default(),
         rescan_requested: Default::default(),
         update_timer: Default::default(),
         output,
@@ -889,13 +897,11 @@ pub(crate) fn bind(window: &AppWindow, mock: bool) -> Rc<Controls> {
                 }
             }
             ReleaseAction::Catalog => {
-                control.start(
-                    &device,
-                    REGISTRY,
-                    Job::Catalog,
-                    Feedback::Busy,
-                    "正在下载并验签插件目录…",
-                );
+                if control.start(&device, REGISTRY, Job::Catalog, Feedback::Busy, "") {
+                    control.fetching_catalog.set(true);
+                    device.set_registry_catalog_error("".into());
+                    device.set_registry_catalog_error_detail("".into());
+                }
             }
             ReleaseAction::LibraryRefresh => {
                 control.start(
@@ -922,6 +928,7 @@ pub(crate) fn bind(window: &AppWindow, mock: bool) -> Rc<Controls> {
             }
         }
     };
+    device.on_plugin_matches(|query, text| plugin_matches(query.as_str(), text.as_str()));
     let control = controls.clone();
     let handle = window.as_weak();
     device.on_local_allow(move |allow| {
@@ -1440,7 +1447,43 @@ fn sync_registry_installed_state(device: &Device, installed: &[InstalledPluginRo
             row
         })
         .collect();
-    sync_model(&existing, updated, |next| device.set_registry_items(next));
+    sync_registry_rows(device, updated);
+}
+
+/// 原地同步插件市场列表，并刷新「可更新」数量。
+fn sync_registry_rows(device: &Device, rows: Vec<RegistryRow>) {
+    let updates = rows
+        .iter()
+        .filter(|row| !row.installed_version.is_empty() && row.installed_version != row.version)
+        .count();
+    sync_model(&device.get_registry_items(), rows, |next| {
+        device.set_registry_items(next)
+    });
+    device.set_plugin_update_count(i32::try_from(updates).unwrap_or(i32::MAX));
+}
+
+/// 把获取插件目录的常见错误换成一句中文；原文另放在详情里。
+fn catalog_error_reason(error: &str) -> &'static str {
+    let lower = error.to_lowercase();
+    if lower.contains("public key") || lower.contains("signature") {
+        "插件目录的签名校验没通过。"
+    } else if lower.contains("timed out") || lower.contains("timeout") {
+        "连接插件仓库超时，请稍后重试。"
+    } else if lower.contains("dns")
+        || lower.contains("connect")
+        || lower.contains("network")
+        || lower.contains("resolve")
+    {
+        "连不上插件仓库，请检查网络。"
+    } else {
+        "没能获取插件目录。"
+    }
+}
+
+/// 插件页搜索：空查询全部匹配，否则做不区分大小写的包含匹配。
+pub(crate) fn plugin_matches(query: &str, text: &str) -> bool {
+    let query = query.trim();
+    query.is_empty() || text.to_lowercase().contains(&query.to_lowercase())
 }
 
 pub(crate) fn refresh_action_links(device: &Device) {
@@ -1755,6 +1798,7 @@ mod tests {
             loaded_local: Default::default(),
             local_allow_rollback: Default::default(),
             granting: Default::default(),
+            fetching_catalog: Default::default(),
             rescan_requested: Default::default(),
             update_timer: Default::default(),
             output,
