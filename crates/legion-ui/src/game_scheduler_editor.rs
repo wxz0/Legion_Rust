@@ -8,12 +8,13 @@ use legion_common::{
         CustomThermalProfile, GameMatchTarget, GameProfile, GameSchedulerConfig,
         GameSchedulerStatus, GameTargetMode, MAX_GAME_PROFILES, MemoryCleanupMode, TriStateAction,
     },
-    plugin_discovery::ScanResult,
+    plugin_discovery::{DiscoveryReview, ReviewCandidate, ScanResult},
 };
-use slint::ComponentHandle;
+use slint::{ComponentHandle, Model};
 
 use crate::{
-    AppWindow, Device, GameAction, GameOption, GamePolicyFields, GameProfileFields, GameText,
+    AppWindow, Device, GameAction, GameOption, GamePolicyFields, GameProfileFields, GameReviewRow,
+    GameRow, GameText,
     bindings::{ViewState, sync_model},
 };
 
@@ -28,6 +29,7 @@ pub(crate) struct Versioned {
 pub(crate) enum Request {
     Read,
     Reload,
+    SetEnabled(bool),
     Apply {
         base: Box<Versioned>,
         draft: GameSchedulerConfig,
@@ -44,6 +46,7 @@ pub(crate) enum Request {
 pub(crate) enum Response {
     Read(Versioned, Box<Snapshot>),
     Reload(Versioned, Box<Snapshot>),
+    Enabled(Versioned, Box<Snapshot>),
     Applied(Versioned, Box<Snapshot>),
     Discover {
         report: ScanResult,
@@ -146,6 +149,22 @@ pub(crate) async fn run(client: &Client, request: Request) -> Result<Response, I
             } else {
                 Response::Read(value, snapshot)
             })
+        }
+        Request::SetEnabled(enabled) => {
+            for _ in 0..3 {
+                let (mut current, snapshot) = read(client).await?;
+                if current.config.enabled == enabled {
+                    return Ok(Response::Enabled(current, snapshot));
+                }
+                current.config.enabled = enabled;
+                match write(client, current.revision, current.config).await {
+                    Err(IpcError::Api(ApiError::AutomationChanged)) => continue,
+                    result => {
+                        return result.map(|(value, snapshot)| Response::Enabled(value, snapshot));
+                    }
+                }
+            }
+            Err(IpcError::Api(ApiError::AutomationChanged))
         }
         Request::Apply { base, draft } => {
             for _ in 0..3 {
@@ -282,6 +301,9 @@ pub(crate) struct Editor {
     rescan_in_flight: bool,
     /// `(id, name)` of the Agent's power profiles, offered after "跟随生效配置".
     power_profiles: Vec<(String, String)>,
+    /// File names of the executables the Agent reports as running.
+    running: Vec<String>,
+    review: Vec<ReviewCandidate>,
 }
 
 impl Editor {
@@ -383,6 +405,7 @@ impl Editor {
         device.set_game_busy(false);
         device.set_game_scanning(false);
         let mut snapshot = None;
+        let mut scan_summary = None;
         match result {
             Ok(Response::Read(value, latest)) => {
                 self.attempted = Some(value.revision);
@@ -394,6 +417,17 @@ impl Editor {
                 self.accept(value);
                 snapshot = Some(latest);
                 message(device, "已撤销修改。", false);
+            }
+            Ok(Response::Enabled(value, latest)) => {
+                // Fold the acknowledged switch into the base and draft before checking other edits.
+                if let Some(base) = &mut self.base {
+                    base.config.enabled = value.config.enabled;
+                }
+                self.draft.enabled = value.config.enabled;
+                self.attempted = Some(value.revision);
+                let result = self.reconcile(value);
+                self.show_sync_result(device, result);
+                snapshot = Some(latest);
             }
             Ok(Response::Applied(value, latest)) => {
                 let mut draft = value.config.clone();
@@ -458,14 +492,18 @@ impl Editor {
                 if !report.pending_paths.is_empty() {
                     summary.push_str(&format!(" {} 个目录待确认。", report.pending_paths.len()));
                 }
+                self.review = report.review;
+                let pending = self.review_rows().count();
+                if pending > 0 {
+                    summary.push_str(&format!(" {pending} 个程序待确认。"));
+                }
                 if skipped > 0 {
                     summary.push_str(&format!(" {skipped} 项因容量限制或游戏信息无效而未保存。"));
                 }
                 if report.truncated {
                     summary.push_str(" 扫描结果已截断。");
                 }
-                device.set_game_scan_message(summary.into());
-                device.set_game_scan_warning(skipped > 0 || report.truncated);
+                scan_summary = Some((summary, skipped > 0 || report.truncated));
             }
             Ok(Response::Updated(latest, notice)) => {
                 snapshot = Some(latest);
@@ -483,6 +521,10 @@ impl Editor {
             Err(error) => message(device, &crate::window::command_error(error), true),
         }
         self.render(device, custom);
+        if let Some((summary, warning)) = scan_summary {
+            device.set_game_scan_message(summary.into());
+            device.set_game_scan_warning(warning);
+        }
         snapshot
     }
 
@@ -498,8 +540,51 @@ impl Editor {
     pub(crate) fn render(&self, device: &Device, custom: Option<&CustomPower>) {
         self.render_flags(device);
         self.render_list(device);
+        self.render_review(device);
         self.render_profile(device, custom);
         self.render_policy(device, custom);
+    }
+
+    fn review_rows(&self) -> impl Iterator<Item = GameReviewRow> + '_ {
+        self.review.iter().filter_map(|item| {
+            let game = &item.candidate.game;
+            let path = game.full_path.as_deref()?;
+            let target = GameMatchTarget::FullPath(path.into());
+            if !target.valid()
+                || self
+                    .draft
+                    .profiles
+                    .iter()
+                    .any(|profile| profile.match_target.same_target(&target))
+                || self
+                    .draft
+                    .ignored_discoveries
+                    .iter()
+                    .any(|target| target.matches(&game.executable, Some(path)))
+            {
+                return None;
+            }
+            let reason = match item.reason {
+                DiscoveryReview::UnverifiedGame => "未能确认为游戏",
+                DiscoveryReview::LauncherOrAuxiliary => "疑似启动器或辅助程序",
+                DiscoveryReview::ExecutableUnconfirmed => "主程序待确认",
+            };
+            Some(GameReviewRow {
+                name: game.display_name.as_str().into(),
+                path: path.into(),
+                reason: reason.into(),
+            })
+        })
+    }
+
+    fn render_review(&self, device: &Device) {
+        let current = device.get_game_review();
+        let rows: Vec<_> = self.review_rows().collect();
+        if current.row_count() != rows.len() {
+            device.set_game_scan_message(Default::default());
+            device.set_game_scan_warning(false);
+        }
+        sync_model(&current, rows, |next| device.set_game_review(next));
     }
 
     fn render_flags(&self, device: &Device) {
@@ -515,7 +600,6 @@ impl Editor {
         let c = &self.draft;
         let defaults = &c.default_profile;
         device.set_game_policy(GamePolicyFields {
-            enabled: c.enabled,
             target: mode_index(&defaults.target_mode),
             popup: c.popup.enabled,
             popup_seconds: c.popup.duration_seconds as i32,
@@ -536,27 +620,93 @@ impl Editor {
         );
     }
 
-    fn render_list(&self, device: &Device) {
-        sync_model(
-            &device.get_game_profiles(),
-            self.draft
-                .profiles
-                .iter()
-                .map(|profile| {
-                    if profile.name.trim().is_empty() {
+    pub(crate) fn render_list(&self, device: &Device) {
+        let mut queue = Vec::new();
+        let rows = self
+            .draft
+            .profiles
+            .iter()
+            .map(|profile| {
+                let (full_path, target) = target_value(&profile.match_target);
+                let icon = full_path
+                    .then(|| target.trim())
+                    .filter(|path| !path.is_empty())
+                    .and_then(|path| crate::exe_icon::lookup(path, &mut queue));
+                let file = file_name(target);
+                GameRow {
+                    name: if profile.name.trim().is_empty() {
                         "（未命名）".into()
                     } else {
-                        let (_, target) = target_value(&profile.match_target);
-                        if target.is_empty() {
-                            profile.name.as_str().into()
-                        } else {
-                            crate::bindings::format_game_label(&profile.name, target)
-                        }
-                    }
-                })
-                .collect(),
-            |labels| device.set_game_profiles(labels),
-        );
+                        profile.name.as_str().into()
+                    },
+                    executable: target.into(),
+                    enabled: profile.enabled,
+                    mode: self.mode_label(profile).into(),
+                    overrides: override_count(profile),
+                    running: !file.is_empty()
+                        && self
+                            .running
+                            .iter()
+                            .any(|name| name.eq_ignore_ascii_case(file)),
+                    has_icon: icon.is_some(),
+                    icon: icon.unwrap_or_default(),
+                }
+            })
+            .collect();
+        sync_model(&device.get_game_rows(), rows, |rows| {
+            device.set_game_rows(rows)
+        });
+        crate::exe_icon::load(queue);
+    }
+
+    /// Short label of the mode a game uses; custom shows the chosen profile name.
+    fn mode_label(&self, profile: &GameProfile) -> String {
+        match &profile.overrides.target_mode {
+            None => "跟随默认".into(),
+            Some(GameTargetMode::KeepCurrent) => "保持当前".into(),
+            Some(GameTargetMode::Balanced) => "均衡".into(),
+            Some(GameTargetMode::Performance) => "野兽".into(),
+            Some(GameTargetMode::Custom(spec)) => spec
+                .power_profile
+                .as_deref()
+                .and_then(|id| self.power_profiles.iter().find(|(known, _)| known == id))
+                .map_or_else(|| "自定义".into(), |(_, name)| name.clone()),
+        }
+    }
+
+    /// Records which executables are running so their rows show a running mark.
+    pub(crate) fn set_running(&mut self, device: &Device, status: Option<&GameSchedulerStatus>) {
+        let running: Vec<String> = status
+            .map(|status| {
+                status
+                    .active_games
+                    .iter()
+                    .map(|game| file_name(&game.executable).to_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if running != self.running {
+            self.running = running;
+            self.render_list(device);
+        }
+    }
+
+    fn expand(&mut self, index: usize) {
+        if index >= self.draft.profiles.len() {
+            return;
+        }
+        if self.selected == Some(index) {
+            self.profile_expanded = !self.profile_expanded;
+        } else {
+            self.selected = Some(index);
+            self.profile_expanded = true;
+        }
+    }
+
+    fn set_row_enabled(&mut self, index: usize, enabled: bool) {
+        if let Some(profile) = self.draft.profiles.get_mut(index) {
+            profile.enabled = enabled;
+        }
     }
 
     fn render_profile(&self, device: &Device, custom: Option<&CustomPower>) {
@@ -626,6 +776,7 @@ impl Editor {
                 .collect(),
             |next| device.set_game_power_profile_choices(next),
         );
+        self.render_list(device);
         device.set_game_default_power_profile(
             self.power_profile_index(thermal(&self.draft.default_profile.target_mode)),
         );
@@ -673,6 +824,27 @@ impl Editor {
             overrides: Default::default(),
         });
         Ok(())
+    }
+
+    fn add_review(&mut self, path: &str) -> Result<(), &'static str> {
+        let target = GameMatchTarget::FullPath(path.into());
+        let Some(row) = self.review_rows().find(|row| row.path == path) else {
+            return Ok(());
+        };
+        self.create()?;
+        if let Some(profile) = self.profile_mut() {
+            profile.name = row.name.to_string();
+            profile.match_target = target;
+        }
+        Ok(())
+    }
+
+    fn ignore_review(&mut self, path: &str) {
+        if self.review_rows().any(|row| row.path == path) {
+            self.draft
+                .ignored_discoveries
+                .push(GameMatchTarget::FullPath(path.into()));
+        }
     }
 
     fn remove(&mut self) {
@@ -737,7 +909,6 @@ impl Editor {
         let c = &mut self.draft;
         let d = &mut c.default_profile;
         match key {
-            Enabled => c.enabled = checked,
             Target => set_mode(&mut d.target_mode, value),
             Popup => c.popup.enabled = checked,
             PopupSeconds => c.popup.duration_seconds = value.clamp(2, 15) as u32,
@@ -795,12 +966,19 @@ impl Editor {
         }
     }
 
+    /// The profile picker is always available: picking one switches the mode to custom.
     fn custom_mut(&mut self, individual: bool) -> Option<&mut CustomThermalProfile> {
         let mode = if individual {
-            self.profile_mut()?.overrides.target_mode.as_mut()?
+            self.profile_mut()?
+                .overrides
+                .target_mode
+                .get_or_insert_with(|| GameTargetMode::Custom(Default::default()))
         } else {
             &mut self.draft.default_profile.target_mode
         };
+        if !matches!(mode, GameTargetMode::Custom(_)) {
+            *mode = GameTargetMode::Custom(Default::default());
+        }
         match mode {
             GameTargetMode::Custom(spec) => Some(spec),
             _ => None,
@@ -880,6 +1058,24 @@ fn match_target(full: bool, value: String) -> GameMatchTarget {
     } else {
         GameMatchTarget::Executable(value)
     }
+}
+
+fn file_name(target: &str) -> &str {
+    target.rsplit(['\\', '/']).next().unwrap_or(target).trim()
+}
+
+fn override_count(profile: &GameProfile) -> i32 {
+    let o = &profile.overrides;
+    [
+        o.target_mode.is_some(),
+        o.memory_cleanup.is_some(),
+        o.fn_lock.is_some(),
+        o.touchpad_lock.is_some(),
+        o.win_key_lock.is_some(),
+    ]
+    .into_iter()
+    .filter(|set| *set)
+    .count() as i32
 }
 
 fn untouched_new_profile(profile: &GameProfile) -> bool {
@@ -992,6 +1188,20 @@ pub(crate) fn bind(
     send: impl Fn(Request) -> bool + 'static,
 ) {
     let device = window.global::<Device>();
+    let send = Rc::new(send);
+    let view = window.as_weak();
+    let data = state.clone();
+    let send_enabled = send.clone();
+    device.on_game_set_enabled(move |enabled| {
+        let Some(window) = view.upgrade() else { return };
+        let device = window.global::<Device>();
+        data.borrow_mut().game_editor.submit(
+            &device,
+            send_enabled.as_ref(),
+            Request::SetEnabled(enabled),
+            true,
+        );
+    });
     let view = window.as_weak();
     let data = state.clone();
     device.on_game_action(move |action| {
@@ -1062,7 +1272,7 @@ pub(crate) fn bind(
             }
             _ => return,
         };
-        editor.submit(&device, &send, request, true);
+        editor.submit(&device, send.as_ref(), request, true);
     });
 
     // All edit callbacks share the same guard and re-project the typed draft.
@@ -1089,6 +1299,14 @@ pub(crate) fn bind(
     edit!(on_game_text, |editor, live, device, key, value| {
         editor.set_text(key, &value);
     });
+    edit!(on_game_ignore_review, |editor, live, device, path| {
+        editor.ignore_review(&path);
+    });
+    edit!(on_game_add_review, |editor, live, device, path| {
+        if let Err(error) = editor.add_review(&path) {
+            message(&device, error, true);
+        }
+    });
     let data = state.clone();
     let view = window.as_weak();
     device.on_game_select(move |index| {
@@ -1111,6 +1329,43 @@ pub(crate) fn bind(
                 .as_ref()
                 .and_then(|snapshot| snapshot.advanced.custom_power.as_ref());
             game_editor.render_profile(&device, custom);
+        }
+    });
+    let data = state.clone();
+    let view = window.as_weak();
+    device.on_game_expand(move |index| {
+        let Some(window) = view.upgrade() else { return };
+        let device = window.global::<Device>();
+        let mut data = data.borrow_mut();
+        let ViewState {
+            game_editor,
+            latest,
+            ..
+        } = &mut *data;
+        if device.get_game_browsable()
+            && let Ok(index) = usize::try_from(index)
+        {
+            game_editor.expand(index);
+            let custom = latest
+                .as_ref()
+                .and_then(|snapshot| snapshot.advanced.custom_power.as_ref());
+            game_editor.render_profile(&device, custom);
+        }
+    });
+    edit!(on_game_row_enabled, |editor, live, device, index, value| {
+        if let Ok(index) = usize::try_from(index) {
+            editor.set_row_enabled(index, value);
+        }
+    });
+    // Icons load in the background; refresh the rows once a batch arrives.
+    let data = Rc::downgrade(state);
+    let view = window.as_weak();
+    crate::exe_icon::on_loaded(move || {
+        let (Some(window), Some(data)) = (view.upgrade(), data.upgrade()) else {
+            return;
+        };
+        if let Ok(data) = data.try_borrow() {
+            data.game_editor.render_list(&window.global::<Device>());
         }
     });
     edit!(

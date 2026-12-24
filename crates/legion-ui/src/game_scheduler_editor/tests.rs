@@ -161,6 +161,142 @@ fn scanning_stays_under_the_serialized_config_limit() {
     assert!(size(&saved) > MAX_GAME_CONFIG_BYTES);
 }
 
+#[test]
+fn unverified_review_requires_an_explicit_draft_addition() {
+    let path = r"D:\Apps\Unknown\Unknown.exe";
+    let report = ScanResult {
+        review: vec![ReviewCandidate {
+            candidate: candidate("Unknown", path, GameSource::GameConfigStore),
+            reason: DiscoveryReview::UnverifiedGame,
+        }],
+        ..Default::default()
+    };
+    let mut saved = GameSchedulerConfig::default();
+    let mut editor = Editor {
+        review: report.review.clone(),
+        ..Default::default()
+    };
+    merge_scan(&mut saved, &editor.draft, &report);
+    assert!(saved.profiles.is_empty());
+    editor.add_review(path).unwrap();
+    editor.add_review(path).unwrap();
+    assert_eq!(editor.draft.profiles.len(), 1);
+    assert!(
+        editor.draft.profiles[0]
+            .match_target
+            .same_target(&GameMatchTarget::FullPath(path.into()))
+    );
+    assert!(saved.profiles.is_empty());
+}
+
+#[test]
+fn ignoring_review_only_changes_the_draft_and_filters_repeated_results() {
+    let window = window();
+    let device = window.global::<Device>();
+    let path = r"D:\Apps\Unknown.exe";
+    let mut editor = Editor::default();
+    editor.reconcile(fixture()).unwrap();
+    editor.review = vec![
+        ReviewCandidate {
+            candidate: candidate("Unknown", path, GameSource::GameConfigStore),
+            reason: DiscoveryReview::UnverifiedGame,
+        },
+        ReviewCandidate {
+            candidate: candidate("Other", r"E:\Apps\Unknown.exe", GameSource::GameConfigStore),
+            reason: DiscoveryReview::ExecutableUnconfirmed,
+        },
+    ];
+    editor.render(&device, None);
+    let rows = device.get_game_review();
+    assert_eq!(rows.row_count(), 2);
+    assert_eq!(rows.row_data(0).unwrap().reason, "未能确认为游戏");
+    device.set_game_scan_message("2 个程序待确认。".into());
+    editor.ignore_review(path);
+    editor.ignore_review(path);
+    editor.render(&device, None);
+    assert!(device.get_game_scan_message().is_empty());
+    assert!(device.get_game_dirty());
+    assert_eq!(device.get_game_ignored_count(), 1);
+    assert_eq!(rows.row_count(), 1);
+    assert_eq!(rows.row_data(0).unwrap().reason, "主程序待确认");
+    assert_eq!(
+        editor.draft.ignored_discoveries,
+        [GameMatchTarget::FullPath(path.into())]
+    );
+    assert!(
+        editor
+            .base
+            .as_ref()
+            .unwrap()
+            .config
+            .ignored_discoveries
+            .is_empty()
+    );
+    editor.draft = editor.base.as_ref().unwrap().config.clone();
+    editor.render(&device, None);
+    assert_eq!(rows.row_count(), 2);
+    assert!(!device.get_game_dirty());
+}
+
+#[test]
+fn review_actions_reject_paths_that_cannot_be_saved() {
+    let path = format!(r"D:\{}Game.exe", "目录\\".repeat(150));
+    let mut editor = Editor::default();
+    editor.accept(fixture());
+    editor.review.push(ReviewCandidate {
+        candidate: candidate("Game", &path, GameSource::GameConfigStore),
+        reason: DiscoveryReview::UnverifiedGame,
+    });
+    assert_eq!(editor.review_rows().count(), 0);
+    editor.add_review(&path).unwrap();
+    editor.ignore_review(&path);
+    assert!(!editor.dirty());
+    assert!(editor.draft.validate().is_ok());
+}
+
+#[test]
+fn narrow_game_toolbar_and_review_actions_fit_while_scanning() {
+    let window = window();
+    let device = window.global::<Device>();
+    let mut state = ViewState::default();
+    state.update(&window, snapshot(Some(GameSchedulerStatus::default())));
+    device.set_page(Page::Automation);
+    device.set_game_tab(true);
+    let editor = &mut state.game_editor;
+    editor.accept(fixture());
+    editor.draft.ignored_discoveries = (0..128)
+        .map(|i| GameMatchTarget::Executable(format!("old{i}.exe")))
+        .collect();
+    let path = format!(r"D:\{}Game.exe", "LongDirectory\\".repeat(12));
+    editor.review.push(ReviewCandidate {
+        candidate: candidate("Game", &path, GameSource::GameConfigStore),
+        reason: DiscoveryReview::UnverifiedGame,
+    });
+    editor.render(&device, None);
+    device.set_game_scanning(true);
+    let button = |label| {
+        ElementHandle::find_by_accessible_label(&window, label)
+            .next()
+            .unwrap()
+    };
+    for label in ["恢复忽略项 (128)", "正在扫描…", "添加", "加入草稿", "忽略"] {
+        let action = button(label);
+        assert!(
+            action.absolute_position().x + action.size().width <= 720.0 - 24.0,
+            "{label} at {:?}, size {:?}",
+            action.absolute_position(),
+            action.size()
+        );
+    }
+    assert!(
+        button("恢复忽略项 (128)").absolute_position().y > button("默认策略").absolute_position().y
+    );
+    device.set_game_scan_message("1 个程序待确认。".into());
+    editor.add_review(&path).unwrap();
+    editor.render(&device, None);
+    assert!(device.get_game_scan_message().is_empty());
+}
+
 fn candidate(name: &str, path: &str, source: GameSource) -> Candidate {
     Candidate {
         game: DiscoveredGame {
@@ -226,7 +362,7 @@ fn delay_saves_with_an_untouched_manual_draft_and_reports_invalid_match_targets(
             snap(8),
         )),
     );
-    assert_eq!(device.get_game_profiles().row_count(), 2);
+    assert_eq!(device.get_game_rows().row_count(), 2);
     assert!(device.get_game_dirty());
     assert_eq!(device.get_game_index(), 1);
     assert_eq!(device.get_game_profile().name, NEW_GAME_NAME);
@@ -325,7 +461,7 @@ fn first_scan_and_rescan_of_thirteen_games_keep_the_profile_editor_and_draft_sta
         );
         // Resolve the profile card's conditional layout and accessibility tree after the update.
         assert!(
-            ElementHandle::find_by_accessible_label(&window, "选择游戏")
+            ElementHandle::find_by_accessible_label(&window, "详情 Game 2")
                 .next()
                 .is_some()
         );
@@ -342,26 +478,26 @@ fn first_scan_and_rescan_of_thirteen_games_keep_the_profile_editor_and_draft_sta
             .invoke_accessible_default_action();
     };
     scan(Some(8));
-    let profiles = device.get_game_profiles();
+    let profiles = device.get_game_rows();
     assert_eq!(profiles.row_count(), 13);
     assert!(!device.get_game_profile_expanded());
-    show("配置");
+    show("详情 Game 1");
     assert!(device.get_game_profile_expanded());
     let match_picker = ElementHandle::find_by_accessible_label(&window, "匹配方式")
         .find(|el| el.accessible_value().is_some())
         .unwrap();
     assert_eq!(match_picker.accessible_value().as_deref(), Some("完整路径"));
     device.invoke_game_text(GameText::Name, "My first game".into());
-    show("收起配置");
+    show("详情 My first game");
     assert!(!device.get_game_profile_expanded());
     assert!(
         ElementHandle::find_by_accessible_label(&window, "游戏名称")
             .next()
             .is_none()
     );
-    show("配置");
+    show("详情 My first game");
     scan(None);
-    assert_eq!(device.get_game_profiles(), profiles);
+    assert_eq!(device.get_game_rows(), profiles);
     assert_eq!(profiles.row_count(), 13);
     assert_eq!(device.get_game_index(), 0);
     assert!(device.get_game_profile_expanded() && device.get_game_dirty());
@@ -436,13 +572,13 @@ fn scanned_game_can_be_edited_with_the_plugin_disabled_and_draft_intact() {
         }),
     );
     device.invoke_game_select(2);
-    assert_eq!(device.get_game_profiles().row_count(), 3);
+    assert_eq!(device.get_game_rows().row_count(), 3);
     assert_eq!(device.get_game_profile().executable, path);
     assert!(device.get_game_profile().path_match);
     assert!(device.get_game_dirty());
     assert!(requests.borrow().is_empty());
     device.invoke_game_action(GameAction::Discard);
-    assert_eq!(device.get_game_profiles().row_count(), 2);
+    assert_eq!(device.get_game_rows().row_count(), 2);
     assert_eq!(device.get_game_profile().executable, path);
     assert!(!device.get_game_dirty());
 }
@@ -489,6 +625,76 @@ fn custom_game_mode_picks_a_power_profile_and_falls_back_to_the_active_one() {
     }
     let spec = thermal(&editor.draft.default_profile.target_mode);
     assert_eq!(editor.power_profile_index(spec), 0);
+}
+
+#[test]
+fn game_rows_expand_inline_and_show_mode_overrides_and_running_state() {
+    let window = window();
+    let device = window.global::<Device>();
+    let state = Rc::new(RefCell::new(ViewState::default()));
+    bind(&window, &state, |_| true);
+    let live = GameSchedulerStatus {
+        config_revision: 7,
+        ..Default::default()
+    };
+    state
+        .borrow_mut()
+        .update(&window, snapshot(Some(live.clone())));
+    let mut value = fixture();
+    value.config.profiles.push(GameProfile {
+        id: "game-b".into(),
+        name: "Game B".into(),
+        enabled: true,
+        match_target: GameMatchTarget::FullPath(r"D:\Games\B\b.exe".into()),
+        overrides: Default::default(),
+    });
+    state.borrow_mut().game_editor.finish(
+        &device,
+        None,
+        Ok(Response::Read(
+            value,
+            Box::new(snapshot(Some(live.clone()))),
+        )),
+    );
+    let row = |index| device.get_game_rows().row_data(index).unwrap();
+    assert_eq!(row(0).mode, "跟随默认");
+    assert_eq!(row(0).overrides, 0);
+    assert_eq!(row(1).executable, r"D:\Games\B\b.exe");
+    assert!(!row(1).running && !row(1).has_icon);
+
+    // Clicking a row selects and expands it; clicking it again collapses it.
+    device.invoke_game_expand(1);
+    assert_eq!(device.get_game_index(), 1);
+    assert!(device.get_game_profile_expanded());
+    device.invoke_game_expand(1);
+    assert!(!device.get_game_profile_expanded());
+    device.invoke_game_expand(0);
+    assert_eq!(device.get_game_index(), 0);
+    assert!(device.get_game_profile_expanded());
+
+    // The profile picker is always available and switches the game to custom mode.
+    device.invoke_game_option(GameOption::ProfileFn, 2);
+    device.invoke_game_set_power_profile(true, 1);
+    assert_eq!(row(0).mode, "自定义");
+    assert_eq!(row(0).overrides, 2);
+    assert_eq!(device.get_game_profile().target, 4);
+
+    // The row switch edits the draft without opening the row.
+    device.invoke_game_row_enabled(1, false);
+    assert!(!row(1).enabled);
+    assert!(device.get_game_dirty());
+    assert_eq!(device.get_game_index(), 0);
+
+    let running = GameSchedulerStatus {
+        active_games: vec![legion_common::game_scheduler::ActiveGameSummary {
+            display_name: "Game B".into(),
+            executable: "B.EXE".into(),
+            source: GameSource::Profile,
+        }],
+        ..live
+    };
+    state.borrow_mut().update(&window, snapshot(Some(running)));
+    assert!(row(1).running && !row(0).running);
 }
 
 #[test]
@@ -562,7 +768,7 @@ fn new_windows_entries_refresh_the_list_without_discarding_the_open_draft() {
         None,
         Ok(Response::Read(value.clone(), Box::new(snap(7)))),
     );
-    let rows = device.get_game_profiles();
+    let rows = device.get_game_rows();
     device.invoke_game_action(GameAction::ToggleProfile);
     device.invoke_game_text(GameText::Name, "Unsaved custom name".into());
     value.revision = 8;
@@ -587,7 +793,7 @@ fn new_windows_entries_refresh_the_list_without_discarding_the_open_draft() {
     assert!(device.get_game_profile_expanded());
     assert_eq!(device.get_game_profile().name, "Unsaved custom name");
     assert_eq!(device.get_game_index(), 0);
-    assert_eq!(device.get_game_profiles(), rows);
+    assert_eq!(device.get_game_rows(), rows);
     assert_eq!(rows.row_count(), 2);
     device.invoke_game_action(GameAction::Apply);
     let Some(Request::Apply { base, draft }) = requests.borrow_mut().pop() else {
@@ -660,23 +866,25 @@ fn editor_fetches_on_demand_and_conflict_preserves_draft_until_reload() {
     refresh(&mut state.borrow_mut(), &device, true, send);
     assert!(requests.borrow().is_empty());
     assert!(!device.get_game_busy());
-    device.invoke_game_option(GameOption::Enabled, 1);
+    device.invoke_game_option(GameOption::Delay, 33);
     device.invoke_game_action(GameAction::Apply);
     assert!(
-        matches!(requests.borrow_mut().pop(), Some(Request::Apply { base, draft }) if base.revision == 7 && draft.enabled)
+        matches!(requests.borrow_mut().pop(), Some(Request::Apply { base, draft }) if base.revision == 7 && draft.restore_delay_seconds == 33)
     );
     state.borrow_mut().game_editor.finish(
         &device,
         None,
         Err(IpcError::Api(ApiError::AutomationChanged)),
     );
-    assert!(device.get_game_stale() && device.get_game_dirty() && device.get_game_policy().enabled);
+    assert!(
+        device.get_game_stale() && device.get_game_dirty() && device.get_game_policy().delay == 33
+    );
     device.invoke_game_action(GameAction::Apply);
     assert!(requests.borrow().is_empty());
     device.invoke_game_action(GameAction::Discard);
     assert!(matches!(requests.borrow_mut().pop(), Some(Request::Reload)));
     assert!(
-        device.get_game_policy().enabled,
+        device.get_game_policy().delay == 33,
         "preserve draft until discard read succeeds"
     );
     let live = GameSchedulerStatus {
@@ -695,7 +903,9 @@ fn editor_fetches_on_demand_and_conflict_preserves_draft_until_reload() {
         )),
     );
     assert!(
-        !device.get_game_dirty() && !device.get_game_stale() && !device.get_game_policy().enabled
+        !device.get_game_dirty()
+            && !device.get_game_stale()
+            && device.get_game_policy().delay != 33
     );
 }
 
@@ -941,7 +1151,7 @@ fn game_editor_mock_ipc() {
     assert!(device.get_game_loaded());
     device.invoke_game_action(GameAction::Discover);
     flush();
-    assert_eq!(device.get_game_profiles().row_count(), 1);
+    assert_eq!(device.get_game_rows().row_count(), 1);
     assert!(!device.get_game_dirty());
     assert_eq!(
         runtime
@@ -987,7 +1197,7 @@ fn game_editor_mock_ipc() {
     device.invoke_game_action(GameAction::Apply);
     flush();
     assert!(!device.get_game_dirty() && !device.get_game_stale());
-    assert_eq!(device.get_game_profiles().row_count(), 2);
+    assert_eq!(device.get_game_rows().row_count(), 2);
     let config = runtime.block_on(client.game_scheduler_config()).unwrap();
     assert_eq!(config.restore_delay_seconds, 14);
     assert_eq!(config.profiles[1].name, "Another game");
@@ -1054,7 +1264,7 @@ fn discover_restore_clears_ignored_list_and_recovers_removed_games() {
         .push(GameMatchTarget::FullPath(r"D:\Games\Restored.exe".into()));
     state.borrow_mut().game_editor.accept(initial);
     state.borrow_mut().game_editor.render(&device, None);
-    assert_eq!(device.get_game_profiles().row_count(), 0);
+    assert_eq!(device.get_game_rows().row_count(), 0);
     assert_eq!(device.get_game_ignored_count(), 1);
 
     // User also has an unsaved edit when triggering restore-scan.
@@ -1110,7 +1320,7 @@ fn discover_restore_clears_ignored_list_and_recovers_removed_games() {
 
     assert!(!device.get_game_stale());
     assert_eq!(device.get_game_ignored_count(), 0);
-    assert_eq!(device.get_game_profiles().row_count(), 1);
+    assert_eq!(device.get_game_rows().row_count(), 1);
     assert_eq!(device.get_game_policy().delay, 12);
     assert!(device.get_game_scan_message().contains("已恢复忽略列表"));
 }

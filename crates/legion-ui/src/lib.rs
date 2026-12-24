@@ -4,6 +4,7 @@
 
 mod bindings;
 mod editor;
+mod exe_icon;
 mod game_scheduler_editor;
 mod overlay_editor;
 mod release_controls;

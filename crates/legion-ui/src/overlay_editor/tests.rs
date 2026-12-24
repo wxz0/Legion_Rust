@@ -16,7 +16,8 @@ fn snapshot(live: Option<OverlayStatus>) -> Box<Snapshot> {
 fn initialized_window() -> AppWindow {
     i_slint_backend_testing::init_no_event_loop();
     let window = AppWindow::new().unwrap();
-    window.window().set_size(PhysicalSize::new(1020, 1100));
+    // Tall enough that the overlay tab below the scheduler status card is fully laid out.
+    window.window().set_size(PhysicalSize::new(1020, 1500));
     window.show().unwrap();
     window
 }
@@ -43,10 +44,9 @@ fn overlay_editor_is_only_available_inside_game_scheduling() {
     assert!(device.get_game_tab());
     assert!(!device.get_overlay_detail());
     assert!(element("调度设置").is_none());
-    assert!(element("悬浮监控").is_none());
+    assert!(element("悬浮监控").is_some());
     assert!(!device.get_overlay_live().supported);
     assert!(element("启用悬浮监控").is_none());
-    assert!(element("详细设置").is_none());
 
     let live = OverlayStatus {
         enabled: true,
@@ -55,11 +55,11 @@ fn overlay_editor_is_only_available_inside_game_scheduling() {
         ..Default::default()
     };
     state.borrow_mut().update(&window, *snapshot(Some(live)));
-    assert!(element("启用悬浮监控").is_some());
-    assert!(element("详细设置").is_some());
-    click("详细设置");
+    // The overlay settings live in their own tab.
+    assert!(element("启用悬浮监控").is_none());
+    click("悬浮监控");
     assert!(device.get_overlay_detail());
-    assert!(element("通用自动化规则").is_none());
+    assert!(element("启用悬浮监控").is_some());
     assert!(element("风扇 1：无读数").is_none());
 
     refresh(&mut state.borrow_mut(), &device, true, |_| true);
@@ -107,20 +107,21 @@ fn overlay_editor_is_only_available_inside_game_scheduling() {
         .update(&window, *snapshot(Some(unlocked)));
     assert!(device.get_overlay_live().exclusive_fullscreen);
     assert!(element("锁定位置").is_some());
-    click("返回游戏自动调度");
+    click("游戏");
     assert!(!device.get_overlay_detail());
-    assert!(element("启用悬浮监控").is_some());
-    assert!(element("详细设置").is_some());
+    assert!(element("启用悬浮监控").is_none());
+    click("悬浮监控");
+    assert!(device.get_overlay_detail());
     click("通用自动化规则");
-    assert!(element("详细设置").is_none());
+    assert!(element("悬浮监控").is_none());
     assert!(element("启用悬浮监控").is_none());
     click("游戏自动调度");
-    click("详细设置");
+    click("悬浮监控");
     assert!(device.get_overlay_detail());
     click("性能总览");
     assert_eq!(device.get_page(), crate::Page::Dashboard);
     assert!(!device.get_overlay_detail());
-    assert!(element("详细设置").is_none());
+    assert!(element("悬浮监控").is_none());
     assert!(element("风扇 1：无读数").is_some());
 }
 

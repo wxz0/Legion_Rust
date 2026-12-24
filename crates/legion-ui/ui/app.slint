@@ -12,6 +12,7 @@ import { GpuPage } from "pages/gpu.slint";
 import { BatteryPage } from "pages/battery.slint";
 import { KeyboardPage } from "pages/keyboard.slint";
 import { AutomationPage } from "pages/automation.slint";
+import { GameSaveBar } from "pages/game_scheduler.slint";
 import { PluginsPage } from "pages/plugins.slint";
 import { PluginViewPage } from "pages/plugin_view.slint";
 import { SettingsPage } from "pages/settings.slint";
@@ -87,7 +88,10 @@ export component AppWindow inherits Window {
             }
             scroll := ScrollView {
                 horizontal-scrollbar-policy: always-off;
+                content-width: self.visible-width;
                 VerticalLayout {
+                    width: scroll.visible-width;
+                    min-width: 0px;
                     padding-right: 10px; padding-bottom: 3px;
                     if Device.page == Page.dashboard: DashboardPage {}
                     if Device.page == Page.performance: PerformancePage { content-width: root.width - side.width - 58px; }
@@ -101,6 +105,10 @@ export component AppWindow inherits Window {
                     Rectangle { min-height: 0px; vertical-stretch: 1; }
                 }
             }
+            // 游戏自动调度有未保存的修改时，保存条贴在窗口底部，不随页面滚动。
+            if Device.page == Page.automation && Device.game-tab && !Device.overlay-detail
+                && Device.connected && Device.game-live.supported && Device.game-loaded
+                && (Device.game-dirty || Device.game-stale): GameSaveBar {}
         }
     }
     if side.tooltip != "": Rectangle {

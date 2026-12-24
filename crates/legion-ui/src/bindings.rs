@@ -55,6 +55,7 @@ impl ViewState {
             || previous.and_then(crate::game_scheduler_editor::status) != game_status
         {
             show_game_status(&device, game_status);
+            self.game_editor.set_running(&device, game_status);
         }
         if previous.is_none_or(|old| old.advanced.custom_power != snapshot.advanced.custom_power) {
             self.game_editor

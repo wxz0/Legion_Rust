@@ -95,7 +95,7 @@ export struct GameLive {
     phase: string, badge: string, memory: string, profile: string, games: [string], events: [string],
 }
 export struct GamePolicyFields {
-    enabled: bool, target: int, popup: bool, popup-seconds: int, memory-mode: int,
+    target: int, popup: bool, popup-seconds: int, memory-mode: int,
     memory-percent: int, fn-lock: int, touchpad-lock: int, win-lock: int,
     delay: int, battery-safe: bool, pause-manual: bool, game-store: bool, gpu-detection: bool, excluded: string,
 }
@@ -104,9 +104,20 @@ export struct GameProfileFields {
     memory-mode: int, fn-lock: int, touchpad-lock: int, win-lock: int,
 }
 export enum GameOption {
-    enabled, target, popup, popup-seconds, memory, standby, memory-percent,
+    target, popup, popup-seconds, memory, standby, memory-percent,
     fn-lock, touchpad-lock, win-lock, delay, battery-safe, pause-manual, game-store, gpu-detection,
     profile-enabled, profile-target, path-match, profile-memory, profile-fn, profile-touchpad, profile-win,
+}
+// 游戏清单的一行。icon 为空时界面显示默认手柄图标。
+export struct GameReviewRow {
+    name: string,
+    path: string,
+    reason: string,
+}
+
+export struct GameRow {
+    name: string, executable: string, enabled: bool, mode: string, overrides: int,
+    running: bool, icon: image, has-icon: bool,
 }
 export enum GameText { excluded, name, executable }
 export enum GameAction { apply, discard, preview, resume, discover, discover-restore, create, remove, toggle-profile }
@@ -166,6 +177,7 @@ export global Device {
     in property <[LibraryPath]> library-pending;
     in property <string> library-scan-status;
     in property <[string]> library-errors;
+    in property <[GameReviewRow]> game-review;
     in-out property <bool> library-grant-open;
     in property <bool> library-grant-followup;
     in property <bool> library-grant-busy;
@@ -215,7 +227,9 @@ export global Device {
     in property <GameProfileFields> game-profile;
     in property <bool> game-profile-expanded;
     in property <int> game-index: -1;
-    in property <[string]> game-profiles;
+    in property <[GameRow]> game-rows;
+    // 游戏自动调度里的标签：0 游戏，1 默认策略（悬浮监控用 overlay-detail）。
+    in-out property <int> game-section: 0;
     in property <string> game-scan-message;
     in property <bool> game-scan-warning;
     in property <int> game-ignored-count;
@@ -226,10 +240,16 @@ export global Device {
     in property <int> game-power-profile;
     out property <bool> game-browsable: connected && game-live.supported && game-loaded;
     out property <bool> game-editable: game-browsable && !game-busy;
+    callback game-set-enabled(bool);
     callback game-option(GameOption, int);
     callback game-text(GameText, string);
     callback game-action(GameAction);
+    callback game-add-review(string);
+    callback game-ignore-review(string);
     callback game-select(int);
+    // 点游戏行：没展开就选中并展开，已展开就收起。
+    callback game-expand(int);
+    callback game-row-enabled(int, bool);
     callback game-set-power-profile(bool, int);
 
     in-out property <Page> page: Page.dashboard;

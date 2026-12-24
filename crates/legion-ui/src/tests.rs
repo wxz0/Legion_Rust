@@ -782,7 +782,7 @@ fn discovery_plugin_slot_lives_in_game_scheduler_and_hides_when_disabled() {
     device.set_overlay_detail(false);
     device.set_page(Page::Automation);
 
-    assert!(find("扫描并保存").is_some());
+    assert!(find("扫描").is_some());
     assert!(find("官方扫描器").is_none());
     assert!(find("扫描来源设置").is_none());
     assert!(find("授权并扫描 (1)").is_none());
@@ -798,7 +798,7 @@ fn discovery_plugin_slot_lives_in_game_scheduler_and_hides_when_disabled() {
 
     device.set_library_grant_open(false);
     device.set_library_pending(crate::bindings::model([]));
-    assert!(find("扫描并保存").is_some());
+    assert!(find("扫描").is_some());
     assert!(find("查看并授权").is_none());
 }
 

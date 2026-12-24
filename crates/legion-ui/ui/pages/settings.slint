@@ -1,70 +1,7 @@
 import { Device, ReleaseAction } from "../model.slint";
 import { Theme } from "../theme/tokens.slint";
 import { Action, Detail, Divider, InfoRow, Panel, SegmentedControl, ToggleSwitch } from "../components/controls.slint";
-
-// 组标题：卡片组上方的小字。
-component GroupTitle inherits Text {
-    color: Theme.muted; font-size: Theme.font-detail; font-weight: 600;
-}
-
-// 设置的一行：图标、名字、一句说明，右侧放控件；可展开的行点空白处展开。
-component SettingItem inherits Rectangle {
-    in property <string> symbol;
-    in property <string> title;
-    in property <string> description;
-    in property <color> description-color: Theme.muted;
-    in property <color> tint: Theme.accent;
-    in property <bool> expandable;
-    in property <bool> expanded;
-    callback clicked();
-    background: touch.has-hover && root.expandable ? Theme.hover : transparent;
-    animate background { duration: 100ms; easing: ease-out; }
-    border-radius: Theme.control-radius;
-    accessible-role: button;
-    accessible-label: root.expandable ? "详情 " + root.title : "";
-    accessible-expandable: root.expandable;
-    accessible-expanded: root.expanded;
-    accessible-action-default => { if (root.expandable) { root.clicked(); } }
-    touch := TouchArea {
-        enabled: root.expandable; mouse-cursor: root.expandable ? pointer : default;
-        clicked => { root.clicked(); }
-    }
-    HorizontalLayout {
-        padding: 12px; spacing: 14px; min-height: 60px;
-        VerticalLayout {
-            alignment: center; horizontal-stretch: 0;
-            Text {
-                width: 22px; text: root.symbol; font-family: "Segoe Fluent Icons"; font-size: 18px;
-                color: root.tint; horizontal-alignment: center;
-            }
-        }
-        VerticalLayout {
-            horizontal-stretch: 1; spacing: 2px; alignment: center;
-            Text { text: root.title; color: Theme.primary; font-size: Theme.font-body; }
-            if root.description != "": Text {
-                text: root.description; color: root.description-color; font-size: Theme.font-detail;
-                wrap: word-wrap;
-            }
-        }
-        VerticalLayout {
-            alignment: center; horizontal-stretch: 0;
-            HorizontalLayout { spacing: 8px; @children }
-        }
-        if root.expandable: VerticalLayout {
-            alignment: center; horizontal-stretch: 0;
-            Text {
-                width: 16px; font-family: "Segoe Fluent Icons"; font-size: 11px; color: Theme.muted;
-                horizontal-alignment: center; text: root.expanded ? "\u{E70E}" : "\u{E70D}";
-            }
-        }
-    }
-}
-
-// 展开后的内容：和名字左对齐。
-component ItemDetails inherits VerticalLayout {
-    padding-left: 48px; padding-right: 14px; padding-bottom: 12px; spacing: 6px;
-    @children
-}
+import { GroupTitle, ItemDetails, SettingItem } from "../components/list_parts.slint";
 
 export component SettingsPage inherits VerticalLayout {
     property <string> open-id;

@@ -131,7 +131,7 @@ component GeneralRules inherits VerticalLayout {
 
 export component AutomationPage inherits VerticalLayout {
     spacing: Theme.gap;
-    if !(Device.game-tab && Device.overlay-detail): SegmentedControl {
+    SegmentedControl {
         options: ["游戏自动调度", "通用自动化规则"];
         value: Device.game-tab ? 0 : 1;
         selected(index) => {

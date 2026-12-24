@@ -2,6 +2,7 @@ import { LineEdit } from "std-widgets.slint";
 import { Device, ReleaseAction } from "../model.slint";
 import { Theme } from "../theme/tokens.slint";
 import { Action, Detail, Divider, Panel, ToggleRow, ToggleSwitch } from "../components/controls.slint";
+import { Tab } from "../components/list_parts.slint";
 
 // 按插件类别给默认图标（Segoe Fluent Icons）。
 component PluginIcon inherits Rectangle {
@@ -132,44 +133,6 @@ component SkeletonRow inherits HorizontalLayout {
                 border-radius: 4px; background: Theme.hover; opacity: root.pulse;
             }
         }
-    }
-}
-
-component Tab inherits Rectangle {    in property <string> label;
-    in property <int> count: -1;
-    in property <bool> highlight;
-    in property <bool> active;
-    callback activated();
-    height: 38px; horizontal-stretch: 0;
-    min-width: row.min-width + 8px;
-    accessible-role: tab; accessible-label: root.label; accessible-item-selected: root.active;
-    accessible-action-default => { root.activated(); }
-    touch := TouchArea { mouse-cursor: pointer; clicked => { root.activated(); } }
-    row := HorizontalLayout {
-        padding-left: 4px; padding-right: 4px; spacing: 6px; alignment: center;
-        Text {
-            text: root.label; font-size: Theme.font-body; vertical-alignment: center;
-            font-weight: root.active ? 650 : 450;
-            color: root.active ? Theme.primary : touch.has-hover ? Theme.primary : Theme.muted;
-        }
-        if root.count >= 0: VerticalLayout {
-            alignment: center;
-            Rectangle {
-            height: 18px; width: max(18px, num.preferred-width + 10px);
-            border-radius: 9px;
-            background: root.highlight ? Theme.accent : Theme.hover;
-            num := Text {
-                text: root.count; font-size: Theme.font-caption;
-                color: root.highlight ? Theme.switch-thumb-on : Theme.muted;
-                horizontal-alignment: center; vertical-alignment: center;
-            }
-            }
-        }
-    }
-    Rectangle {
-        y: parent.height - 2px; height: 2px; border-radius: 1px;
-        background: root.active ? Theme.accent : transparent;
-        animate background { duration: 120ms; easing: ease-out; }
     }
 }
 
