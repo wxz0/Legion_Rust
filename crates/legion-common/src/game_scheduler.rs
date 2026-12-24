@@ -161,7 +161,7 @@ impl GameMatchTarget {
             && self.normalized() == other.normalized()
     }
 
-    fn valid(&self) -> bool {
+    pub fn valid(&self) -> bool {
         match self {
             Self::Executable(name) => valid_executable(name),
             Self::FullPath(path) => {

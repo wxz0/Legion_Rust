@@ -5,6 +5,8 @@ struct Fixture {
     allow_external: bool,
     requested: Vec<String>,
     candidates: Vec<(String, String, String)>,
+    verified: Vec<bool>,
+    exclusions: Vec<String>,
     registry_entries: Vec<RegistrySubkey>,
     storage: BTreeMap<String, serde_json::Value>,
 }
@@ -63,12 +65,25 @@ impl Host for Fixture {
         path: &str,
         title: &str,
         platform_id: Option<&str>,
+        verified: bool,
     ) -> io::Result<bool> {
         self.candidates.push((
             path.into(),
             title.into(),
             platform_id.unwrap_or_default().into(),
         ));
+        self.verified.push(verified);
+        Ok(true)
+    }
+
+    fn exclude(&mut self, path: &str) -> io::Result<bool> {
+        if !path.starts_with("C:/Games/GOG/") {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "exclusion path is not approved",
+            ));
+        }
+        self.exclusions.push(path.into());
         Ok(true)
     }
 }
@@ -117,6 +132,68 @@ fn discovery_vm_has_no_unrestricted_io_and_enforces_instruction_budget() {
     let script = Script::from_files(files, "plugin.lua").unwrap();
     let error = script.run("gog", &mut Fixture::default()).unwrap_err();
     assert!(error.to_string().contains("instruction budget"));
+}
+
+#[test]
+fn candidate_accepts_legacy_calls_and_explicit_verification() {
+    let mut files = runtime_package();
+    files.insert(
+        "plugin.lua".into(),
+        br#"return function()
+            assert(legion.candidate("C:/Games/GOG/one.exe", "One"))
+            assert(legion.candidate("C:/Games/GOG/two.exe", "Two", "42"))
+            assert(legion.candidate("C:/Games/GOG/three.exe", "Three", nil, { verified = true }))
+            assert(legion.candidate("C:/Games/GOG/four.exe", "Four", "43", { verified = false }))
+            assert(legion.candidate("C:/Games/GOG/five.exe", "Five", "44", { unused = true }))
+        end"#
+            .to_vec(),
+    );
+    let script = Script::from_files_auto(files).unwrap();
+    let mut fixture = Fixture::default();
+    script.run("gog", &mut fixture).unwrap();
+    assert_eq!(fixture.verified, [false, false, true, false, false]);
+    let ids: Vec<_> = fixture
+        .candidates
+        .iter()
+        .map(|(_, _, id)| id.as_str())
+        .collect();
+    assert_eq!(ids, ["", "42", "", "43", "44"]);
+}
+
+#[test]
+fn candidate_rejects_a_non_boolean_verification_value() {
+    let mut files = runtime_package();
+    files.insert(
+        "plugin.lua".into(),
+        br#"return function()
+            legion.candidate("C:/Games/GOG/game.exe", "Game", nil, { verified = "false" })
+        end"#
+            .to_vec(),
+    );
+    let script = Script::from_files_auto(files).unwrap();
+    let mut fixture = Fixture::default();
+    let error = script.run("gog", &mut fixture).unwrap_err();
+    assert!(error.to_string().contains("must be a boolean"));
+    assert!(fixture.candidates.is_empty());
+}
+
+#[test]
+fn exclusion_uses_the_hosts_path_grants() {
+    let mut files = runtime_package();
+    files.insert(
+        "plugin.lua".into(),
+        br#"return function()
+            assert(legion.exclude("C:/Games/GOG/tools"))
+            legion.exclude("C:/Other/tools")
+        end"#
+            .to_vec(),
+    );
+    let script = Script::from_files_auto(files).unwrap();
+    let mut fixture = Fixture::default();
+    let error = script.run("gog", &mut fixture).unwrap_err();
+    assert!(error.to_string().contains("exclusion path is not approved"));
+    assert_eq!(fixture.exclusions, ["C:/Games/GOG/tools"]);
+    assert!(!EmptyHost.exclude("C:/Games/GOG/tools").unwrap());
 }
 
 #[test]
@@ -362,7 +439,7 @@ fn external_scanner_fixture_validates_and_parses_all_providers() {
         reg_strings: BTreeMap<String, String>,
         reg_subkeys: Vec<RegistrySubkey>,
         storage: BTreeMap<String, serde_json::Value>,
-        candidates: Vec<(String, String, String)>,
+        candidates: Vec<(String, String, String, bool)>,
         errors: Vec<(String, String)>,
     }
 
@@ -416,11 +493,13 @@ fn external_scanner_fixture_validates_and_parses_all_providers() {
             path: &str,
             title: &str,
             platform_id: Option<&str>,
+            verified: bool,
         ) -> io::Result<bool> {
             self.candidates.push((
                 path.replace('\\', "/"),
                 title.into(),
                 platform_id.unwrap_or_default().into(),
+                verified,
             ));
             Ok(true)
         }
@@ -459,6 +538,7 @@ fn external_scanner_fixture_validates_and_parses_all_providers() {
             "D:/SteamLib/steamapps/common/Hunt Showdown/bin/win_x64/HuntGame.exe".into(),
             "Hunt: Showdown".into(),
             "594650".into(),
+            false,
         )]
     );
 
@@ -490,6 +570,7 @@ fn external_scanner_fixture_validates_and_parses_all_providers() {
             "D:/EpicLibrary/Example/Binaries/Win64/ExampleGame.exe".into(),
             "Example Epic Game".into(),
             "fixture-epic".into(),
+            true,
         )]
     );
 
@@ -521,6 +602,7 @@ fn external_scanner_fixture_validates_and_parses_all_providers() {
             "C:/EA Games/Good/Bin/ExampleEA.exe".into(),
             "Example EA Game".into(),
             "123456".into(),
+            true,
         )]
     );
 
@@ -554,7 +636,14 @@ fn external_scanner_fixture_validates_and_parses_all_providers() {
         errors: vec![],
     };
     package.run_discovery("ubisoft", &mut ubi_host).unwrap();
-    assert_eq!(ubi_host.candidates.len(), 2);
+    assert_eq!(
+        ubi_host
+            .candidates
+            .iter()
+            .map(|(_, _, id, verified)| (id.as_str(), *verified))
+            .collect::<Vec<_>>(),
+        [("90001", false), ("90002", true)]
+    );
 
     // 4.5. WeGame via HKCU\Software\Rail + WeGameApps\rail_apps + UE Binaries/Win64 + malformed JSON resilience
     let mut wegame_host = ScannerFixture {
@@ -614,14 +703,32 @@ fn external_scanner_fixture_validates_and_parses_all_providers() {
                 "D:/WeGameApps/rail_apps/BosGame(2000806)/BosClient.exe".into(),
                 "BosGame".into(),
                 "2000806".into(),
+                true,
             ),
             (
                 "D:/WeGameApps/rail_apps/Wukong(2002122)/b1/Binaries/Win64/b1-Win64-Shipping.exe"
                     .into(),
                 "Example WeGame Title".into(),
                 "2002122".into(),
+                false,
             ),
         ]
+    );
+
+    // The same game becomes verified only when the identify file names a launch target.
+    wegame_host.texts.insert(
+        "D:/WeGameApps/rail_apps/Wukong(2002122)/rail_files/rail_game_identify.json".into(),
+        r#"{"game_id":"2002122","launch_exe":"b1/Binaries/Win64/b1-Win64-Shipping.exe"}"#.into(),
+    );
+    wegame_host.candidates.clear();
+    package.run_discovery("wegame", &mut wegame_host).unwrap();
+    assert!(
+        wegame_host
+            .candidates
+            .iter()
+            .any(|(path, _, id, verified)| {
+                id == "2002122" && path.ends_with("/b1-Win64-Shipping.exe") && *verified
+            })
     );
 
     // 5. Declarative UI + storage round-trip controlling discovery providers & custom_dirs
@@ -693,6 +800,11 @@ fn external_scanner_fixture_validates_and_parses_all_providers() {
         .unwrap();
     assert_eq!(
         custom_host.candidates,
-        vec![("D:/MyGames/MyGame.exe".into(), "MyGame".into(), "".into())]
+        vec![(
+            "D:/MyGames/MyGame.exe".into(),
+            "MyGame".into(),
+            "".into(),
+            false
+        )]
     );
 }

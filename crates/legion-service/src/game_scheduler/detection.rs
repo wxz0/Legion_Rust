@@ -1,11 +1,17 @@
 //! Windows data sources for the scheduler. The Agent decides when to poll in WP-G4.
-use std::io;
+use std::{
+    collections::{HashMap, HashSet},
+    io,
+    path::Path,
+};
 
 use legion_common::GpuProcess;
 use legion_common::game_scheduler::{
     DiscoveredGame, GameMatchTarget, GameSchedulerConfig, GameSource,
 };
-use legion_common::plugin_discovery::{Candidate, ScanResult};
+use legion_common::plugin_discovery::{
+    Candidate, ReviewCandidate, ScanResult, is_known_non_game_executable,
+};
 use legion_hal::backends::{
     game_store, gpu,
     processes::{self, MatchIndex, ProcessInfo},
@@ -141,40 +147,73 @@ fn detect(
 }
 
 pub fn merge_discovery(
-    windows: Vec<DiscoveredGame>,
+    mut windows: ScanResult,
     mut scan: ScanResult,
-    max_bytes: usize,
+    max_bytes: Option<usize>,
 ) -> ScanResult {
-    let mut seen = std::collections::HashMap::new();
-    let candidates =
-        std::mem::take(&mut scan.candidates)
-            .into_iter()
-            .chain(windows.into_iter().map(|game| Candidate {
-                game,
-                plugin_id: None,
-                platform_id: None,
-                additional_sources: Vec::new(),
-            }));
-    let mut unique: Vec<Candidate> = Vec::new();
-    for candidate in candidates {
+    scan.candidates.append(&mut windows.candidates);
+    scan.review.append(&mut windows.review);
+    scan.excluded_paths.append(&mut windows.excluded_paths);
+    scan.pending_paths.append(&mut windows.pending_paths);
+    scan.errors.append(&mut windows.errors);
+    scan.truncated |= windows.truncated;
+
+    let excluded: HashSet<_> = std::mem::take(&mut scan.excluded_paths)
+        .into_iter()
+        .filter_map(|path| game_store::normalize_process_path(&path))
+        .collect();
+    let mut seen = HashMap::new();
+    let candidates = std::mem::take(&mut scan.candidates)
+        .into_iter()
+        .map(|candidate| (candidate, None))
+        .chain(
+            std::mem::take(&mut scan.review)
+                .into_iter()
+                .map(|review| (review.candidate, Some(review.reason))),
+        );
+    let mut unique: Vec<(Candidate, _)> = Vec::new();
+    for (candidate, review) in candidates {
         if let Some(path) = candidate
             .game
             .full_path
             .as_deref()
             .and_then(game_store::normalize_process_path)
         {
+            if !excluded.is_empty()
+                && Path::new(&path)
+                    .ancestors()
+                    .filter_map(Path::to_str)
+                    .any(|ancestor| excluded.contains(ancestor))
+            {
+                continue;
+            }
             let index = *seen.entry(path).or_insert(unique.len());
-            if let Some(existing) = unique.get_mut(index) {
-                let source = candidate.game.source;
-                if existing.game.source != source && !existing.additional_sources.contains(&source)
+            if let Some((existing, _)) = unique.get_mut(index) {
+                for source in
+                    std::iter::once(candidate.game.source).chain(candidate.additional_sources)
                 {
-                    existing.additional_sources.push(source);
+                    if existing.game.source != source
+                        && !existing.additional_sources.contains(&source)
+                    {
+                        existing.additional_sources.push(source);
+                    }
                 }
                 continue;
             }
         }
-        unique.push(candidate);
+        unique.push((candidate, review));
     }
+    for (candidate, reason) in unique {
+        if let Some(reason) = reason {
+            scan.review.push(ReviewCandidate { candidate, reason });
+        } else {
+            scan.candidates.push(candidate);
+        }
+    }
+
+    let Some(max_bytes) = max_bytes else {
+        return scan;
+    };
     let mut available = max_bytes.saturating_sub(512);
     let truncated = &mut scan.truncated;
     let mut reserve = |size: Option<usize>| {
@@ -191,10 +230,10 @@ pub fn merge_discovery(
         .retain(|value| reserve(serde_json::to_vec(value).ok().map(|data| data.len())));
     scan.errors
         .retain(|value| reserve(serde_json::to_vec(value).ok().map(|data| data.len())));
-    scan.candidates = unique
-        .into_iter()
-        .filter(|candidate| reserve(serde_json::to_vec(candidate).ok().map(|data| data.len())))
-        .collect();
+    scan.candidates
+        .retain(|value| reserve(serde_json::to_vec(value).ok().map(|data| data.len())));
+    scan.review
+        .retain(|value| reserve(serde_json::to_vec(value).ok().map(|data| data.len())));
     scan
 }
 
@@ -263,35 +302,16 @@ fn classify(
 }
 
 fn gpu_excluded(exe: &str) -> bool {
-    legion_hal::backends::memory::protected_executable(exe)
-        || matches!(
-            exe,
-            "obs64.exe"
-                | "obs32.exe"
-                | "chrome.exe"
-                | "msedge.exe"
-                | "firefox.exe"
-                | "brave.exe"
-                | "opera.exe"
-                | "discord.exe"
-                | "steam.exe"
-                | "steamwebhelper.exe"
-                | "epicgameslauncher.exe"
-                | "epicwebhelper.exe"
-                | "wallpaper32.exe"
-                | "wallpaper64.exe"
-                | "blender.exe"
-                | "code.exe"
-                | "ms-teams.exe"
-                | "textinputhost.exe"
-                | "searchhost.exe"
-        )
+    legion_hal::backends::memory::protected_executable(exe) || is_known_non_game_executable(exe)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use legion_common::game_scheduler::{GameProfile, GameProfileOverride};
+    use legion_common::{
+        game_scheduler::{GameProfile, GameProfileOverride},
+        plugin_discovery::DiscoveryReview,
+    };
 
     #[test]
     fn discovery_merges_sources_for_one_executable_and_keeps_distinct_choices() {
@@ -317,14 +337,16 @@ mod tests {
             ],
             ..ScanResult::default()
         };
-        let result = merge_discovery(
-            vec![game(
-                r"D:\GAMES\Example\game.exe",
-                GameSource::GameConfigStore,
-            )],
-            scan,
-            4096,
-        );
+        let windows = ScanResult {
+            candidates: vec![Candidate {
+                game: game(r"D:\GAMES\Example\game.exe", GameSource::GameConfigStore),
+                plugin_id: None,
+                platform_id: None,
+                additional_sources: Vec::new(),
+            }],
+            ..ScanResult::default()
+        };
+        let result = merge_discovery(windows, scan, Some(4096));
         assert!(!result.truncated);
         assert_eq!(result.candidates.len(), 2);
         assert_eq!(result.candidates[0].game.source, epic);
@@ -333,6 +355,67 @@ mod tests {
             [ubisoft, GameSource::GameConfigStore]
         );
         assert_eq!(result.candidates[1].game.executable, "GameDX12.exe");
+    }
+
+    #[test]
+    fn discovery_excludes_files_and_directories_before_promoting_review() {
+        let plugin = GameSource::plugin("test-scanner", "manifest", "Manifest");
+        let candidate = |path: &str, source| Candidate {
+            game: DiscoveredGame {
+                display_name: "Example".into(),
+                executable: path.rsplit(['/', '\\']).next().unwrap().into(),
+                full_path: Some(path.into()),
+                source,
+            },
+            plugin_id: None,
+            platform_id: None,
+            additional_sources: Vec::new(),
+        };
+        let review = |path: &str| ReviewCandidate {
+            candidate: candidate(path, GameSource::GameConfigStore),
+            reason: DiscoveryReview::UnverifiedGame,
+        };
+        let plugins = ScanResult {
+            candidates: vec![
+                candidate(r"D:\Library\Tools\Viewer.exe", plugin.clone()),
+                candidate(r"D:\Library\Game\Updater.exe", plugin.clone()),
+                candidate(r"D:\Library\Game\Game.exe", plugin.clone()),
+            ],
+            excluded_paths: vec![
+                r"D:\Library\tools".into(),
+                "d:/Library/Game/updater.exe".into(),
+            ],
+            ..ScanResult::default()
+        };
+        let windows = ScanResult {
+            candidates: vec![candidate(
+                r"D:\Library\Tools\Helper.exe",
+                GameSource::GameConfigStore,
+            )],
+            review: vec![
+                review("d:/library/tools/Viewer.exe"),
+                review("d:/library/game/UPDATEr.exe"),
+                review("d:/LIBRARY/game/game.EXE"),
+                review("d:/library/toolsmith/Another.exe"),
+                review("d:/library/game/Updater.exe.backup.exe"),
+            ],
+            ..ScanResult::default()
+        };
+        let result = merge_discovery(windows, plugins, Some(4096));
+        assert!(result.excluded_paths.is_empty());
+        assert_eq!(result.candidates.len(), 1);
+        let promoted = &result.candidates[0];
+        assert_eq!(promoted.game.executable, "Game.exe");
+        assert_eq!(promoted.game.source, plugin);
+        assert_eq!(promoted.additional_sources, [GameSource::GameConfigStore]);
+        assert_eq!(
+            result
+                .review
+                .iter()
+                .map(|item| item.candidate.game.executable.as_str())
+                .collect::<Vec<_>>(),
+            ["Another.exe", "Updater.exe.backup.exe"]
+        );
     }
 
     fn process(name: &str, path: Option<&str>) -> ProcessInfo {

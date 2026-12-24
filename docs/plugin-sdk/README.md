@@ -144,7 +144,8 @@ return {
 | `legion.list_files(path)` | 枚举获准目录的一层文件和子目录（防重解析点与路径穿越）。 |
 | `legion.registry.read_string(hive, path, value, wow64?)` | 只读查询已在 `manifest.toml` `registry_hints` 声明且获用户审批的精确 `REG_SZ`/`REG_EXPAND_SZ` 值；`HKCU` 强制在交互用户令牌下查询；宿主硬拦截非 `Software\...` 及敏感分支。 |
 | `legion.registry.enum_subkeys(hive, path, values, wow64?)` | 只读枚举已在 `registry_enum_hints` 声明且获批的子键与指定字符串值，返回 `{ { name = ..., values = { ... } }, ... }`。 |
-| `legion.candidate(path, title, platform_id?)` | 验证获准目录内的本地 `.exe` 并提交候选游戏，来源自动归属当前 `plugin_id + provider_id + provider_label`。 |
+| `legion.candidate(path, title, platform_id?, options?)` | 验证获准目录内的本地 `.exe` 并提交候选游戏，来源自动归属当前 `plugin_id + provider_id + provider_label`。清单明确指定主程序时可传 `{ verified = true }` 作为宿主分类的依据。`verified` 须为布尔值，缺省为 `false`。仍可使用 2 或 3 个参数，提供选项但省略平台 ID 时，第 3 个参数传 `nil`。 |
+| `legion.exclude(path)` | 请求宿主在合并发现结果时排除当前 provider 获准目录内的文件或目录。返回 `true` 表示宿主接受了排除项，宿主尚未支持排除时返回 `false`。 |
 | `legion.storage.get(key)` / `legion.storage.keys()` | 只读读取插件私有设置（如用户在 `game_scheduler.discovery` 槽位中切换的平台开关或目录偏好）。 |
 
 `well_known_roots` 仅支持 `%ProgramData%`、`%LOCALAPPDATA%`、`%APPDATA%`、`%PUBLIC%` 四个安全已知目录占位符。

@@ -401,6 +401,7 @@ mod tests {
         let library = temp.path().join("games");
         fs::create_dir(&source).unwrap();
         fs::create_dir(&library).unwrap();
+        fs::create_dir(library.join("Tools")).unwrap();
         fs::write(library.join("TestGame.exe"), []).unwrap();
         fs::write(
             source.join("manifest.toml"),
@@ -420,6 +421,7 @@ label = "自选目录"
         .unwrap();
         let script = r#"return function()
     for _, root in ipairs(legion.roots()) do
+        assert(legion.exclude(root .. "/Tools"))
         for _, name in ipairs(legion.list_files(root)) do
             legion.candidate(root .. "/" .. name, "Demo")
         end
@@ -450,6 +452,8 @@ end"#;
             .unwrap();
         let scan = registry.scan(false).unwrap();
         assert_eq!(scan.candidates.len(), 1, "{scan:?}");
+        let tools = local::normalize(&display_path(&library.join("Tools"))).unwrap();
+        assert_eq!(scan.excluded_paths, [display_path(&tools)]);
         let local = installed.join("plugins/local/local-test");
         fs::write(local.join("plugin.lua"), format!("{script}\n-- changed")).unwrap();
         let scan = registry.scan(false).unwrap();

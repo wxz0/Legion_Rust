@@ -5,19 +5,116 @@ use crate::game_scheduler::{DiscoveredGame, GameSource};
 
 /// Matches known auxiliary executables by filename, including when given a full path.
 pub fn is_auxiliary_executable(path: &str) -> bool {
+    is_non_launcher_auxiliary_executable(path) || is_launcher_executable(path)
+}
+
+/// Matches uninstallers, installers, updaters, crash handlers and other support programs.
+pub fn is_non_launcher_auxiliary_executable(path: &str) -> bool {
     static AUXILIARY: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(concat!(
             r"(?i)^(?:",
-            r".*(?:launcher|installer)(?:[._ -].+)?",
-            r"|setup|unins[0-9]+",
-            r"|(?:unity)?crash(?:handler|reporter|reportclient)|crashpad_handler",
-            r"|easyanticheat(?:_eos)?|eaclaunch|beservice|rainbowsix(?:helper|_(?:be|eac))",
+            r".*(?:installer|updater|patcher)(?:[._ -].+)?",
+            r"|setup|dxsetup|vc[._ -]?redist(?:[._ -].+)?",
+            r"|(?:unity)?crash(?:handler|report|reporter|reportclient)|crashpad_handler",
+            r"|easyanticheat(?:[._ -].+)?|eaclaunch|beservice|rainbowsix(?:helper|_(?:be|eac))",
             r")(?:[._ -]?(?:x86|x64|win32|win64|32|64))?(?:-shipping)?\.exe$",
         ))
         .expect("valid auxiliary executable pattern")
     });
-    let filename = path.rsplit(['\\', '/']).next().unwrap_or(path);
-    AUXILIARY.is_match(filename)
+    let filename = executable_name(path);
+    is_uninstaller(filename) || AUXILIARY.is_match(filename)
+}
+
+/// Matches known non-game programs by exact executable name.
+pub fn is_known_non_game_executable(path: &str) -> bool {
+    const NAMES: &[&str] = &[
+        // Browsers and browser runtimes.
+        "brave.exe",
+        "chrome.exe",
+        "chromium.exe",
+        "firefox.exe",
+        "msedge.exe",
+        "msedgewebview2.exe",
+        "opera.exe",
+        "vivaldi.exe",
+        // Editors, development tools and creative applications.
+        "blender.exe",
+        "code.exe",
+        "code-insiders.exe",
+        "cursor.exe",
+        "devenv.exe",
+        "idea64.exe",
+        "notepad++.exe",
+        "sublime_text.exe",
+        // Capture, wallpaper, benchmarking and monitoring tools.
+        "3dmark.exe",
+        "hwinfo64.exe",
+        "msiafterburner.exe",
+        "obs32.exe",
+        "obs64.exe",
+        "rtss.exe",
+        "wallpaper32.exe",
+        "wallpaper64.exe",
+        // Communication, office and desktop processes.
+        "discord.exe",
+        "excel.exe",
+        "ms-teams.exe",
+        "outlook.exe",
+        "powerpnt.exe",
+        "searchhost.exe",
+        "textinputhost.exe",
+        "winword.exe",
+        // Game platform clients and their helper processes.
+        "eadesktop.exe",
+        "epicgameslauncher.exe",
+        "epicwebhelper.exe",
+        "origin.exe",
+        "steam.exe",
+        "steamwebhelper.exe",
+        "ubisoftconnect.exe",
+        "upc.exe",
+        "wegame.exe",
+    ];
+    let filename = executable_name(path);
+    NAMES.iter().any(|name| name.eq_ignore_ascii_case(filename))
+}
+
+fn executable_name(path: &str) -> &str {
+    path.rsplit(['\\', '/']).next().unwrap_or(path)
+}
+
+pub fn is_uninstaller(name: &str) -> bool {
+    static UNINSTALLER: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?i)^(?:.*(?:卸载(?:程序|工具|游戏)?|反安装(?:程序)?)",
+            r"|(?:.*[._ -])?uninst(?:all(?:er)?)?|unins[0-9]+)",
+            r"(?:[._ -]?(?:x86|x64|win32|win64|32|64))?(?:\.exe)?$",
+        ))
+        .expect("valid uninstaller pattern")
+    });
+    UNINSTALLER.is_match(name.trim())
+}
+
+pub fn is_uninstaller_description(description: &str) -> bool {
+    let description = description.trim().to_lowercase();
+    is_uninstaller(&description)
+        || ["卸载 ", "反安装 ", "uninstall "]
+            .into_iter()
+            .any(|prefix| description.starts_with(prefix))
+        || matches!(description.as_str(), "setup/uninstall" | "安装/卸载")
+}
+
+pub fn is_launcher_executable(path: &str) -> bool {
+    static LAUNCHER: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?i)^(?:.*(?:launcher|启动器)(?:[._ -].+)?",
+            r"|start_protected_game|bootstrappackagedgame)",
+            r"(?:[._ -]?(?:x86|x64|win32|win64|32|64))?(?:-shipping)?\.exe$",
+        ))
+        .expect("valid launcher pattern")
+    });
+    let filename = executable_name(path);
+    LAUNCHER.is_match(filename) && !is_non_launcher_auxiliary_executable(filename)
 }
 
 pub const MAX_PROVIDER_ID_LEN: usize = 32;
@@ -405,9 +502,14 @@ pub struct SourceError {
 #[serde(default)]
 pub struct ScanResult {
     pub candidates: Vec<Candidate>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub review: Vec<ReviewCandidate>,
     pub pending_paths: Vec<PendingPath>,
     pub errors: Vec<SourceError>,
     pub truncated: bool,
+    /// Normalized paths for the host to suppress during cross-source merging.
+    #[serde(skip)]
+    pub excluded_paths: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -421,9 +523,109 @@ pub struct Candidate {
     pub additional_sources: Vec<GameSource>,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ReviewCandidate {
+    pub candidate: Candidate,
+    pub reason: DiscoveryReview,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscoveryReview {
+    #[serde(alias = "steam_type_unknown")]
+    UnverifiedGame,
+    LauncherOrAuxiliary,
+    #[serde(alias = "steam_executable_unconfirmed")]
+    ExecutableUnconfirmed,
+}
+
 #[cfg(test)]
 mod tests {
-    use super::is_auxiliary_executable;
+    use super::*;
+
+    #[test]
+    fn accepts_review_reasons_from_older_scan_reports() {
+        use serde::de::value::{Error, StrDeserializer};
+
+        for (tag, reason) in [
+            ("steam_type_unknown", DiscoveryReview::UnverifiedGame),
+            (
+                "steam_executable_unconfirmed",
+                DiscoveryReview::ExecutableUnconfirmed,
+            ),
+            ("unverified_game", DiscoveryReview::UnverifiedGame),
+            (
+                "launcher_or_auxiliary",
+                DiscoveryReview::LauncherOrAuxiliary,
+            ),
+            (
+                "executable_unconfirmed",
+                DiscoveryReview::ExecutableUnconfirmed,
+            ),
+        ] {
+            assert_eq!(
+                DiscoveryReview::deserialize(StrDeserializer::<Error>::new(tag)).unwrap(),
+                reason
+            );
+        }
+    }
+
+    #[test]
+    fn filters_known_non_games_by_exact_filename() {
+        for path in [
+            r"D:\Tools\CHROME.EXE",
+            "D:/SteamLibrary/steamapps/common/wallpaper_engine/wallpaper64.exe",
+            "obs64.exe",
+            "devenv.exe",
+            "3DMark.exe",
+            "RTSS.exe",
+            "ms-teams.exe",
+            "eadesktop.exe",
+            "wegame.exe",
+        ] {
+            assert!(is_known_non_game_executable(path), "{path}");
+        }
+        for path in [
+            r"D:\Tools\chrome.exe\Game.exe",
+            "steamworld.exe",
+            "wallpaper64.exe.bak",
+            "LosslessScaling.exe",
+        ] {
+            assert!(!is_known_non_game_executable(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn distinguishes_launchers_from_other_auxiliary_programs() {
+        for path in [
+            r"D:\Games\Example\GameLauncher.exe",
+            "游戏启动器.exe",
+            "start_protected_game.exe",
+            "BootstrapPackagedGame.exe",
+        ] {
+            assert!(is_launcher_executable(path), "{path}");
+            assert!(!is_non_launcher_auxiliary_executable(path), "{path}");
+        }
+        for path in [
+            "GameUpdater.exe",
+            "manual-patcher-x64.exe",
+            "VC_redist.x64.exe",
+            "DXSETUP.EXE",
+            "EasyAntiCheat_launcher.exe",
+            "游戏卸载程序.exe",
+        ] {
+            assert!(is_non_launcher_auxiliary_executable(path), "{path}");
+            assert!(!is_launcher_executable(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn identifies_uninstaller_version_descriptions() {
+        assert!(super::is_uninstaller_description("Uninstall Example Game"));
+        assert!(super::is_uninstaller_description("卸载 示例游戏"));
+        assert!(super::is_uninstaller_description("Setup/Uninstall"));
+        assert!(!super::is_uninstaller_description("卸载大作战"));
+    }
 
     #[test]
     fn filters_auxiliary_executables_without_matching_game_directories_or_titles() {
@@ -438,9 +640,14 @@ mod tests {
             "RainbowSix_EAC.exe",
             "sen_launcher.exe",
             "TheDivision2Launcher.exe",
+            "SomeGameLauncherX64.exe",
             "EACLaunch.exe",
             "Setup_x64.exe",
             "unins000.exe",
+            "D:/游戏/某某游戏卸载.exe",
+            "D:/游戏/某某游戏卸载程序_x64.exe",
+            "反安装程序.exe",
+            "Uninstall.exe",
         ] {
             assert!(is_auxiliary_executable(path), "{path}");
         }
@@ -454,6 +661,8 @@ mod tests {
             "CrashBandicoot.exe",
             "LauncherGame.exe",
             "installer.exe.bak",
+            "D:/卸载工具/某某游戏.exe",
+            "卸载大作战.exe",
         ] {
             assert!(!is_auxiliary_executable(path), "{path}");
         }

@@ -165,8 +165,18 @@ pub trait Host {
         Vec::new()
     }
     fn metadata_error(&mut self, _path: &str, _message: &str) {}
-    fn candidate(&mut self, path: &str, title: &str, platform_id: Option<&str>)
-    -> io::Result<bool>;
+    /// A verified candidate identifies the executable declared by the provider, subject to host checks.
+    fn candidate(
+        &mut self,
+        path: &str,
+        title: &str,
+        platform_id: Option<&str>,
+        verified: bool,
+    ) -> io::Result<bool>;
+    /// Register an exclusion only within this provider's approved paths.
+    fn exclude(&mut self, _path: &str) -> io::Result<bool> {
+        Ok(false)
+    }
 }
 
 impl Script {
@@ -368,6 +378,7 @@ impl Host for EmptyHost {
         _path: &str,
         _title: &str,
         _platform_id: Option<&str>,
+        _verified: bool,
     ) -> io::Result<bool> {
         Ok(false)
     }

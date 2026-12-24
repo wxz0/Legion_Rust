@@ -87,38 +87,39 @@ mod windows {
 
         async fn dispatch_discovery(
             &self,
-            include_steam: bool,
+            include_plugins: bool,
             extended: bool,
         ) -> Result<Outcome, ApiError> {
-            let Outcome::DiscoveredGames(windows) = self
+            let Outcome::DiscoveryReport(windows) = self
                 .dispatch_game(Call::GameSchedulerDiscoverGames, false)
                 .await?
             else {
                 return Err(ApiError::Backend);
             };
-            if !include_steam && !extended {
-                return Ok(Outcome::DiscoveredGames(windows));
-            }
-            let registry = self.discoveries.clone();
-            let generation = registry.generation();
-            let result = tokio::task::spawn_blocking(move || registry.scan(!extended))
-                .await
-                .map_err(|error| {
-                    tracing::warn!(%error, "discovery worker stopped");
-                    ApiError::Backend
-                })?;
-            let plugins = match result {
-                Ok(result) if generation == self.discoveries.generation() => result,
-                Ok(_) => Default::default(),
-                Err(error) => {
-                    tracing::warn!(%error, "game discovery plugin store unavailable");
-                    Default::default()
+            let plugins = if include_plugins || extended {
+                let registry = self.discoveries.clone();
+                let generation = registry.generation();
+                let result = tokio::task::spawn_blocking(move || registry.scan(!extended))
+                    .await
+                    .map_err(|error| {
+                        tracing::warn!(%error, "discovery worker stopped");
+                        ApiError::Backend
+                    })?;
+                match result {
+                    Ok(result) if generation == self.discoveries.generation() => result,
+                    Ok(_) => Default::default(),
+                    Err(error) => {
+                        tracing::warn!(%error, "game discovery plugin store unavailable");
+                        Default::default()
+                    }
                 }
+            } else {
+                Default::default()
             };
             let merged = legion_service::game_scheduler::detection::merge_discovery(
-                windows,
+                *windows,
                 plugins,
-                legion_protocol::MAX_FRAME,
+                Some(legion_protocol::MAX_FRAME),
             );
             if extended {
                 Ok(Outcome::DiscoveryReport(Box::new(merged)))

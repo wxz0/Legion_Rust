@@ -1,4 +1,5 @@
 use super::*;
+use legion_common::plugin_discovery::{Candidate, DiscoveryReview, ReviewCandidate};
 use legion_hal::MockHardware;
 use std::{
     fs,
@@ -36,6 +37,22 @@ impl Drop for IsolatedFiles {
     }
 }
 
+fn candidate(game: DiscoveredGame) -> Candidate {
+    Candidate {
+        game,
+        plugin_id: None,
+        platform_id: None,
+        additional_sources: Vec::new(),
+    }
+}
+
+fn review(game: DiscoveredGame) -> ReviewCandidate {
+    ReviewCandidate {
+        candidate: candidate(game),
+        reason: DiscoveryReview::UnverifiedGame,
+    }
+}
+
 #[test]
 fn periodic_sources_keep_independent_intervals_and_share_the_post_game_delay() {
     let start = Instant::now();
@@ -58,6 +75,179 @@ fn periodic_sources_keep_independent_intervals_and_share_the_post_game_delay() {
         schedule.take_due(schedule.resume_after, Some(2)),
         (true, Some(2))
     );
+}
+
+#[tokio::test]
+async fn periodic_scan_does_not_save_a_candidate_held_for_review() {
+    let dir = IsolatedFiles::new();
+    let settings = InteractiveGameFiles::isolated_mock(dir.0.clone());
+    let service = Arc::new(LegionService::new(MockHardware::default()));
+    let (mut runtime, _) =
+        Runtime::initialize(service, settings.clone(), None, true, MockPower::Ac)
+            .await
+            .unwrap();
+    let mut pending = mock_game();
+    pending.executable = "unknown.exe".into();
+    pending.full_path = Some(r"D:\Library\Example\unknown.exe".into());
+    let windows = ScanResult {
+        candidates: vec![candidate(mock_game())],
+        review: vec![review(pending)],
+        ..Default::default()
+    };
+    runtime
+        .apply_periodic_scan(PeriodicScan {
+            epoch: runtime.power_epoch,
+            registry_generation: None,
+            windows: Some(Ok(windows)),
+            plugins: None,
+        })
+        .await;
+    let config = settings.load_config().unwrap();
+    assert_eq!(config.profiles.len(), 1);
+    assert!(
+        config.profiles[0]
+            .match_target
+            .matches("legion-mock-game.exe", None)
+    );
+}
+
+#[tokio::test]
+async fn periodic_scan_reuses_exclusions_until_the_plugin_generation_changes() {
+    let dir = IsolatedFiles::new();
+    let settings = InteractiveGameFiles::isolated_mock(dir.0.clone());
+    let service = Arc::new(LegionService::new(MockHardware::default()));
+    let registry = Arc::new(Registry::new(true, Some(dir.0.clone())));
+    let generation = registry.generation();
+    let (mut runtime, _) = Runtime::initialize(
+        service,
+        settings.clone(),
+        Some(registry.clone()),
+        true,
+        MockPower::Ac,
+    )
+    .await
+    .unwrap();
+    let mut windows = mock_game();
+    windows.display_name = "Windows game".into();
+    windows.executable = "unknown.exe".into();
+    windows.full_path = Some(r"D:\Library\Tools\unknown.exe".into());
+    runtime
+        .apply_periodic_scan(PeriodicScan {
+            epoch: runtime.power_epoch,
+            registry_generation: Some(generation),
+            windows: None,
+            plugins: Some(ScanResult {
+                excluded_paths: vec![r"d:\library\tools".into()],
+                ..Default::default()
+            }),
+        })
+        .await;
+    runtime
+        .apply_periodic_scan(PeriodicScan {
+            epoch: runtime.power_epoch,
+            registry_generation: Some(generation),
+            windows: Some(Ok(ScanResult {
+                candidates: vec![candidate(windows), candidate(mock_game())],
+                ..Default::default()
+            })),
+            plugins: None,
+        })
+        .await;
+    let config = settings.load_config().unwrap();
+    assert_eq!(config.profiles.len(), 1);
+    assert_eq!(config.profiles[0].name, mock_game().display_name);
+    assert_eq!(runtime.catalog.len(), 1);
+
+    registry.allow_unsigned(true).unwrap();
+    assert_ne!(registry.generation(), generation);
+    let mut stale = mock_game();
+    stale.display_name = "Old plugin report".into();
+    stale.executable = "stale.exe".into();
+    runtime
+        .apply_periodic_scan(PeriodicScan {
+            epoch: runtime.power_epoch,
+            registry_generation: Some(generation),
+            windows: None,
+            plugins: Some(ScanResult {
+                candidates: vec![candidate(stale)],
+                ..Default::default()
+            }),
+        })
+        .await;
+    assert_eq!(settings.load_config().unwrap(), config);
+
+    runtime
+        .apply_periodic_scan(PeriodicScan {
+            epoch: runtime.power_epoch,
+            registry_generation: Some(registry.generation()),
+            windows: None,
+            plugins: Some(ScanResult::default()),
+        })
+        .await;
+    let config = settings.load_config().unwrap();
+    assert_eq!(config.profiles.len(), 2);
+    assert!(
+        config
+            .profiles
+            .iter()
+            .any(|profile| profile.name == "Windows game")
+    );
+    assert_eq!(runtime.catalog.len(), 2);
+}
+
+#[tokio::test]
+async fn plugin_only_scan_upgrades_a_cached_windows_review() {
+    let dir = IsolatedFiles::new();
+    let settings = InteractiveGameFiles::isolated_mock(dir.0.clone());
+    let service = Arc::new(LegionService::new(MockHardware::default()));
+    let registry = Arc::new(Registry::new(true, Some(dir.0.clone())));
+    let generation = registry.generation();
+    let (mut runtime, _) = Runtime::initialize(
+        service,
+        settings.clone(),
+        Some(registry),
+        true,
+        MockPower::Ac,
+    )
+    .await
+    .unwrap();
+    let mut pending = mock_game();
+    pending.display_name = "Windows title".into();
+    pending.executable = "game.exe".into();
+    pending.full_path = Some(r"D:\Library\Game.exe".into());
+    let mut confirmed = pending.clone();
+    confirmed.display_name = "Plugin title".into();
+    confirmed.full_path = Some("d:/library/GAME.EXE".into());
+    confirmed.source = GameSource::plugin("test-scanner", "manifest", "Manifest");
+    runtime
+        .apply_periodic_scan(PeriodicScan {
+            epoch: runtime.power_epoch,
+            registry_generation: Some(generation),
+            windows: Some(Ok(ScanResult {
+                review: vec![review(pending)],
+                ..Default::default()
+            })),
+            plugins: None,
+        })
+        .await;
+    assert!(settings.load_config().unwrap().profiles.is_empty());
+    assert!(runtime.catalog.is_empty());
+
+    runtime
+        .apply_periodic_scan(PeriodicScan {
+            epoch: runtime.power_epoch,
+            registry_generation: Some(generation),
+            windows: None,
+            plugins: Some(ScanResult {
+                candidates: vec![candidate(confirmed)],
+                ..Default::default()
+            }),
+        })
+        .await;
+    let config = settings.load_config().unwrap();
+    assert_eq!(config.profiles.len(), 1);
+    assert_eq!(config.profiles[0].name, "Plugin title");
+    assert_eq!(runtime.catalog.len(), 1);
 }
 
 #[tokio::test]
@@ -91,6 +281,15 @@ async fn in_flight_discovery_results_do_not_touch_the_library_during_a_game_or_g
     }];
     let mut discovered = mock_game();
     discovered.executable = "discovered.exe".into();
+    let scan = || PeriodicScan {
+        epoch,
+        registry_generation: None,
+        windows: Some(Ok(ScanResult {
+            candidates: vec![candidate(discovered.clone())],
+            ..Default::default()
+        })),
+        plugins: None,
+    };
 
     for (observations, at, phase) in [
         (game.as_slice(), start, GameSchedulerPhase::Active),
@@ -119,17 +318,13 @@ async fn in_flight_discovery_results_do_not_touch_the_library_during_a_game_or_g
             .unwrap();
         assert_eq!(runtime.scheduler.status().phase, phase);
         runtime.publish();
-        runtime
-            .apply_periodic_scan(epoch, Some(Ok(vec![discovered.clone()])), None)
-            .await;
+        runtime.apply_periodic_scan(scan()).await;
         assert!(runtime.catalog.is_empty());
         assert_eq!(settings.load_config().unwrap(), initial);
     }
     assert!(runtime.discovery_schedule.resume_after >= start + POST_GAME_SCAN_DELAY);
     runtime.discovery_schedule.resume_after = Instant::now();
-    runtime
-        .apply_periodic_scan(epoch, Some(Ok(vec![discovered])), None)
-        .await;
+    runtime.apply_periodic_scan(scan()).await;
     assert_eq!(runtime.catalog.len(), 1);
     assert_eq!(settings.load_config().unwrap().profiles.len(), 1);
 }
@@ -336,16 +531,9 @@ return {
         .find(|item| item.id == "bg-scanner")
         .and_then(|item| item.fingerprint)
         .unwrap();
-    registry.approve_unsigned("bg-scanner", &digest).unwrap();
-    registry
-        .approve_user_directory("bg-scanner", library.to_str().unwrap())
-        .unwrap();
-    let initial_scan = registry.scan(false).unwrap();
-    assert_eq!(initial_scan.candidates.len(), 1, "{initial_scan:?}");
-
     let settings = InteractiveGameFiles::isolated_mock(dir.0.clone());
     let service = Arc::new(LegionService::new(MockHardware::default()));
-    let (runtime, handle) = Runtime::initialize(
+    let (runtime, _handle) = Runtime::initialize(
         service,
         settings.clone(),
         Some(registry.clone()),
@@ -357,25 +545,33 @@ return {
     let (shutdown, stop) = oneshot::channel();
     let task = tokio::spawn(runtime.run(stop));
 
-    let saved = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let Outcome::GameSchedulerConfig(config) =
-                handle.request(Call::GameSchedulerGetConfig).await.unwrap()
-            else {
-                panic!("expected scheduler configuration");
-            };
-            if config
-                .profiles
-                .iter()
-                .any(|profile| profile.name == "PluginTitle")
-            {
-                break config;
+    let await_profile = |name: &'static str| {
+        let settings = &settings;
+        async move {
+            loop {
+                let config = settings.load_config().unwrap();
+                if config.profiles.iter().any(|profile| profile.name == name) {
+                    break config;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-    })
-    .await
-    .unwrap();
+    };
+    let initial = tokio::time::timeout(Duration::from_secs(5), await_profile("Legion Mock Game"))
+        .await
+        .unwrap();
+    assert!(!initial.enabled);
+    assert_eq!(initial.profiles.len(), 1);
+
+    registry.approve_unsigned("bg-scanner", &digest).unwrap();
+    registry
+        .approve_user_directory("bg-scanner", library.to_str().unwrap())
+        .unwrap();
+
+    // Read from disk so the test does not wake the scheduler by sending IPC requests.
+    let saved = tokio::time::timeout(Duration::from_secs(5), await_profile("PluginTitle"))
+        .await
+        .unwrap();
     assert!(
         saved
             .profiles

@@ -23,7 +23,7 @@ use legion_hal::{
     backends::{game_store::GameStoreCache, power},
 };
 use legion_protocol::{
-    ApiError, Call, MAX_FRAME, MAX_GAME_CONFIG_BYTES, Outcome, game_library::merge_discovered_games,
+    ApiError, Call, MAX_GAME_CONFIG_BYTES, Outcome, game_library::merge_discovered_games,
 };
 use legion_service::{
     AutomationEvent, LegionService,
@@ -32,7 +32,7 @@ use legion_service::{
         PowerProvider,
         detection::{self, Detection, GpuGameIdentity},
     },
-    plugin_discovery::Registry,
+    plugin_discovery::{Registry, classify_cached_windows_games, classify_windows_games},
 };
 use tokio::{
     sync::{broadcast, mpsc, oneshot},
@@ -50,6 +50,13 @@ struct DiscoverySchedule {
     plugins: Instant,
     resume_after: Instant,
     plugin_generation: Option<u64>,
+}
+
+struct PeriodicScan {
+    epoch: u64,
+    registry_generation: Option<u64>,
+    windows: Option<io::Result<ScanResult>>,
+    plugins: Option<ScanResult>,
 }
 
 impl DiscoverySchedule {
@@ -119,6 +126,8 @@ pub(super) struct Runtime<H> {
     discoveries: Option<Arc<Registry>>,
     scheduler: GameScheduler<InteractiveGameFiles>,
     game_store: Arc<Mutex<GameStoreCache>>,
+    windows_discovery: ScanResult,
+    plugin_discovery: Option<(u64, ScanResult)>,
     catalog: Arc<[DiscoveredGame]>,
     popup: Notices,
     mock: bool,
@@ -181,6 +190,8 @@ impl<H: Hardware> Runtime<H> {
             discoveries,
             scheduler,
             game_store: Arc::new(Mutex::new(GameStoreCache::default())),
+            windows_discovery: ScanResult::default(),
+            plugin_discovery: None,
             catalog: Arc::default(),
             popup: Notices::new(popup, mock),
             mock,
@@ -239,12 +250,19 @@ impl<H: Hardware> Runtime<H> {
                 () = async {
                     match deadline { Some(deadline) => sleep_until(deadline).await, None => pending().await }
                 } => self.tick().await,
+                () = async {
+                    match &self.discoveries {
+                        Some(registry) => registry.wait_for_discovery_change().await,
+                        None => pending().await,
+                    }
+                }, if self.periodic_library_scan_allowed() => {},
                 () = sleep_until(scan_deadline), if self.periodic_library_scan_allowed() && scans.is_empty() => {
                     self.drain_events();
                     if self.periodic_library_scan_allowed() {
                         let registry = self.discoveries.as_ref();
+                        let registry_generation = registry.map(|registry| registry.generation());
                         let (library_due, plugin_generation) = self.discovery_schedule.take_due(
-                            Instant::now(), registry.map(|registry| registry.generation())
+                            Instant::now(), registry_generation
                         );
                         let plugin_scan = registry.cloned().zip(plugin_generation);
                         if !library_due && plugin_scan.is_none() {
@@ -266,14 +284,14 @@ impl<H: Hardware> Runtime<H> {
                                 },
                                 None => None,
                             };
-                            (epoch, windows, plugins)
+                            PeriodicScan { epoch, registry_generation, windows, plugins }
                         });
                     }
                 }
                 Some(result) = scans.join_next(), if !scans.is_empty() => {
                     self.drain_events();
                     match result {
-                        Ok((epoch, windows, plugins)) => self.apply_periodic_scan(epoch, windows, plugins).await,
+                        Ok(scan) => self.apply_periodic_scan(scan).await,
                         Err(error) => tracing::warn!(%error, "Windows game discovery worker stopped"),
                     }
                 }
@@ -295,43 +313,77 @@ impl<H: Hardware> Runtime<H> {
             )
     }
 
-    async fn apply_periodic_scan(
-        &mut self,
-        epoch: u64,
-        windows: Option<io::Result<Vec<DiscoveredGame>>>,
-        plugins: Option<ScanResult>,
-    ) {
-        if epoch != self.power_epoch
+    async fn apply_periodic_scan(&mut self, scan: PeriodicScan) {
+        if scan.epoch != self.power_epoch
             || !self.periodic_library_scan_allowed()
             || Instant::now() < self.discovery_schedule.resume_after
         {
             return;
         }
-        let windows = match windows {
-            Some(Ok(games)) => {
-                self.catalog = games.clone().into();
-                Some(games)
+        let windows_updated = match scan.windows {
+            Some(Ok(report)) => {
+                self.windows_discovery = report;
+                true
             }
             Some(Err(error)) => {
                 tracing::debug!(%error, "Windows game catalog unavailable");
-                None
+                false
             }
-            None => None,
+            None => false,
         };
-        let combined = match plugins {
-            Some(scan) if !scan.candidates.is_empty() => detection::merge_discovery(
-                windows.unwrap_or_else(|| self.catalog.to_vec()),
-                scan,
-                MAX_FRAME,
-            )
+
+        let generation = self
+            .discoveries
+            .as_ref()
+            .map(|registry| registry.generation());
+        if self
+            .plugin_discovery
+            .as_ref()
+            .is_some_and(|(cached, _)| Some(*cached) != generation)
+        {
+            self.plugin_discovery = None;
+        }
+        if generation != scan.registry_generation
+            || generation.is_some_and(|value| !value.is_multiple_of(2))
+        {
+            // Keep the Windows snapshot for the next scan with current plugin permissions.
+            return;
+        }
+        let plugins_updated = if let (Some(generation), Some(report)) = (generation, scan.plugins) {
+            self.plugin_discovery = Some((generation, report));
+            true
+        } else {
+            false
+        };
+
+        if !windows_updated && !plugins_updated {
+            return;
+        }
+        // Each source is refreshed on its own schedule. Merge the latest eligible snapshots.
+        let plugins = self
+            .plugin_discovery
+            .as_ref()
+            .map(|(_, report)| report.clone())
+            .unwrap_or_default();
+        let combined = detection::merge_discovery(self.windows_discovery.clone(), plugins, None);
+        self.catalog = combined
+            .candidates
+            .iter()
+            .filter(|item| {
+                item.game.source == GameSource::GameConfigStore
+                    || item
+                        .additional_sources
+                        .contains(&GameSource::GameConfigStore)
+            })
+            .map(|item| item.game.clone())
+            .collect();
+        let games: Vec<_> = combined
             .candidates
             .into_iter()
             .map(|item| item.game)
-            .collect(),
-            _ => windows.unwrap_or_default(),
-        };
-        if !combined.is_empty()
-            && let Err(error) = self.save_discovered_games(&combined).await
+            .collect();
+        if !games.is_empty()
+            && let Err(error) = self.save_discovered_games(&games).await
         {
             tracing::warn!(%error, "could not save newly discovered games");
         }
@@ -576,12 +628,12 @@ impl<H: Hardware> Runtime<H> {
             Call::GameSchedulerDiscoverGames => {
                 let store = self.game_store.clone();
                 let mock = self.mock;
-                let games =
+                let scan =
                     tokio::task::spawn_blocking(move || discover_library(mock, &store, false))
                         .await
                         .map_err(backend)?
                         .map_err(backend)?;
-                return Ok(Outcome::DiscoveredGames(bounded_discovery(games)));
+                return Ok(Outcome::DiscoveryReport(Box::new(scan)));
             }
             Call::GameSchedulerTestPopup => self.popup.preview(self.scheduler.config())?,
             Call::GameSchedulerCleanMemory { mode } => {
@@ -647,9 +699,9 @@ fn discover_library(
     mock: bool,
     store: &Mutex<GameStoreCache>,
     periodic: bool,
-) -> io::Result<Vec<DiscoveredGame>> {
+) -> io::Result<ScanResult> {
     if mock {
-        return Ok(vec![mock_game()]);
+        return Ok(classify_windows_games(vec![mock_game()], true));
     }
     let mut store = store
         .lock()
@@ -657,23 +709,8 @@ fn discover_library(
     if periodic {
         store.invalidate();
     }
-    store.refresh().map(<[DiscoveredGame]>::to_vec)
-}
-
-fn bounded_discovery(games: Vec<DiscoveredGame>) -> Vec<DiscoveredGame> {
-    let mut remaining = MAX_FRAME - 512;
-    games
-        .into_iter()
-        .take_while(|game| {
-            let cost = serde_json::to_vec(game).map_or(MAX_FRAME, |bytes| bytes.len() + 1);
-            if cost > remaining {
-                tracing::debug!("game discovery response reached IPC limit");
-                return false;
-            }
-            remaining -= cost;
-            true
-        })
-        .collect()
+    store.refresh()?;
+    Ok(classify_cached_windows_games(&store))
 }
 
 fn mock_game() -> DiscoveredGame {

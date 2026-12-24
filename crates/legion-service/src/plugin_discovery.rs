@@ -16,20 +16,29 @@ use legion_common::{
         RegistrySubkey, RegistryWow64, ScanResult, Settings, SourceError,
     },
 };
-use legion_hal::backends::{app_data, game_store, interactive_user, plugin_registry};
+use legion_hal::backends::{
+    app_data, exe_inspect::DrivePolicy, game_store, interactive_user, plugin_registry,
+};
 use legion_plugin::{
     ExternalPlugin, PluginPackage,
     discovery::{Host, local},
     storage::{MAX_STORAGE_BYTES, PluginStorage},
 };
 use legion_trust::{Version, is_plugin_id, require_newer, verify_package};
+use tokio::sync::Notify;
 
+mod classify;
 mod unsigned;
+
+use classify::{Decision, classify_executable, collect_candidate};
+pub use classify::{classify_cached_windows_games, classify_windows_games};
 use unsigned::Approvals;
 
 const STATE_LIMIT: u64 = 64 * 1024;
 const MAX_PLUGINS: usize = 16;
 const MAX_ROOTS: usize = 24;
+const MAX_PROVIDER_EXCLUSIONS: usize = 96;
+const MAX_SCAN_EXCLUSIONS: usize = 1024;
 const PERMISSION: &str = "game_discovery_read";
 const USER_PICKED_PROVIDER_KEY: &str = "*";
 
@@ -45,6 +54,7 @@ pub struct Registry {
     mock: bool,
     access: Mutex<()>,
     generation: AtomicU64,
+    discovery_changed: Notify,
     confirming: AtomicBool,
 }
 
@@ -73,6 +83,7 @@ impl Registry {
             mock,
             access: Mutex::new(()),
             generation: AtomicU64::new(0),
+            discovery_changed: Notify::new(),
             confirming: AtomicBool::new(false),
         }
     }
@@ -393,6 +404,10 @@ impl Registry {
         self.generation.load(Ordering::Acquire)
     }
 
+    pub async fn wait_for_discovery_change(&self) {
+        self.discovery_changed.notified().await;
+    }
+
     fn scan_root(
         &self,
         root: &Path,
@@ -405,6 +420,7 @@ impl Registry {
             return Ok(ScanResult::default());
         };
         let mut result = ScanResult::default();
+        let mut exclusions = BTreeSet::new();
         for entry in fs::read_dir(directory)?.take(MAX_PLUGINS) {
             let entry = entry?;
             let name = entry.file_name();
@@ -479,9 +495,20 @@ impl Registry {
                 match result_for_source {
                     Ok(scan) => {
                         result.candidates.extend(scan.candidates);
+                        result.review.extend(scan.review);
                         result.pending_paths.extend(scan.pending_paths);
                         result.errors.extend(scan.errors);
                         result.truncated |= scan.truncated;
+                        for path in scan.excluded_paths {
+                            if exclusions.contains(&path) {
+                                continue;
+                            }
+                            if exclusions.len() >= MAX_SCAN_EXCLUSIONS {
+                                result.truncated = true;
+                                break;
+                            }
+                            exclusions.insert(path);
+                        }
                     }
                     Err(message) => result.errors.push(SourceError {
                         plugin_id: id.into(),
@@ -492,6 +519,7 @@ impl Registry {
                 }
             }
         }
+        result.excluded_paths = exclusions.into_iter().collect();
         Ok(result)
     }
 
@@ -503,6 +531,7 @@ impl Registry {
         self.generation.fetch_add(1, Ordering::AcqRel);
         let result = action();
         self.generation.fetch_add(1, Ordering::AcqRel);
+        self.discovery_changed.notify_one();
         result
     }
 
@@ -1122,18 +1151,24 @@ impl Host for Scanner<'_> {
         path: &str,
         title: &str,
         platform_id: Option<&str>,
+        verified: bool,
     ) -> io::Result<bool> {
         let path = self.allowed(path)?;
-        let Some(normalized) = game_store::discovery_executable(&display_path(&path)) else {
-            return Ok(false);
-        };
-        if local::lock_path(&path, false).is_err() {
+        let decision =
+            classify_executable(&path, DrivePolicy::FixedOrRemovable, verified, self.mock);
+        if decision == Decision::Exclude {
             return Ok(false);
         }
-        if self.result.candidates.len() >= 96 {
+        let count = if matches!(decision, Decision::Review(_)) {
+            self.result.review.len()
+        } else {
+            self.result.candidates.len()
+        };
+        if count >= 96 {
             self.result.truncated = true;
             return Ok(false);
         }
+        let normalized = display_path(&path);
         let executable = normalized
             .rsplit('\\')
             .next()
@@ -1145,7 +1180,7 @@ impl Host for Scanner<'_> {
             .filter(|ch| !ch.is_control())
             .take(128)
             .collect::<String>();
-        self.result.candidates.push(Candidate {
+        let candidate = Candidate {
             game: DiscoveredGame {
                 display_name: if display_name.trim().is_empty() {
                     executable.clone()
@@ -1160,7 +1195,39 @@ impl Host for Scanner<'_> {
             platform_id: platform_id
                 .map(|id| id.chars().filter(|ch| !ch.is_control()).take(64).collect()),
             additional_sources: Vec::new(),
-        });
+        };
+        collect_candidate(&mut self.result, candidate, decision);
+        Ok(true)
+    }
+
+    fn exclude(&mut self, path: &str) -> io::Result<bool> {
+        let path = self.allowed(path)?;
+        // A directory exclusion also applies to its descendants.
+        if self
+            .rejected
+            .iter()
+            .any(|root| local::is_within(root, &path))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "exclusion contains a rejected path",
+            ));
+        }
+        let normalized = game_store::normalize_process_path(&display_path(&path))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid exclusion path"))?;
+        if self.result.excluded_paths.contains(&normalized) {
+            return Ok(true);
+        }
+        if self.result.excluded_paths.len() >= MAX_PROVIDER_EXCLUSIONS {
+            self.result.truncated = true;
+            return Ok(false);
+        }
+        let Ok(_handles) =
+            local::lock_path(&path, true).or_else(|_| local::lock_path(&path, false))
+        else {
+            return Ok(false);
+        };
+        self.result.excluded_paths.push(normalized);
         Ok(true)
     }
 }
@@ -1179,6 +1246,63 @@ mod tests {
             label: label.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn exclusions_cannot_cross_grants_or_cover_rejected_subtrees() {
+        let fixture = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let library = fixture.path().join("library");
+        let tools = library.join("Tools");
+        let rejected = library.join("Private");
+        let neighboring_library = fixture.path().join("library_other");
+        for path in [&tools, &rejected, &neighboring_library] {
+            fs::create_dir_all(path).unwrap();
+        }
+        let generation = AtomicU64::new(0);
+        let settings = Settings {
+            approved_roots: [("library".into(), vec![display_path(&library)])].into(),
+            rejected_roots: [("library".into(), vec![display_path(&rejected)])].into(),
+            ..Settings::default()
+        };
+        let mut scanner = Scanner::new(
+            "test-scanner",
+            provider("library", "Library"),
+            &settings,
+            PluginStorage::default(),
+            true,
+            &generation,
+            0,
+        )
+        .unwrap();
+        scanner.deadline = Instant::now() + Duration::from_secs(30);
+        assert!(scanner.exclude(&display_path(&tools)).unwrap());
+        assert!(
+            scanner
+                .exclude(&display_path(&tools).replace('\\', "/").to_uppercase())
+                .unwrap()
+        );
+        assert_eq!(scanner.result.excluded_paths.len(), 1);
+        for path in [&library, &rejected, &neighboring_library] {
+            assert_eq!(
+                scanner.exclude(&display_path(path)).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+        assert!(
+            !scanner
+                .exclude(&display_path(&library.join("Missing.exe")))
+                .unwrap()
+        );
+        for index in 1..MAX_PROVIDER_EXCLUSIONS {
+            let path = tools.join(format!("{index}.exe"));
+            fs::write(&path, []).unwrap();
+            assert!(scanner.exclude(&display_path(&path)).unwrap());
+        }
+        let overflow = tools.join("overflow.exe");
+        fs::write(&overflow, []).unwrap();
+        assert!(!scanner.exclude(&display_path(&overflow)).unwrap());
+        assert_eq!(scanner.result.excluded_paths.len(), MAX_PROVIDER_EXCLUSIONS);
+        assert!(scanner.result.truncated);
     }
 
     #[test]

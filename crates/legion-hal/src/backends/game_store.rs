@@ -1,6 +1,6 @@
 //! Read-only game hints from the interactive user's Windows GameConfigStore.
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     io,
     path::Path,
     ptr::{null, null_mut},
@@ -9,29 +9,32 @@ use std::{
 
 use legion_common::{
     game_scheduler::{DiscoveredGame, GameSource},
-    plugin_discovery::is_auxiliary_executable,
+    plugin_discovery::{
+        is_auxiliary_executable, is_known_non_game_executable, is_launcher_executable,
+        is_non_launcher_auxiliary_executable, is_uninstaller, is_uninstaller_description,
+    },
 };
 use windows_sys::{
     Win32::{
         Foundation::{
             ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS,
         },
-        Storage::FileSystem::{
-            GetDriveTypeW, GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
-        },
+        Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW},
         System::{
             Registry::{
                 HKEY, KEY_READ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegCloseKey, RegEnumKeyExW,
                 RegGetValueW, RegOpenCurrentUser, RegOpenKeyExW,
             },
             SystemInformation::GetWindowsDirectoryW,
-            WindowsProgramming::DRIVE_FIXED,
         },
     },
     w,
 };
 
-use super::interactive_user;
+use super::{
+    exe_inspect::{CachedProfile, DrivePolicy, ExecutableProfile, OpenedExecutable},
+    interactive_user,
+};
 
 const MAX_ENTRIES: u32 = 4096;
 const MAX_VERSION_INFO_BYTES: u32 = 4 * 1024 * 1024;
@@ -40,7 +43,7 @@ const REFRESH: Duration = Duration::from_secs(30);
 #[derive(Default)]
 pub struct GameStoreCache {
     games: Vec<DiscoveredGame>,
-    version_names: HashMap<String, Option<String>>,
+    profiles: HashMap<String, CachedProfile>,
     last_attempt: Option<Instant>,
 }
 
@@ -51,19 +54,25 @@ impl GameStoreCache {
 
     /// Throttles failures too. A temporary registry error does not erase a previous good index.
     pub fn refresh(&mut self) -> io::Result<&[DiscoveredGame]> {
-        let mut version_names = std::mem::take(&mut self.version_names);
+        let mut profiles = std::mem::take(&mut self.profiles);
         let result = self
             .refresh_with(Instant::now(), || {
-                interactive_user::as_user(|| read_store_with_cache(&mut version_names))?
+                interactive_user::as_user(|| read_store_with_cache(&mut profiles))?
             })
             .map(|_| ());
-        self.version_names = version_names;
+        self.profiles = profiles;
         result?;
         Ok(&self.games)
     }
 
     pub fn cached(&self) -> &[DiscoveredGame] {
         &self.games
+    }
+
+    /// The profile captured during the latest successful scan of this path.
+    pub fn cached_profile(&self, path: &str) -> Option<&ExecutableProfile> {
+        let path = normalize_process_path(path)?;
+        self.profiles.get(&path).map(|entry| &entry.profile)
     }
 
     fn refresh_with(
@@ -83,26 +92,24 @@ impl GameStoreCache {
 }
 
 pub fn discover_games() -> io::Result<Vec<DiscoveredGame>> {
-    let mut version_names = HashMap::new();
-    interactive_user::as_user(|| read_store_with_cache(&mut version_names))?
+    let mut profiles = HashMap::new();
+    interactive_user::as_user(|| read_store_with_cache(&mut profiles))?
 }
 
 fn read_store_with_cache(
-    version_names: &mut HashMap<String, Option<String>>,
+    profiles: &mut HashMap<String, CachedProfile>,
 ) -> io::Result<Vec<DiscoveredGame>> {
     let mut raw = null_mut();
     // Unlike the predefined HKCU handle, this resolves the calling thread's impersonated hive.
     status(unsafe { RegOpenCurrentUser(KEY_READ, &mut raw) })?;
     let user = Key(raw);
     let Some(children) = user.open(w!("System\\GameConfigStore\\Children"))? else {
+        profiles.clear();
         return Ok(Vec::new());
     };
     let windows_dir = windows_directory()?;
-    let canonical_windows =
-        std::fs::canonicalize(&windows_dir).unwrap_or_else(|_| windows_dir.clone().into());
-    let canonical_windows = normalize_local(&canonical_windows.to_string_lossy())
-        .ok_or_else(|| io::Error::other("invalid canonical Windows directory"))?;
-    let mut games = BTreeMap::new();
+    let canonical_windows = canonical_windows_directory(&windows_dir)?;
+    let mut entries = Vec::new();
     let mut key_name = [0u16; 256];
     for index in 0..MAX_ENTRIES {
         let mut len = key_name.len() as u32;
@@ -129,28 +136,41 @@ fn read_store_with_cache(
         let Some(raw_path) = entry.string(w!("MatchedExeFullPath")) else {
             continue;
         };
-        let Some(path) = eligible_discovery_path(&raw_path, &windows_dir) else {
+        let Some(path) = eligible_game_store_path(&raw_path, &windows_dir) else {
             continue;
         };
         // The Windows flags are undocumented and are not proof that an entry is an eligible game.
         let _flags = entry.flags();
-        if !regular_local_file(&path) {
+        entries.push((path, entry.string(w!("DisplayName"))));
+    }
+    // Update cached profiles only after the registry pass has succeeded.
+    let mut games = BTreeMap::new();
+    let mut seen = HashSet::new();
+    for (path, registry_name) in entries {
+        if seen.contains(&path) {
             continue;
         }
-        let Ok(real_path) = std::fs::canonicalize(&path) else {
+        let Ok(mut image) = OpenedExecutable::open(
+            &path,
+            &windows_dir,
+            &canonical_windows,
+            DrivePolicy::FixedOnly,
+        ) else {
             continue;
         };
-        if eligible_path(&real_path.to_string_lossy(), &canonical_windows).is_none() {
+        let Ok(profile) = image.cached_profile(profiles.entry(path.clone())) else {
+            continue;
+        };
+        seen.insert(path.clone());
+        if profile.excludes_game_discovery() {
             continue;
         }
         let executable = path.rsplit('\\').next().unwrap_or(&path).to_owned();
-        let display_name = resolve_display_name(
-            entry.string(w!("DisplayName")).as_deref(),
-            &path,
-            &real_path,
-            &executable,
-            version_names,
-        );
+        let display_name = registry_name
+            .as_deref()
+            .and_then(clean_display_name)
+            .or_else(|| profile.display_name.clone())
+            .unwrap_or_else(|| stem_display_name(Some(&image.real_path), &executable));
         games.entry(path.clone()).or_insert(DiscoveredGame {
             display_name,
             executable,
@@ -158,7 +178,7 @@ fn read_store_with_cache(
             source: GameSource::GameConfigStore,
         });
     }
-    version_names.retain(|path, _| games.contains_key(path));
+    profiles.retain(|path, _| seen.contains(path));
     Ok(games.into_values().collect())
 }
 
@@ -175,25 +195,6 @@ pub fn stem_display_name(full_path: Option<&Path>, executable: &str) -> String {
                 .unwrap_or(executable)
                 .to_owned()
         })
-}
-
-fn resolve_display_name(
-    registry_name: Option<&str>,
-    normalized_path: &str,
-    real_path: &Path,
-    executable: &str,
-    version_names: &mut HashMap<String, Option<String>>,
-) -> String {
-    if let Some(name) = registry_name.and_then(clean_display_name) {
-        return name;
-    }
-    let version_name = version_names
-        .entry(normalized_path.to_owned())
-        .or_insert_with(|| read_exe_display_name(real_path));
-    if let Some(name) = version_name.clone() {
-        return name;
-    }
-    stem_display_name(Some(real_path), executable)
 }
 
 fn clean_display_name(raw: &str) -> Option<String> {
@@ -230,7 +231,72 @@ fn clean_display_name(raw: &str) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
-fn read_exe_display_name(path: &Path) -> Option<String> {
+#[derive(Default)]
+pub(super) struct ExecutableDetails {
+    pub(super) display_name: Option<String>,
+    pub(super) uninstaller: bool,
+    pub(super) launcher: bool,
+    pub(super) auxiliary: bool,
+    pub(super) known_non_game: bool,
+}
+
+impl ExecutableDetails {
+    fn observe_version_field(&mut self, field: &str, text: &str) {
+        match field {
+            "FileDescription" => {
+                let filename = if text
+                    .as_bytes()
+                    .get(text.len().saturating_sub(4)..)
+                    .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b".exe"))
+                {
+                    std::borrow::Cow::Borrowed(text)
+                } else {
+                    std::borrow::Cow::Owned(format!("{text}.exe"))
+                };
+                self.uninstaller |= is_uninstaller_description(text);
+                self.launcher |= is_launcher_executable(&filename);
+                self.auxiliary |= is_non_launcher_auxiliary_executable(&filename)
+                    || ["Crash Reporter", "Crash Report Client", "Crash Handler"]
+                        .iter()
+                        .any(|name| name.eq_ignore_ascii_case(text));
+                self.known_non_game |=
+                    is_known_non_game_executable(&filename) || is_known_non_game_product(text);
+            }
+            "OriginalFilename" => {
+                self.uninstaller |= is_uninstaller(text);
+                self.launcher |= is_launcher_executable(text);
+                self.auxiliary |= is_non_launcher_auxiliary_executable(text);
+                self.known_non_game |= is_known_non_game_executable(text);
+            }
+            "ProductName" => self.known_non_game |= is_known_non_game_product(text),
+            _ => {}
+        }
+        if matches!(field, "FileDescription" | "ProductName") && self.display_name.is_none() {
+            self.display_name = clean_display_name(text);
+        }
+    }
+}
+
+fn is_known_non_game_product(name: &str) -> bool {
+    // Product identities distinguish tools without classifying an entire publisher's catalog.
+    const PRODUCTS: &[&str] = &[
+        "Aseprite",
+        "DisplayFusion",
+        "Google Chrome",
+        "Lossless Scaling",
+        "Microsoft Edge",
+        "Mozilla Firefox",
+        "OBS Studio",
+        "Soundpad",
+        "Visual Studio Code",
+        "Wallpaper Engine",
+    ];
+    PRODUCTS
+        .iter()
+        .any(|product| product.eq_ignore_ascii_case(name))
+}
+
+pub(super) fn read_exe_details(path: &Path) -> Option<ExecutableDetails> {
     let raw = path.to_string_lossy();
     let plain = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
     let wide: Vec<u16> = plain.encode_utf16().chain([0]).collect();
@@ -243,89 +309,73 @@ fn read_exe_display_name(path: &Path) -> Option<String> {
     if unsafe { GetFileVersionInfoW(wide.as_ptr(), 0, size, buffer.as_mut_ptr().cast()) } == 0 {
         return None;
     }
-    let mut translations = Vec::new();
-    let mut ptr = null_mut();
-    let mut len = 0u32;
-    if unsafe {
-        VerQueryValueW(
-            buffer.as_ptr().cast(),
-            w!("\\VarFileInfo\\Translation"),
-            &mut ptr,
-            &mut len,
-        )
-    } != 0
-        && !ptr.is_null()
-        && len >= 4
-    {
-        let count = (len as usize / 4).min(8);
-        let pairs = unsafe { std::slice::from_raw_parts(ptr as *const [u16; 2], count) };
-        translations.extend_from_slice(pairs);
-    }
+    let mut translations: Vec<_> = version_value(&buffer, w!("\\VarFileInfo\\Translation"), 1, 32)
+        .unwrap_or_default()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|bytes| {
+            [
+                u16::from_le_bytes([bytes[0], bytes[1]]),
+                u16::from_le_bytes([bytes[2], bytes[3]]),
+            ]
+        })
+        .collect();
     for fallback in [[0x0409, 0x04B0], [0x0409, 0x04E4]] {
         if !translations.contains(&fallback) {
             translations.push(fallback);
         }
     }
-    for field in ["FileDescription", "ProductName"] {
+    let mut details = ExecutableDetails::default();
+    for field in ["FileDescription", "OriginalFilename", "ProductName"] {
         for &[lang, codepage] in &translations {
             let query: Vec<u16> = format!("\\StringFileInfo\\{lang:04x}{codepage:04x}\\{field}")
                 .encode_utf16()
                 .chain([0])
                 .collect();
-            let mut value_ptr = null_mut();
-            let mut value_len = 0u32;
-            if unsafe {
-                VerQueryValueW(
-                    buffer.as_ptr().cast(),
-                    query.as_ptr(),
-                    &mut value_ptr,
-                    &mut value_len,
-                )
-            } != 0
-                && !value_ptr.is_null()
-                && value_len > 0
-            {
-                let slice = unsafe {
-                    std::slice::from_raw_parts(value_ptr as *const u16, value_len as usize)
-                };
-                let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
-                let text = String::from_utf16_lossy(&slice[..end]);
-                if let Some(name) = clean_display_name(&text) {
-                    return Some(name);
-                }
+            let Some(value) = version_value(&buffer, query.as_ptr(), 2, 1024) else {
+                continue;
+            };
+            let chars: Vec<_> = value
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&pair| u16::from_le_bytes(pair))
+                .take_while(|&unit| unit != 0)
+                .collect();
+            let text = String::from_utf16_lossy(&chars);
+            let text = text.trim();
+            if text.is_empty() {
+                continue;
             }
+            details.observe_version_field(field, text);
         }
     }
-    None
+    Some(details)
 }
 
-fn regular_local_file(path: &str) -> bool {
-    regular_local_path(path, true)
-}
-
-fn regular_local_path(path: &str, file: bool) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    let Some(path) = normalize_local(path) else {
-        return false;
-    };
-    let root: Vec<_> = path[..3].encode_utf16().chain([0]).collect();
-    if unsafe { GetDriveTypeW(root.as_ptr()) } != DRIVE_FIXED {
-        return false;
+fn version_value(
+    buffer: &[u8],
+    query: *const u16,
+    unit_size: usize,
+    max_units: usize,
+) -> Option<&[u8]> {
+    let mut ptr = null_mut();
+    let mut units = 0u32;
+    if unsafe { VerQueryValueW(buffer.as_ptr().cast(), query, &mut ptr, &mut units) } == 0
+        || units == 0
+    {
+        return None;
     }
-    let path = Path::new(&path);
-    let components: Vec<_> = path.ancestors().collect();
-    // Reject junctions and symbolic links starting at the root: don't follow a registry
-    // entry to an unrelated share or device. Query only as the interactive user.
-    components.into_iter().rev().all(|component| {
-        component.symlink_metadata().is_ok_and(|info| {
-            info.file_attributes() & 0x400 == 0
-                && if component == path && file {
-                    info.is_file()
-                } else {
-                    info.is_dir()
-                }
-        })
-    })
+    let offset = (ptr as usize).checked_sub(buffer.as_ptr() as usize)?;
+    let len = (units as usize).min(max_units) * unit_size;
+    buffer.get(offset..offset.checked_add(len)?)
+}
+
+pub(super) fn canonical_windows_directory(windows: &str) -> io::Result<String> {
+    let canonical = std::fs::canonicalize(windows).unwrap_or_else(|_| windows.into());
+    normalize_local(&canonical.to_string_lossy())
+        .ok_or_else(|| io::Error::other("invalid canonical Windows directory"))
 }
 
 pub fn windows_directory() -> io::Result<String> {
@@ -382,6 +432,12 @@ pub fn discovery_executable(path: &str) -> Option<String> {
 
 fn eligible_discovery_path(path: &str, windows: &str) -> Option<String> {
     eligible_path(path, windows).filter(|path| !is_auxiliary_executable(path))
+}
+
+fn eligible_game_store_path(path: &str, windows: &str) -> Option<String> {
+    eligible_path(path, windows).filter(|path| {
+        !is_known_non_game_executable(path) && !is_non_launcher_auxiliary_executable(path)
+    })
 }
 
 struct Key(HKEY);
@@ -490,6 +546,48 @@ mod tests {
             eligible_discovery_path(r"D:\Games\REPO\REPO.exe", windows).as_deref(),
             Some(r"d:\games\repo\repo.exe")
         );
+    }
+
+    #[test]
+    fn game_store_prefilters_known_non_games_but_keeps_launchers_for_review() {
+        let windows = r"c:\windows";
+        for path in [
+            r"D:\Apps\CHROME.EXE",
+            r"D:\Apps\obs64.exe",
+            r"D:\Apps\crashpad_handler.exe",
+            r"D:\Games\Sample\unins000.exe",
+        ] {
+            assert!(eligible_game_store_path(path, windows).is_none(), "{path}");
+        }
+        assert!(eligible_game_store_path(r"D:\Games\Sample\GameLauncher.exe", windows).is_some());
+    }
+
+    #[test]
+    fn version_resources_identify_tools_renamed_binaries_and_auxiliary_roles() {
+        let mut product = ExecutableDetails::default();
+        product.observe_version_field("FileDescription", "Example executable");
+        product.observe_version_field("ProductName", "oBs Studio");
+        assert!(product.known_non_game);
+        assert_eq!(product.display_name.as_deref(), Some("Example executable"));
+
+        let mut renamed = ExecutableDetails::default();
+        renamed.observe_version_field("OriginalFilename", "msedge.exe");
+        assert!(renamed.known_non_game);
+
+        let mut auxiliary = ExecutableDetails::default();
+        auxiliary.observe_version_field("FileDescription", "Crash Reporter");
+        assert!(auxiliary.auxiliary);
+
+        let mut launcher = ExecutableDetails::default();
+        launcher.observe_version_field("FileDescription", "Example Launcher");
+        assert!(launcher.launcher);
+        assert!(!launcher.auxiliary);
+        launcher.observe_version_field("OriginalFilename", "unins000.exe");
+        assert!(launcher.uninstaller);
+
+        let mut game = ExecutableDetails::default();
+        game.observe_version_field("ProductName", "Soundpad Adventure");
+        assert!(!game.known_non_game);
     }
 
     #[test]

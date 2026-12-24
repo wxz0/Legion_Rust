@@ -53,9 +53,31 @@ pub(super) fn run(
         )?;
         api.set(
             "candidate",
-            scope.create_function(|_, (path, title, id): (String, String, Option<String>)| {
+            scope.create_function(
+                |_, (path, title, id, options): (String, String, Option<String>, Option<Table>)| {
+                    let verified = match options
+                        .map(|options| options.raw_get::<Value>("verified"))
+                        .transpose()?
+                    {
+                        None | Some(Value::Nil) => false,
+                        Some(Value::Boolean(verified)) => verified,
+                        Some(_) => {
+                            return Err(mlua::Error::runtime(
+                                "candidate option 'verified' must be a boolean",
+                            ));
+                        }
+                    };
+                    host.borrow_mut()
+                        .candidate(&path, &title, id.as_deref(), verified)
+                        .map_err(mlua::Error::external)
+                },
+            )?,
+        )?;
+        api.set(
+            "exclude",
+            scope.create_function(|_, path: String| {
                 host.borrow_mut()
-                    .candidate(&path, &title, id.as_deref())
+                    .exclude(&path)
                     .map_err(mlua::Error::external)
             })?,
         )?;
