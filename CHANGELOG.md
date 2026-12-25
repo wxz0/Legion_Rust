@@ -10,6 +10,17 @@
 
 ---
 
+## [0.1.11] - 2026-12-25
+
+详见 [release-notes/v0.1.11.md](release-notes/v0.1.11.md)。
+
+### Added
+
+- 支持单独检查插件更新、查看更新说明、跳过指定版本并确认新增权限。
+- 支持批量更新、重试失败项，以及回退到保留的上一版本。
+
+---
+
 ## [0.1.10] - 2026-12-25
 
 详见 [release-notes/v0.1.10.md](release-notes/v0.1.10.md)。
@@ -137,7 +148,8 @@
 
 ---
 
-[Unreleased]: https://github.com/wxz0/Legion_Rust/compare/v0.1.10...HEAD
+[Unreleased]: https://github.com/wxz0/Legion_Rust/compare/v0.1.11...HEAD
+[0.1.11]: https://github.com/wxz0/Legion_Rust/compare/v0.1.10...v0.1.11
 [0.1.10]: https://github.com/wxz0/Legion_Rust/compare/v0.1.9...v0.1.10
 [0.1.9]: https://github.com/wxz0/Legion_Rust/compare/v0.1.8...v0.1.9
 [0.1.8]: https://github.com/wxz0/Legion_Rust/compare/v0.1.7...v0.1.8

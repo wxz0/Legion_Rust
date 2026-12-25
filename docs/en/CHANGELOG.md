@@ -10,6 +10,17 @@ All notable changes to **Legion Rust** are documented in this file. The format i
 
 ---
 
+## [0.1.11] - 2026-12-25
+
+See [release-notes/v0.1.11.md](../../release-notes/v0.1.11.md).
+
+### Added
+
+- Check for plugin updates independently, preview changes, skip versions, and approve new permissions before installation.
+- Update plugins in batches, retry failed items, and roll back to a retained previous version.
+
+---
+
 ## [0.1.10] - 2026-12-25
 
 See [release-notes/v0.1.10.md](../../release-notes/v0.1.10.md).
@@ -137,7 +148,8 @@ See [release-notes/v0.1.3.md](../../release-notes/v0.1.3.md).
 
 ---
 
-[Unreleased]: https://github.com/wxz0/Legion_Rust/compare/v0.1.10...HEAD
+[Unreleased]: https://github.com/wxz0/Legion_Rust/compare/v0.1.11...HEAD
+[0.1.11]: https://github.com/wxz0/Legion_Rust/compare/v0.1.10...v0.1.11
 [0.1.10]: https://github.com/wxz0/Legion_Rust/compare/v0.1.9...v0.1.10
 [0.1.9]: https://github.com/wxz0/Legion_Rust/compare/v0.1.8...v0.1.9
 [0.1.8]: https://github.com/wxz0/Legion_Rust/compare/v0.1.7...v0.1.8
