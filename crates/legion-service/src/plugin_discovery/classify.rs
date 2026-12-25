@@ -100,19 +100,22 @@ pub fn classify_windows_games(games: Vec<DiscoveredGame>, mock: bool) -> ScanRes
             )
         });
     }
-    match interactive_user::as_user(|| {
-        collect_windows(games, |game| {
-            game.full_path.as_deref().map_or(Decision::Exclude, |path| {
-                classify_executable(Path::new(path), DrivePolicy::FixedOnly, false, false)
-            })
-        })
-    }) {
+    match interactive_user::as_user(|| inspect_windows_games(games)) {
         Ok(scan) => scan,
         Err(error) => {
             tracing::debug!(%error, "Windows discovery inspection unavailable");
             ScanResult::default()
         }
     }
+}
+
+/// Caller supplies the interactive user context or isolated test fixtures.
+fn inspect_windows_games(games: Vec<DiscoveredGame>) -> ScanResult {
+    collect_windows(games, |game| {
+        game.full_path.as_deref().map_or(Decision::Exclude, |path| {
+            classify_executable(Path::new(path), DrivePolicy::FixedOnly, false, false)
+        })
+    })
 }
 
 /// Classify the profiles already captured by the Windows catalog refresh.
@@ -252,18 +255,17 @@ mod tests {
             full_path: Some(path.to_string_lossy().into_owned()),
             source: GameSource::GameConfigStore,
         };
-        let windows = classify_windows_games(vec![game.clone()], false);
+        // A headless Windows runner may have no desktop token for as_user.
+        let windows = inspect_windows_games(vec![game.clone()]);
         assert!(windows.candidates.is_empty());
+        assert_eq!(windows.review.len(), 1);
         assert_eq!(windows.review[0].reason, DiscoveryReview::UnverifiedGame);
         fs::write(fixture.path().join("UnityPlayer.dll"), []).unwrap();
         assert_eq!(
             classify_executable(&path, DrivePolicy::FixedOnly, false, false),
             Decision::Include
         );
-        assert_eq!(
-            classify_windows_games(vec![game], false).candidates.len(),
-            1
-        );
+        assert_eq!(inspect_windows_games(vec![game]).candidates.len(), 1);
 
         assert_eq!(
             classify_executable(
