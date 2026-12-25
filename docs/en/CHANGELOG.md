@@ -10,6 +10,17 @@ All notable changes to **Legion Rust** are documented in this file. The format i
 
 ---
 
+## [0.1.10] - 2026-12-25
+
+See [release-notes/v0.1.10.md](../../release-notes/v0.1.10.md).
+
+### Changed
+
+- Game discovery combines Windows records with plugin results. Manual scans let you review uncertain matches and add or ignore them.
+- The game list shows executable icons and keeps search and restore controls on a separate row in narrow windows.
+
+---
+
 ## [0.1.9] - 2026-12-23
 
 See [release-notes/v0.1.9.md](../../release-notes/v0.1.9.md).
@@ -126,7 +137,8 @@ See [release-notes/v0.1.3.md](../../release-notes/v0.1.3.md).
 
 ---
 
-[Unreleased]: https://github.com/wxz0/Legion_Rust/compare/v0.1.9...HEAD
+[Unreleased]: https://github.com/wxz0/Legion_Rust/compare/v0.1.10...HEAD
+[0.1.10]: https://github.com/wxz0/Legion_Rust/compare/v0.1.9...v0.1.10
 [0.1.9]: https://github.com/wxz0/Legion_Rust/compare/v0.1.8...v0.1.9
 [0.1.8]: https://github.com/wxz0/Legion_Rust/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/wxz0/Legion_Rust/compare/v0.1.6...v0.1.7

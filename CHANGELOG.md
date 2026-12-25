@@ -10,6 +10,17 @@
 
 ---
 
+## [0.1.10] - 2026-12-25
+
+详见 [release-notes/v0.1.10.md](release-notes/v0.1.10.md)。
+
+### Changed
+
+- 游戏扫描会合并 Windows 记录和插件结果。手动扫描后，可将待确认程序加入草稿或忽略。
+- 游戏列表显示程序图标，搜索和恢复忽略项移至独立工具栏，改善窄窗口布局。
+
+---
+
 ## [0.1.9] - 2026-12-23
 
 详见 [release-notes/v0.1.9.md](release-notes/v0.1.9.md)。
@@ -126,7 +137,8 @@
 
 ---
 
-[Unreleased]: https://github.com/wxz0/Legion_Rust/compare/v0.1.9...HEAD
+[Unreleased]: https://github.com/wxz0/Legion_Rust/compare/v0.1.10...HEAD
+[0.1.10]: https://github.com/wxz0/Legion_Rust/compare/v0.1.9...v0.1.10
 [0.1.9]: https://github.com/wxz0/Legion_Rust/compare/v0.1.8...v0.1.9
 [0.1.8]: https://github.com/wxz0/Legion_Rust/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/wxz0/Legion_Rust/compare/v0.1.6...v0.1.7
