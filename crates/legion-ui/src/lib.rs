@@ -14,4 +14,4 @@ mod window;
 
 slint::include_modules!();
 
-pub use window::{run, run_update_preview, run_with_settings};
+pub use window::{run, run_plugin_update_preview, run_update_preview, run_with_settings};

@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use legion_common::game_scheduler::{DiscoveredGame, GameSchedulerConfig, MemoryCleanupMode};
 use legion_common::overlay::OverlayConfig;
 use legion_common::plugin_discovery::{
-    Candidate, LocalPlugins, ScanResult, Settings, is_auxiliary_executable,
+    Candidate, LocalPlugins, PluginBatchInstallResult, PluginVersionRef, ScanResult, Settings,
+    is_auxiliary_executable,
 };
 use legion_common::{AdvancedAction, AutomationRule, PerformanceMode, PowerSetting, Snapshot};
 pub use legion_ipc::IpcError;
@@ -259,6 +260,31 @@ impl Client {
 
     pub async fn plugin_uninstall(&self, id: String) -> Result<Settings, IpcError> {
         self.plugin_request(Call::PluginUninstall { id }).await
+    }
+
+    pub async fn plugin_install_batch(
+        &self,
+        items: Vec<PluginVersionRef>,
+    ) -> Result<PluginBatchInstallResult, IpcError> {
+        let call = Call::PluginInstallBatch { items };
+        self.check_control(&call).await?;
+        match legion_ipc::request_outcome(&self.endpoint, self.next_id(), call).await? {
+            Outcome::PluginBatchInstall(result) => Ok(*result),
+            _ => Err(IpcError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn plugin_rollback(
+        &self,
+        id: String,
+        version: String,
+    ) -> Result<LocalPlugins, IpcError> {
+        let call = Call::PluginRollback { id, version };
+        self.check_control(&call).await?;
+        match legion_ipc::request_outcome(&self.endpoint, self.next_id(), call).await? {
+            Outcome::LocalPlugins(status) => Ok(*status),
+            _ => Err(IpcError::UnexpectedResponse),
+        }
     }
 
     pub async fn set_installed_plugin_enabled(

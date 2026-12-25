@@ -7,8 +7,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         [] => legion_ui::run(false),
         [flag] if flag == "--mock" => legion_ui::run(true),
         [flag] if flag == "--mock-update" => legion_ui::run_update_preview(),
+        [flag] if flag == "--mock-plugin-update" => legion_ui::run_plugin_update_preview(),
         [flag] if flag == "--settings" => legion_ui::run_with_settings(false, true),
-        _ => Err("usage: LegionUI [--mock | --mock-update | --settings]".into()),
+        _ => Err(
+            "usage: LegionUI [--mock | --mock-update | --mock-plugin-update | --settings]".into(),
+        ),
     }
 }
 

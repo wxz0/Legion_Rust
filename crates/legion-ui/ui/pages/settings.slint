@@ -129,6 +129,16 @@ export component SettingsPage inherits VerticalLayout {
                     toggled(value) => { Device.set-auto-check-update(value); }
                 }
             }
+            Divider {}
+            SettingItem {
+                symbol: "\u{E8F1}"; title: "自动检查插件更新";
+                description: "启动后延迟检查已安装插件的新版本，之后约每 6 小时检查一次；发现新版本仅做角标提醒。";
+                ToggleSwitch {
+                    label: "自动检查插件更新";
+                    checked: Device.auto-check-plugin-update;
+                    toggled(value) => { Device.set-auto-check-plugin-update(value); }
+                }
+            }
         }
     }
 

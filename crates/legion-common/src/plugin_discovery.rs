@@ -391,6 +391,8 @@ pub struct Settings {
     pub revision: u32,
     pub enabled: bool,
     pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_version: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -436,6 +438,8 @@ pub struct InstalledPlugin {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_version: Option<String>,
     #[serde(default)]
     pub trust_tier: String,
     #[serde(default)]
@@ -457,6 +461,31 @@ pub struct LocalPlugins {
     pub items: Vec<LocalPlugin>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub installed: Vec<InstalledPlugin>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PluginVersionRef {
+    pub id: String,
+    pub version: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub approve_scope: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PluginBatchInstallItem {
+    pub id: String,
+    pub version: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub requires_reapproval: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PluginBatchInstallResult {
+    pub items: Vec<PluginBatchInstallItem>,
+    pub local: LocalPlugins,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

@@ -4,6 +4,113 @@ import { Theme } from "../theme/tokens.slint";
 import { Action, Detail, Divider, Panel, ToggleRow, ToggleSwitch } from "../components/controls.slint";
 import { Tab } from "../components/list_parts.slint";
 
+component UpdateProgress inherits Rectangle {
+    in property <float> progress;
+    in property <string> label;
+    height: 4px; border-radius: 2px; background: Theme.hover;
+    accessible-role: progress-indicator; accessible-label: root.label;
+    accessible-value: round(clamp(root.progress, 0, 1) * 100);
+    accessible-value-minimum: 0; accessible-value-maximum: 100;
+    Rectangle {
+        x: 0px; width: parent.width * clamp(root.progress, 0, 1);
+        border-radius: 2px; background: Theme.accent;
+    }
+}
+
+component PluginUpdateBanner inherits Rectangle {
+    property <bool> paused: Device.plugin-batch-paused-game;
+    property <bool> running: Device.plugin-batch-running;
+    property <bool> summary: !root.running && Device.plugin-batch-summary != "";
+    border-radius: Theme.control-radius;
+    background: root.paused ? Theme.warning.transparentize(0.88) : Theme.accent-subtle;
+    HorizontalLayout {
+        padding: 10px; spacing: 8px;
+        VerticalLayout {
+            horizontal-stretch: 1; alignment: center; spacing: 6px;
+            Detail {
+                color: root.paused ? Theme.warning : Theme.primary;
+                text: root.paused ? "游戏运行中，待退出游戏后可继续更新"
+                    : root.running ? "正在更新插件（" + Device.plugin-batch-done + " / " + Device.plugin-batch-total + "）…"
+                    : root.summary ? Device.plugin-batch-summary
+                    : "有 " + Device.plugin-update-available-count + " 个插件可更新"
+                        + (Device.plugin-update-reapproval-count > 0
+                            ? "，其中 " + Device.plugin-update-reapproval-count + " 个需确认权限" : "");
+            }
+            if root.running && !root.paused: UpdateProgress {
+                label: "批量插件更新进度";
+                progress: Device.plugin-batch-done / max(1, Device.plugin-batch-total);
+            }
+        }
+        if root.paused || root.running: Action {
+            label: "取消剩余";
+            activated => { Device.plugin-update-cancel-all(); }
+        }
+        if !root.paused && root.summary && Device.plugin-batch-failed > 0: Action {
+            label: "重试失败项"; primary: true; enabled: Device.connected;
+            activated => { Device.plugin-update-retry-failed(); }
+        }
+        if !root.paused && root.summary: Action {
+            label: "关闭";
+            activated => { Device.plugin-update-clear-summary(); }
+        }
+        if !root.paused && !root.running && !root.summary
+            && Device.plugin-update-available-count > Device.plugin-update-reapproval-count: Action {
+            label: "全部更新"; primary: true; enabled: Device.connected;
+            activated => { Device.plugin-update-all(); }
+        }
+        if !root.paused && !root.running && !root.summary: Action {
+            label: "暂忽略";
+            activated => { Device.plugin-update-dismiss-banner(); }
+        }
+    }
+}
+
+// 插件行下方的更新条：和名字左对齐，左侧状态与说明，右侧放按钮。
+component PluginUpdateBar inherits HorizontalLayout {
+    in property <string> icon: "\u{E74A}";
+    in property <string> headline;
+    in property <string> note;
+    in property <color> note-color: Theme.muted;
+    in property <bool> attention;
+    in property <bool> show-progress;
+    in property <float> progress;
+    in property <string> progress-label;
+    property <color> tint: root.attention ? Theme.warning : Theme.accent;
+    padding-left: 62px; padding-right: 10px; padding-bottom: 10px;
+    Rectangle {
+        border-radius: Theme.control-radius;
+        background: root.tint.transparentize(0.9);
+        border-width: 1px; border-color: root.tint.transparentize(0.75);
+        HorizontalLayout {
+            padding: 6px; padding-left: 12px; spacing: 8px;
+            VerticalLayout {
+                horizontal-stretch: 1; alignment: center; spacing: 5px;
+                HorizontalLayout {
+                    spacing: 6px;
+                    Text {
+                        text: root.icon; font-family: "Segoe Fluent Icons"; font-size: 12px; color: root.tint;
+                        vertical-alignment: center; horizontal-stretch: 0;
+                    }
+                    Text {
+                        text: root.headline; color: root.tint; font-size: Theme.font-detail; font-weight: 650;
+                        vertical-alignment: center; horizontal-stretch: 0;
+                    }
+                    if root.note != "": Text {
+                        text: root.note; color: root.note-color; font-size: Theme.font-detail;
+                        overflow: elide; wrap: no-wrap; vertical-alignment: center;
+                        horizontal-stretch: 1; min-width: 0px;
+                    }
+                }
+                if root.show-progress: UpdateProgress { label: root.progress-label; progress: root.progress; }
+            }
+            HorizontalLayout {
+                spacing: 8px; alignment: end; horizontal-stretch: 0;
+                @children
+            }
+        }
+    }
+}
+
 // 按插件类别给默认图标（Segoe Fluent Icons）。
 component PluginIcon inherits Rectangle {
     in property <string> kind;
@@ -172,50 +279,53 @@ export component PluginsPage inherits VerticalLayout {
     VerticalLayout {
         spacing: 0;
         HorizontalLayout {
-            spacing: 18px;
+            spacing: 18px; alignment: start;
             Tab {
-                label: "已安装"; count: root.installed-count; active: root.tab == 0;
+                label: "已安装";
+                count: Device.plugin-update-count > 0 ? Device.plugin-update-count : root.installed-count;
+                highlight: Device.plugin-update-count > 0;
+                active: root.tab == 0;
                 activated => { root.picked-tab = 0; }
             }
             Tab {
-                label: "插件市场";
-                count: Device.plugin-update-count > 0 ? Device.plugin-update-count : -1;
-                highlight: Device.plugin-update-count > 0;
-                active: root.tab == 1;
+                label: "插件市场"; active: root.tab == 1;
                 activated => { root.picked-tab = 1; }
             }
             Tab {
                 label: "本地插件"; active: root.tab == 2;
                 activated => { root.picked-tab = 2; }
             }
-            Rectangle { horizontal-stretch: 1; }
-            VerticalLayout {
-                alignment: center; padding-bottom: 2px; horizontal-stretch: 0;
-                HorizontalLayout {
-                    spacing: 8px;
-                    search := LineEdit {
-                        visible: root.tab != 2;
-                        width: root.tab != 2 ? 220px : 0px; height: 34px;
-                        placeholder-text: "搜索插件";
-                    }
-                    if root.tab == 0 && Device.plugins-configured: Action {
-                        label: "热重载"; enabled: Device.connected && !Device.busy;
-                        activated => { Device.reload-plugins(); }
-                    }
-                    if root.tab == 0: Action {
-                        symbol: "\u{E72C}"; icon-only: true; label: "重新读取";
-                        enabled: Device.connected && !Device.registry-busy && !Device.local-busy;
-                        activated => { Device.release-action(ReleaseAction.library-refresh); }
-                    }
-                    if root.tab == 1: Action {
-                        symbol: "\u{E72C}"; icon-only: true; label: "刷新目录";
-                        enabled: !Device.registry-busy;
-                        activated => { Device.release-action(ReleaseAction.catalog); }
-                    }
-                }
-            }
         }
         Divider {}
+        HorizontalLayout {
+            visible: root.tab != 2;
+            padding-top: 8px; spacing: 8px; alignment: end;
+            VerticalLayout {
+                alignment: center; horizontal-stretch: 1; min-width: 0px; max-width: 220px;
+                search := LineEdit {
+                    min-width: 0px; height: 34px;
+                    placeholder-text: "搜索插件";
+                }
+            }
+            if root.tab == 0 && Device.installed-plugins.length > 0: Action {
+                label: "检查插件更新"; enabled: !Device.registry-busy;
+                activated => { Device.plugin-check-updates(); }
+            }
+            if root.tab == 0 && Device.plugins-configured: Action {
+                label: "热重载"; enabled: Device.connected && !Device.busy;
+                activated => { Device.reload-plugins(); }
+            }
+            if root.tab == 0: Action {
+                symbol: "\u{E72C}"; icon-only: true; label: "重新读取";
+                enabled: Device.connected && !Device.registry-busy && !Device.local-busy;
+                activated => { Device.release-action(ReleaseAction.library-refresh); }
+            }
+            if root.tab == 1: Action {
+                symbol: "\u{E72C}"; icon-only: true; label: "刷新目录";
+                enabled: !Device.registry-busy;
+                activated => { Device.release-action(ReleaseAction.catalog); }
+            }
+        }
     }
 
     // 下载 / 卸载 / 启用的结果提示；列表为空时由空状态卡片自己说明。
@@ -236,6 +346,9 @@ export component PluginsPage inherits VerticalLayout {
     }
 
     // ── 已安装 ───────────────────────────────────────────────────
+    if root.tab == 0 && (Device.plugin-batch-running || Device.plugin-batch-paused-game
+        || Device.plugin-batch-summary != ""
+        || (Device.plugin-update-available-count > 0 && !Device.plugin-update-banner-dismissed)): PluginUpdateBanner {}
     if root.tab == 0 && root.installed-count == 0: Panel {
         VerticalLayout {
             padding: 24px; spacing: 12px; alignment: center;
@@ -253,6 +366,11 @@ export component PluginsPage inherits VerticalLayout {
             for item[index] in Device.installed-plugins: VerticalLayout {
                 if root.visible-for(item.name + " " + item.id): VerticalLayout {
                     property <bool> open: root.expanded-id == item.id;
+                    property <bool> waiting: item.update-state == "queued" || item.update-state == "paused-game";
+                    property <bool> in-progress: item.update-state == "downloading"
+                        || item.update-state == "staging" || item.update-state == "activating";
+                    property <bool> row-busy: item.busy || self.waiting || self.in-progress;
+                    property <bool> row-enabled: Device.connected && !self.row-busy;
                     if index > 0: Divider {}
                     PluginHeader {
                         kind: item.kind; title: item.name; version: item.version;
@@ -263,7 +381,7 @@ export component PluginsPage inherits VerticalLayout {
                         clicked => { root.expand(item.id); }
                         if item.enabled && item.has-action: Action {
                             label: item.action-label; flat: true;
-                            enabled: Device.connected && !Device.registry-busy;
+                            enabled: row-enabled;
                             activated => {
                                 if (item.sidebar-view-id != "") {
                                     Device.select-plugin-view(item.id, item.sidebar-view-id);
@@ -272,18 +390,66 @@ export component PluginsPage inherits VerticalLayout {
                                 }
                             }
                         }
-                        for reg in Device.registry-items: HorizontalLayout {
-                            if reg.id == item.id && reg.version != item.version: Action {
-                                label: "更新到 " + reg.version; primary: true;
-                                enabled: Device.connected && !Device.registry-busy;
-                                activated => { Device.registry-download(item.id); }
-                            }
-                        }
                         ToggleSwitch {
                             label: "启用" + item.name;
                             checked: item.enabled;
-                            enabled: Device.connected && !Device.registry-busy && (item.enabled || item.error == "");
+                            enabled: row-enabled && (item.enabled || item.error == "");
                             toggled(value) => { Device.installed-plugin-toggle(item.id, value); }
+                        }
+                    }
+                    if item.update-state != "" || item.update-version != "": update-bar := PluginUpdateBar {
+                        property <bool> idle: item.update-state == "";
+                        property <bool> needs-approval: self.idle && item.update-requires-reapproval;
+                        attention: item.update-state == "failed" || item.update-state == "paused-game" || self.needs-approval;
+                        icon: self.attention ? "\u{E7BA}"
+                            : item.update-state == "pending-activation" ? "\u{E73E}"
+                            : waiting || in-progress ? "\u{E896}"
+                            : "\u{E74A}";
+                        headline: item.update-state == "queued" ? "排队中…"
+                            : item.update-state == "paused-game" ? "游戏运行中，已暂停"
+                            : in-progress ? "正在更新到 " + item.update-version
+                            : item.update-state == "pending-activation" ? "新版本已就绪"
+                            : item.update-state == "failed" ? "更新失败"
+                            : self.needs-approval ? "需重新授权"
+                            : "新版本 " + item.update-version;
+                        note: waiting || item.update-state == "pending-activation" ? "v" + item.update-version
+                            : in-progress ? item.update-progress-text
+                            : item.update-state == "failed" ? item.update-error
+                            : self.needs-approval && item.update-added-permissions != ""
+                                ? item.update-added-permissions
+                            : item.update-summary;
+                        show-progress: in-progress;
+                        progress: item.update-progress;
+                        progress-label: item.name + "更新进度";
+                        if waiting || (in-progress && item.update-state != "activating"): Action {
+                            label: "取消"; height: 30px;
+                            activated => { Device.plugin-update-cancel(item.id); }
+                        }
+                        if item.update-state == "pending-activation": Action {
+                            label: "立即应用"; primary: true; enabled: row-enabled; height: 30px;
+                            activated => { Device.plugin-update-apply-now(item.id); }
+                        }
+                        if item.update-state == "failed": Action {
+                            label: "重试"; enabled: row-enabled; height: 30px;
+                            activated => {
+                                if (item.update-requires-reapproval) {
+                                    if (!open) { root.expand(item.id); }
+                                } else {
+                                    Device.plugin-update-one(item.id, false);
+                                }
+                            }
+                        }
+                        if update-bar.idle && !update-bar.needs-approval && !open && item.update-changelog-url != "": Action {
+                            label: "更新日志"; flat: true; height: 30px;
+                            activated => { Device.plugin-update-open-changelog(item.update-changelog-url); }
+                        }
+                        if update-bar.idle && item.update-version != "" && !update-bar.needs-approval: Action {
+                            label: "立即更新"; primary: true; enabled: row-enabled; height: 30px;
+                            activated => { Device.plugin-update-one(item.id, false); }
+                        }
+                        if update-bar.needs-approval && item.update-version != "": Action {
+                            label: "查看并更新"; enabled: row-enabled; height: 30px;
+                            activated => { if (!open) { root.expand(item.id); } }
                         }
                     }
                     if open: DetailArea {
@@ -291,11 +457,45 @@ export component PluginsPage inherits VerticalLayout {
                         if item.slot-hint != "": DetailLine { label: "扩展位置"; value: item.slot-hint; }
                         DetailLine { label: "插件 ID"; value: item.id; color: Theme.muted; }
                         if item.error != "": DetailLine { label: "问题"; value: item.error; color: Theme.warning; }
+                        if item.update-version != "": DetailLine {
+                            label: "版本变更";
+                            value: "v" + item.version + " → v" + item.update-version
+                                + (item.update-skipped ? "（已跳过提醒）" : "");
+                        }
+                        if item.update-version != "" && item.update-summary != "": DetailLine {
+                            label: "更新说明"; value: item.update-summary;
+                        }
+                        if item.update-version != "" && item.update-requires-reapproval: DetailLine {
+                            label: "新增权限"; value: item.update-added-permissions; color: Theme.warning;
+                        }
+                        if item.update-error != "": DetailLine {
+                            label: "更新错误"; value: item.update-error; color: Theme.warning;
+                        }
+                        if item.update-version != "" && (item.update-changelog-url != ""
+                            || item.update-requires-reapproval || (!item.update-skipped && !row-busy)): HorizontalLayout {
+                            alignment: start; spacing: 8px;
+                            if item.update-requires-reapproval: Action {
+                                label: "同意变更并更新"; primary: true; enabled: row-enabled;
+                                activated => { Device.plugin-update-one(item.id, true); }
+                            }
+                            if item.update-changelog-url != "": Action {
+                                label: "查看发行说明";
+                                activated => { Device.plugin-update-open-changelog(item.update-changelog-url); }
+                            }
+                            if !item.update-skipped && !row-busy: Action {
+                                label: "跳过此版本";
+                                activated => { Device.plugin-update-skip(item.id, item.update-version); }
+                            }
+                        }
                         HorizontalLayout {
                             alignment: start; spacing: 8px; padding-top: 4px;
+                            if root.confirm-uninstall-id != item.id && item.error != "" && item.rollback-version != "": Action {
+                                label: "回退到 v" + item.rollback-version; enabled: row-enabled;
+                                activated => { Device.plugin-rollback(item.id, item.rollback-version); }
+                            }
                             if root.confirm-uninstall-id != item.id: Action {
                                 label: "卸载"; danger: true;
-                                enabled: Device.connected && !Device.registry-busy;
+                                enabled: row-enabled;
                                 activated => { root.confirm-uninstall-id = item.id; }
                             }
                             if root.confirm-uninstall-id == item.id: Detail {
@@ -303,14 +503,14 @@ export component PluginsPage inherits VerticalLayout {
                             }
                             if root.confirm-uninstall-id == item.id: Action {
                                 label: "确认卸载"; danger: true;
-                                enabled: Device.connected && !Device.registry-busy;
+                                enabled: row-enabled;
                                 activated => {
                                     root.confirm-uninstall-id = "";
                                     Device.registry-uninstall(item.id);
                                 }
                             }
                             if root.confirm-uninstall-id == item.id: Action {
-                                label: "取消"; enabled: !Device.registry-busy;
+                                label: "取消"; enabled: row-enabled;
                                 activated => { root.confirm-uninstall-id = ""; }
                             }
                         }
@@ -482,8 +682,8 @@ export component PluginsPage inherits VerticalLayout {
                             vertical-alignment: center;
                         }
                         if !installed || outdated: Action {
-                            label: outdated ? "更新" : "下载"; primary: true;
-                            enabled: Device.connected && !Device.registry-busy;
+                            label: item.busy ? "处理中…" : outdated ? "更新" : "下载"; primary: true;
+                            enabled: Device.connected && !item.busy;
                             activated => { Device.registry-download(item.id); }
                         }
                     }

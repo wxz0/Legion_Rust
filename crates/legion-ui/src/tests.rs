@@ -700,6 +700,438 @@ fn plugins_page_opens_installed_tab_when_plugins_exist() {
     assert!(find("刷新目录").is_none());
 }
 
+fn plugin_update_window() -> AppWindow {
+    i_slint_backend_testing::init_no_event_loop();
+    let window = AppWindow::new().unwrap();
+    window.window().set_size(PhysicalSize::new(720, 1080));
+    window.show().unwrap();
+    window.global::<Device>().set_connected(true);
+    window
+}
+
+fn update_control(window: &AppWindow, label: &str, role: AccessibleRole) -> Option<ElementHandle> {
+    ElementHandle::find_by_accessible_label(window, label)
+        .find(|element| element.accessible_role() == Some(role) && element.size().width > 0.0)
+}
+
+fn click_update_button(window: &AppWindow, label: &str) {
+    let button = update_control(window, label, AccessibleRole::Button).expect(label);
+    assert!(
+        button.absolute_position().x + button.size().width <= 720.0,
+        "{label} extends past the window edge"
+    );
+    button.mock_single_click(PointerEventButton::Left);
+}
+
+#[test]
+fn plugin_sidebar_reminder_switches_between_count_dot_and_tooltip() {
+    let window = plugin_update_window();
+    let device = window.global::<Device>();
+    device.set_release_version("20.0.0".into());
+    device.set_release_badge_visible(true);
+    let opened = Rc::new(Cell::new(false));
+    let result = opened.clone();
+    device.on_release_action(move |action| result.set(action == ReleaseAction::OpenDialog));
+    let find = |label| ElementHandle::find_by_accessible_label(&window, label).next();
+    let nav = || update_control(&window, "插件与扩展", AccessibleRole::Button).unwrap();
+
+    device.set_plugin_update_count(3);
+    let count = find("3").unwrap();
+    let nav_position = nav().absolute_position();
+    assert!(count.absolute_position().x > nav_position.x + nav().size().width / 2.0);
+    assert!(count.absolute_position().y >= nav_position.y);
+    assert!(
+        count.absolute_position().y + count.size().height <= nav_position.y + nav().size().height
+    );
+    assert!(find("NEW").is_some());
+    device.set_plugin_update_count(120);
+    assert!(find("3").is_none());
+    assert!(find("99+").is_some());
+
+    click_update_button(&window, "收起侧栏");
+    assert!(find("99+").is_none());
+    assert!(find("NEW").is_none());
+    assert_eq!(find("120 个可更新").unwrap().size().width, 7.0);
+    let pos = nav().absolute_position();
+    window.window().dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(pos.x + 18.0, pos.y + 18.0),
+    });
+    assert!(find("插件与扩展（120 个可更新）").is_some());
+
+    device.set_plugin_update_count(0);
+    assert!(find("120 个可更新").is_none());
+    assert!(find("插件与扩展（120 个可更新）").is_none());
+    assert!(
+        ElementHandle::find_by_accessible_label(&window, "插件与扩展")
+            .any(|element| element.absolute_position().x >= 59.0)
+    );
+    click_update_button(&window, "发现新版本 v20.0.0");
+    assert!(opened.get());
+    assert_eq!(device.get_page(), Page::Dashboard);
+    click_update_button(&window, "插件与扩展");
+    assert_eq!(device.get_page(), Page::Plugins);
+}
+
+#[test]
+fn installed_tab_badge_and_batch_banner_follow_updates_and_keep_actions_available() {
+    let window = plugin_update_window();
+    let device = window.global::<Device>();
+    device.set_installed_plugins(crate::bindings::model([crate::InstalledPluginRow {
+        id: "example".into(),
+        name: "测试插件".into(),
+        ..Default::default()
+    }]));
+    device.set_plugins_configured(true);
+    device.set_page(Page::Plugins);
+    let find = |label| ElementHandle::find_by_accessible_label(&window, label).next();
+    let tab = |label| update_control(&window, label, AccessibleRole::Tab).unwrap();
+    let tab_has_count = |label, count| {
+        let tab = tab(label);
+        let left = tab.absolute_position().x;
+        ElementHandle::find_by_accessible_label(&window, count).any(|element| {
+            let position = element.absolute_position();
+            position.x >= left
+                && position.x < left + tab.size().width
+                && position.y >= tab.absolute_position().y
+                && position.y < tab.absolute_position().y + tab.size().height
+        })
+    };
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let sink = actions.clone();
+    device.on_plugin_check_updates(move || sink.borrow_mut().push("check"));
+    let sink = actions.clone();
+    device.on_plugin_update_all(move || sink.borrow_mut().push("all"));
+    let sink = actions.clone();
+    device.on_plugin_update_dismiss_banner(move || sink.borrow_mut().push("dismiss"));
+    let sink = actions.clone();
+    device.on_plugin_update_cancel_all(move || sink.borrow_mut().push("cancel"));
+    let sink = actions.clone();
+    device.on_plugin_update_retry_failed(move || sink.borrow_mut().push("retry"));
+    let sink = actions.clone();
+    device.on_plugin_update_clear_summary(move || sink.borrow_mut().push("close"));
+
+    assert!(tab_has_count("已安装", "1"));
+    assert!(find("热重载").is_some());
+    assert!(find("重新读取").is_some());
+    click_update_button(&window, "检查插件更新");
+    device.set_registry_busy(true);
+    assert_eq!(
+        update_control(&window, "检查插件更新", AccessibleRole::Button)
+            .unwrap()
+            .accessible_enabled(),
+        Some(false)
+    );
+    device.set_registry_busy(false);
+
+    device.set_plugin_update_count(7);
+    device.set_plugin_update_available_count(7);
+    device.set_plugin_update_reapproval_count(2);
+    assert!(tab_has_count("已安装", "7"));
+    assert!(!tab_has_count("插件市场", "7"));
+    assert!(find("有 7 个插件可更新，其中 2 个需确认权限").is_some());
+    click_update_button(&window, "全部更新");
+    device.set_plugin_update_reapproval_count(7);
+    assert!(find("全部更新").is_none());
+    click_update_button(&window, "暂忽略");
+    device.set_plugin_update_banner_dismissed(true);
+    device.set_plugin_update_count(0);
+    assert!(tab_has_count("已安装", "1"));
+    assert!(find("暂忽略").is_none());
+
+    device.set_plugin_batch_running(true);
+    device.set_plugin_batch_total(5);
+    device.set_plugin_batch_done(2);
+    assert!(find("正在更新插件（2 / 5）…").is_some());
+    let progress = update_control(
+        &window,
+        "批量插件更新进度",
+        AccessibleRole::ProgressIndicator,
+    )
+    .unwrap();
+    assert_eq!(progress.accessible_value().unwrap(), "40");
+    click_update_button(&window, "取消剩余");
+    device.set_plugin_batch_paused_game(true);
+    assert!(find("正在更新插件（2 / 5）…").is_none());
+    assert!(find("游戏运行中，待退出游戏后可继续更新").is_some());
+    click_update_button(&window, "取消剩余");
+
+    device.set_plugin_batch_paused_game(false);
+    device.set_plugin_batch_running(false);
+    device.set_plugin_batch_failed(1);
+    device.set_plugin_batch_summary("已更新 4 个，1 个失败".into());
+    assert!(find("已更新 4 个，1 个失败").is_some());
+    click_update_button(&window, "重试失败项");
+    click_update_button(&window, "关闭");
+    device.set_plugin_batch_failed(0);
+    device.set_plugin_batch_summary("已更新 5 个插件".into());
+    assert!(find("重试失败项").is_none());
+    assert!(find("关闭").is_some());
+    assert_eq!(
+        *actions.borrow(),
+        [
+            "check", "all", "dismiss", "cancel", "cancel", "retry", "close"
+        ]
+    );
+}
+
+#[test]
+fn plugin_updates_keep_other_installed_and_market_rows_interactive() {
+    let window = plugin_update_window();
+    let device = window.global::<Device>();
+    device.set_installed_plugins(crate::bindings::model([
+        crate::InstalledPluginRow {
+            id: "alpha".into(),
+            name: "插件 A".into(),
+            enabled: true,
+            busy: true,
+            update_state: "downloading".into(),
+            update_progress: 0.35,
+            update_progress_text: "35%".into(),
+            ..Default::default()
+        },
+        crate::InstalledPluginRow {
+            id: "beta".into(),
+            name: "插件 B".into(),
+            enabled: true,
+            ..Default::default()
+        },
+    ]));
+    device.set_page(Page::Plugins);
+    let toggles = Rc::new(RefCell::new(Vec::new()));
+    let sink = toggles.clone();
+    device.on_installed_plugin_toggle(move |id, enabled| {
+        sink.borrow_mut().push((id.to_string(), enabled));
+    });
+    let cancelled = Rc::new(RefCell::new(Vec::new()));
+    let sink = cancelled.clone();
+    device.on_plugin_update_cancel(move |id| sink.borrow_mut().push(id.to_string()));
+
+    let toggle = |label| update_control(&window, label, AccessibleRole::Switch).unwrap();
+    assert!(!device.get_registry_busy());
+    assert_eq!(toggle("启用插件 A").accessible_enabled(), Some(false));
+    toggle("启用插件 A").mock_single_click(PointerEventButton::Left);
+    assert!(toggles.borrow().is_empty());
+    assert_eq!(toggle("启用插件 B").accessible_enabled(), Some(true));
+    toggle("启用插件 B").mock_single_click(PointerEventButton::Left);
+    assert_eq!(*toggles.borrow(), [("beta".to_string(), false)]);
+    let progress =
+        update_control(&window, "插件 A更新进度", AccessibleRole::ProgressIndicator).unwrap();
+    assert_eq!(progress.accessible_value().unwrap(), "35");
+    click_update_button(&window, "取消");
+    assert_eq!(*cancelled.borrow(), ["alpha"]);
+    assert!(!device.get_registry_busy());
+
+    device.set_registry_busy(true);
+    assert_eq!(toggle("启用插件 B").accessible_enabled(), Some(true));
+    device.set_registry_items(crate::bindings::model([
+        crate::RegistryRow {
+            id: "alpha".into(),
+            name: "插件 A".into(),
+            version: "2.0.0".into(),
+            installed_version: "1.0.0".into(),
+            busy: true,
+            ..Default::default()
+        },
+        crate::RegistryRow {
+            id: "new".into(),
+            name: "新插件".into(),
+            version: "1.0.0".into(),
+            ..Default::default()
+        },
+    ]));
+    let downloads = Rc::new(RefCell::new(Vec::new()));
+    let sink = downloads.clone();
+    device.on_registry_download(move |id| sink.borrow_mut().push(id.to_string()));
+    update_control(&window, "插件市场", AccessibleRole::Tab)
+        .unwrap()
+        .mock_single_click(PointerEventButton::Left);
+    assert_eq!(
+        update_control(&window, "处理中…", AccessibleRole::Button)
+            .unwrap()
+            .accessible_enabled(),
+        Some(false)
+    );
+    click_update_button(&window, "下载");
+    assert_eq!(*downloads.borrow(), ["new"]);
+}
+
+#[test]
+fn plugin_update_approval_skip_and_changelog_are_inline() {
+    let window = plugin_update_window();
+    let device = window.global::<Device>();
+    let rows = Rc::new(slint::VecModel::from(vec![crate::InstalledPluginRow {
+        id: "sample".into(),
+        name: "示例插件".into(),
+        version: "1.0.0".into(),
+        update_version: "2.0.0".into(),
+        update_summary: "新增快捷控制".into(),
+        update_added_permissions: "读取设备状态、控制键盘灯".into(),
+        update_requires_reapproval: true,
+        update_changelog_url: "https://github.com/example/plugin/releases/tag/v2.0.0".into(),
+        ..Default::default()
+    }]));
+    device.set_installed_plugins(slint::ModelRc::from(rows.clone()));
+    device.set_page(Page::Plugins);
+    device.set_plugin_update_count(1);
+    let find = |label| ElementHandle::find_by_accessible_label(&window, label).next();
+    let updates = Rc::new(RefCell::new(Vec::new()));
+    let sink = updates.clone();
+    device.on_plugin_update_one(move |id, approve| {
+        sink.borrow_mut().push((id.to_string(), approve));
+    });
+    let skips = Rc::new(RefCell::new(Vec::new()));
+    let sink = skips.clone();
+    device.on_plugin_update_skip(move |id, version| {
+        sink.borrow_mut()
+            .push((id.to_string(), version.to_string()));
+    });
+    let changelog = Rc::new(RefCell::new(String::new()));
+    let sink = changelog.clone();
+    device.on_plugin_update_open_changelog(move |url| *sink.borrow_mut() = url.into());
+
+    assert!(find("需重新授权").is_some());
+    assert!(find("新增权限").is_none());
+    click_update_button(&window, "查看并更新");
+    assert!(updates.borrow().is_empty());
+    assert!(find("v1.0.0 → v2.0.0").is_some());
+    assert!(find("新增快捷控制").is_some());
+    assert!(find("新增权限").is_some());
+    assert!(find("读取设备状态、控制键盘灯").is_some());
+    click_update_button(&window, "查看发行说明");
+    assert_eq!(
+        *changelog.borrow(),
+        "https://github.com/example/plugin/releases/tag/v2.0.0"
+    );
+    click_update_button(&window, "同意变更并更新");
+    assert_eq!(*updates.borrow(), [("sample".to_string(), true)]);
+    click_update_button(&window, "跳过此版本");
+    assert_eq!(
+        *skips.borrow(),
+        [("sample".to_string(), "2.0.0".to_string())]
+    );
+
+    let mut row = rows.row_data(0).unwrap();
+    row.update_skipped = true;
+    row.update_requires_reapproval = false;
+    rows.set_row_data(0, row.clone());
+    device.set_plugin_update_count(0);
+    device.set_plugin_update_banner_dismissed(true);
+    assert!(find("v1.0.0 → v2.0.0（已跳过提醒）").is_some());
+    assert!(find("跳过此版本").is_none());
+    assert!(find("新版本 2.0.0").is_some());
+    click_update_button(&window, "立即更新");
+    assert_eq!(
+        updates.borrow().last(),
+        Some(&("sample".to_string(), false))
+    );
+    row.update_skipped = false;
+    row.update_version = "3.0.0".into();
+    rows.set_row_data(0, row);
+    device.set_plugin_update_banner_dismissed(false);
+    device.set_plugin_update_count(1);
+    assert!(find("v1.0.0 → v3.0.0").is_some());
+    assert!(find("跳过此版本").is_some());
+}
+
+#[test]
+fn failed_plugin_row_offers_rollback_to_previous_version() {
+    let window = plugin_update_window();
+    let device = window.global::<Device>();
+    device.set_installed_plugins(crate::bindings::model([crate::InstalledPluginRow {
+        id: "sample".into(),
+        name: "示例插件".into(),
+        version: "2.0.0".into(),
+        enabled: false,
+        error: "无法加载插件".into(),
+        rollback_version: "1.0.0".into(),
+        ..Default::default()
+    }]));
+    device.set_page(Page::Plugins);
+    let rollback = Rc::new(RefCell::new(None));
+    let sink = rollback.clone();
+    device.on_plugin_rollback(move |id, version| {
+        *sink.borrow_mut() = Some((id.to_string(), version.to_string()));
+    });
+    assert!(update_control(&window, "回退到 v1.0.0", AccessibleRole::Button).is_none());
+    click_update_button(&window, "详情 示例插件");
+    click_update_button(&window, "回退到 v1.0.0");
+    assert_eq!(*rollback.borrow(), Some(("sample".into(), "1.0.0".into())));
+
+    let toggled = Rc::new(Cell::new(false));
+    let sink = toggled.clone();
+    device.on_installed_plugin_toggle(move |_, _| sink.set(true));
+    let toggle = update_control(&window, "启用示例插件", AccessibleRole::Switch).unwrap();
+    assert_eq!(toggle.accessible_enabled(), Some(false));
+    toggle.mock_single_click(PointerEventButton::Left);
+    assert!(!toggled.get());
+}
+
+#[test]
+fn settings_auto_update_switches_control_their_own_preferences() {
+    let window = plugin_update_window();
+    let device = window.global::<Device>();
+    device.set_page(Page::Settings);
+    device.set_auto_check_update(true);
+    device.set_auto_check_plugin_update(false);
+    let values = Rc::new(RefCell::new(Vec::new()));
+    let sink = values.clone();
+    let weak = window.as_weak();
+    device.on_set_auto_check_update(move |enabled| {
+        sink.borrow_mut().push(("app", enabled));
+        weak.unwrap()
+            .global::<Device>()
+            .set_auto_check_update(enabled);
+    });
+    let sink = values.clone();
+    let weak = window.as_weak();
+    device.on_set_auto_check_plugin_update(move |enabled| {
+        sink.borrow_mut().push(("plugin", enabled));
+        weak.unwrap()
+            .global::<Device>()
+            .set_auto_check_plugin_update(enabled);
+    });
+    let app = update_control(&window, "启动时自动检查更新", AccessibleRole::Switch).unwrap();
+    let plugin = update_control(&window, "自动检查插件更新", AccessibleRole::Switch).unwrap();
+    assert_eq!(app.accessible_checked(), Some(true));
+    assert_eq!(plugin.accessible_checked(), Some(false));
+    app.mock_single_click(PointerEventButton::Left);
+    assert!(!device.get_auto_check_update());
+    assert!(!device.get_auto_check_plugin_update());
+    plugin.mock_single_click(PointerEventButton::Left);
+    assert!(!device.get_auto_check_update());
+    assert!(device.get_auto_check_plugin_update());
+    assert_eq!(*values.borrow(), [("app", false), ("plugin", true)]);
+}
+
+#[test]
+fn active_plugin_view_keeps_new_version_pending_until_applied() {
+    let window = plugin_update_window();
+    let device = window.global::<Device>();
+    device.set_active_plugin_id("sample".into());
+    device.set_active_plugin_view(crate::PluginSectionItem {
+        plugin_id: "sample".into(),
+        ..Default::default()
+    });
+    device.set_page(Page::PluginView);
+    let applied = Rc::new(RefCell::new(None));
+    let sink = applied.clone();
+    device.on_plugin_update_apply_now(move |id| *sink.borrow_mut() = Some(id.to_string()));
+    assert!(update_control(&window, "立即应用", AccessibleRole::Button).is_none());
+    device.set_plugin_view_pending_version("2.0.0".into());
+    assert!(
+        ElementHandle::find_by_accessible_label(
+            &window,
+            "新版本 v2.0.0 已就绪，切换页面后自动生效"
+        )
+        .next()
+        .is_some()
+    );
+    click_update_button(&window, "立即应用");
+    assert_eq!(applied.borrow().as_deref(), Some("sample"));
+    device.set_plugin_view_pending_version("".into());
+    assert!(update_control(&window, "立即应用", AccessibleRole::Button).is_none());
+}
+
 #[test]
 fn discovery_plugin_slot_lives_in_game_scheduler_and_hides_when_disabled() {
     i_slint_backend_testing::init_no_event_loop();
@@ -722,6 +1154,7 @@ fn discovery_plugin_slot_lives_in_game_scheduler_and_hides_when_disabled() {
         action_label: "前往游戏调度".into(),
         sidebar_view_id: "".into(),
         error: "".into(),
+        ..Default::default()
     }]));
 
     let find = |label| ElementHandle::find_by_accessible_label(&window, label).next();

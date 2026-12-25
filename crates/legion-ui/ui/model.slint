@@ -48,6 +48,7 @@ export struct RegistryRow {
     slot-hint: string,
     installed-version: string,
     installed-enabled: bool,
+    busy: bool,
 }
 export struct InstalledPluginRow {
     id: string,
@@ -63,6 +64,18 @@ export struct InstalledPluginRow {
     action-label: string,
     sidebar-view-id: string,
     error: string,
+    update-version: string,
+    update-summary: string,
+    update-changelog-url: string,
+    update-skipped: bool,
+    update-requires-reapproval: bool,
+    update-added-permissions: string,
+    update-state: string,
+    update-progress: float,
+    update-progress-text: string,
+    update-error: string,
+    rollback-version: string,
+    busy: bool,
 }
 // `choice`: 0 = 暂不处理, 1 = 授权, 2 = 不再询问（拒绝）。
 export struct LibraryPath { plugin: string, source: string, label: string, provider: string, path: string, choice: int }
@@ -91,7 +104,7 @@ export struct RuleRow { label: string, enabled: bool }
 export struct RuleFields { trigger: int, executable: string, celsius: int, cooldown: int }
 
 export struct GameLive {
-    supported: bool, enabled: bool, paused: bool, power-blocked: bool,
+    supported: bool, enabled: bool, paused: bool, power-blocked: bool, active: bool,
     phase: string, badge: string, memory: string, profile: string, games: [string], events: [string],
 }
 export struct GamePolicyFields {
@@ -142,6 +155,7 @@ export enum OverlayMetric {
 export global Device {
     in property <string> app-version;
     in property <bool> auto-check-update: true;
+    in property <bool> auto-check-plugin-update: true;
     in property <bool> release-badge-visible;
     in-out property <bool> release-dialog-open;
     in property <string> release-version;
@@ -167,8 +181,17 @@ export global Device {
     in property <[LocalPluginRow]> local-items;
     in property <[InstalledPluginRow]> installed-plugins;
     in property <[RegistryRow]> registry-items;
-    // 已安装且仓库有更高版本的插件数量（插件市场标签上的提示数字）。
     in property <int> plugin-update-count;
+    in property <int> plugin-update-available-count;
+    in property <int> plugin-update-reapproval-count;
+    in property <bool> plugin-update-banner-dismissed;
+    in property <bool> plugin-batch-running;
+    in property <int> plugin-batch-done;
+    in property <int> plugin-batch-total;
+    in property <int> plugin-batch-failed;
+    in property <bool> plugin-batch-paused-game;
+    in property <string> plugin-batch-summary;
+    in property <string> plugin-view-pending-version;
     // 获取插件目录失败：一句中文说明 + 原始错误；空 = 没有失败。
     in property <string> registry-catalog-error;
     in property <string> registry-catalog-error-detail;
@@ -187,6 +210,19 @@ export global Device {
     in property <int> library-grant-rejected;
     callback release-action(ReleaseAction);
     callback set-auto-check-update(bool);
+    callback set-auto-check-plugin-update(bool);
+    callback plugin-check-updates();
+    callback plugin-update-one(string, bool);
+    callback plugin-update-all();
+    callback plugin-update-retry-failed();
+    callback plugin-update-cancel(string);
+    callback plugin-update-cancel-all();
+    callback plugin-update-dismiss-banner();
+    callback plugin-update-clear-summary();
+    callback plugin-update-skip(string, string);
+    callback plugin-update-open-changelog(string);
+    callback plugin-update-apply-now(string);
+    callback plugin-rollback(string, string);
     callback registry-download(string);
     callback registry-uninstall(string);
     callback installed-plugin-toggle(string, bool);

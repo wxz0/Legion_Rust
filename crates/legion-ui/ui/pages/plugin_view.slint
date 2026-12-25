@@ -5,6 +5,21 @@ import { PluginSectionPanel } from "../components/plugin_ui.slint";
 
 export component PluginViewPage inherits VerticalLayout {
     spacing: Theme.gap;
+    if Device.plugin-view-pending-version != "": Rectangle {
+        border-radius: Theme.control-radius; background: Theme.accent-subtle;
+        HorizontalLayout {
+            padding: 10px; spacing: 8px;
+            Detail {
+                text: "新版本 v" + Device.plugin-view-pending-version + " 已就绪，切换页面后自动生效";
+                color: Theme.primary; horizontal-stretch: 1; vertical-alignment: center;
+            }
+            Action {
+                label: "立即应用"; primary: true;
+                enabled: Device.connected;
+                activated => { Device.plugin-update-apply-now(Device.active-plugin-id); }
+            }
+        }
+    }
     if Device.active-plugin-view.plugin-id != "": HorizontalLayout {
         spacing: 8px;
         alignment: space-between;

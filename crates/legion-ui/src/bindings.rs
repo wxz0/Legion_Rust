@@ -1077,6 +1077,11 @@ pub(crate) fn show_game_status(device: &Device, status: Option<&GameSchedulerSta
     };
     device.set_game_live(GameLive {
         supported: true,
+        active: !status.active_games.is_empty()
+            || matches!(
+                status.phase,
+                GameSchedulerPhase::Active | GameSchedulerPhase::RestorePending { .. }
+            ),
         enabled: status.enabled,
         paused: status.paused,
         power_blocked: status.power_blocked,

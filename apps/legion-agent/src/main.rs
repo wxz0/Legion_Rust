@@ -11,7 +11,7 @@ mod tray;
 
 #[cfg(windows)]
 mod windows {
-    use std::{path::PathBuf, sync::Arc};
+    use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
     use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 
     use crate::{
@@ -49,6 +49,7 @@ mod windows {
         overlay: OverlayHandle,
         session_stop: Arc<Notify>,
         discoveries: Arc<Registry>,
+        registry_mutation: Mutex<()>,
     }
 
     impl<H: Hardware> Handler for Agent<H> {
@@ -139,6 +140,12 @@ mod windows {
                 call,
                 Call::PluginLocalStatus | Call::PluginGetDiscoverySettings { .. }
             );
+            // Keep the registry write, runtime sync and GC ordered across IPC clients.
+            let _mutation = if mutates {
+                Some(self.registry_mutation.lock().await)
+            } else {
+                None
+            };
             let registry = self.discoveries.clone();
             let outcome = tokio::task::spawn_blocking(move || {
                 let id = match call {
@@ -173,6 +180,16 @@ mod windows {
                         registry.register(&id, &version)?;
                         id
                     }
+                    Call::PluginInstallBatch { items } => {
+                        return Ok(Outcome::PluginBatchInstall(Box::new(
+                            registry.register_batch(&items)?,
+                        )));
+                    }
+                    Call::PluginRollback { id, version } => {
+                        return Ok(Outcome::LocalPlugins(Box::new(
+                            registry.rollback(&id, &version)?,
+                        )));
+                    }
                     Call::PluginUninstall { id } => {
                         registry.uninstall(&id)?;
                         id
@@ -204,14 +221,39 @@ mod windows {
                     _ => ApiError::Backend,
                 }
             })?;
-            if mutates {
-                sync_packaged_event_plugins(
+            let batch = match &outcome {
+                Outcome::PluginBatchInstall(result) => Some(&result.items),
+                _ => None,
+            };
+            if mutates && batch.is_none_or(|items| items.iter().any(|item| item.ok)) {
+                let healthy = sync_packaged_event_plugins(
                     &self.service,
                     &self.plugins,
                     &self.pipelines,
                     &self.discoveries,
                 )
                 .await;
+                if let Some(items) = batch {
+                    let ids: Vec<_> = items
+                        .iter()
+                        .filter(|item| item.ok && healthy.contains(&item.id))
+                        .map(|item| item.id.clone())
+                        .collect();
+                    if !ids.is_empty() {
+                        let registry = self.discoveries.clone();
+                        match tokio::task::spawn_blocking(move || registry.prune_old_versions(&ids))
+                            .await
+                        {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(error)) => {
+                                tracing::warn!(%error, "old plugin version cleanup failed")
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, "old plugin version cleanup worker stopped")
+                            }
+                        }
+                    }
+                }
             }
             Ok(outcome)
         }
@@ -315,6 +357,7 @@ mod windows {
                     return Ok(self.service.snapshot());
                 }
                 call @ (Call::ReloadPlugins | Call::SetPluginEnabled { .. }) => {
+                    let _mutation = self.registry_mutation.lock().await;
                     let is_reload = matches!(call, Call::ReloadPlugins);
                     if is_reload {
                         audit_discovery(self.discoveries.clone()).await;
@@ -570,7 +613,7 @@ mod windows {
                 task_finished = true;
                 result.map_err(std::io::Error::other)
             }
-            result = server.run(Agent { service: service.clone(), plugins: plugins.clone(), pipelines: pipelines.clone(), games, automation_path, host: Mutex::new(host), scheduler: scheduler.clone(), overlay: overlay.clone(), session_stop: session_stop.clone(), discoveries: discoveries.clone() }) => result,
+            result = server.run(Agent { service: service.clone(), plugins: plugins.clone(), pipelines: pipelines.clone(), games, automation_path, host: Mutex::new(host), scheduler: scheduler.clone(), overlay: overlay.clone(), session_stop: session_stop.clone(), discoveries: discoveries.clone(), registry_mutation: Mutex::new(()) }) => result,
             () = session_stop.notified() => Ok(()),
             () = service.monitor(mock) => Ok(()),
             () = service.listen() => Ok(()),
@@ -623,20 +666,24 @@ mod windows {
         plugins: &Mutex<Manager>,
         pipelines: &Mutex<Pipelines>,
         registry: &Arc<Registry>,
-    ) {
+    ) -> BTreeSet<String> {
         let registry = registry.clone();
-        let active =
-            match tokio::task::spawn_blocking(move || registry.active_event_plugins()).await {
+        let (active, without_runtime) =
+            match tokio::task::spawn_blocking(move || registry.verified_active_plugins()).await {
                 Ok(Ok(active)) => active,
                 Ok(Err(error)) => {
                     tracing::warn!(%error, "packaged event plugin sync failed");
-                    Vec::new()
+                    (Vec::new(), Vec::new())
                 }
                 Err(error) => {
                     tracing::warn!(%error, "packaged event plugin sync worker stopped");
-                    Vec::new()
+                    (Vec::new(), Vec::new())
                 }
             };
+        let expected_runtime: BTreeSet<_> = active
+            .iter()
+            .map(|plugin| plugin.package.manifest.id.clone())
+            .collect();
         let mut manager = plugins.lock().await;
         let released = manager.sync_external(active);
         if !released.is_empty() {
@@ -644,6 +691,13 @@ mod windows {
         }
         let samples = pipelines.lock().await.samples_temperature();
         refresh_and_publish_plugins(service, &mut manager, samples).await;
+        let development = manager.inventory().unwrap_or_default();
+        without_runtime
+            .into_iter()
+            .chain(manager.enabled().into_iter().filter(|id| {
+                expected_runtime.contains(id) && !development.iter().any(|entry| &entry.id == id)
+            }))
+            .collect()
     }
 
     async fn handle_tray<H: Hardware>(

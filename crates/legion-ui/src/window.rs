@@ -197,6 +197,25 @@ pub fn run_update_preview() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+pub fn run_plugin_update_preview() -> Result<(), Box<dyn std::error::Error>> {
+    let Some(_instance) = acquire_instance()? else {
+        activate_existing();
+        return Ok(());
+    };
+    let window = new_window()?;
+    crate::release_controls::bind_plugin_update_preview(&window)?;
+    let view = window.as_weak();
+    window.global::<Device>().on_set_theme(move |mode| {
+        if let Some(window) = view.upgrade() {
+            window.global::<Device>().set_theme_mode(mode);
+            refresh_theme(&window, None);
+        }
+    });
+    refresh_theme(&window, None);
+    window.run()?;
+    Ok(())
+}
+
 pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::error::Error>> {
     let Some(_instance) = acquire_instance()? else {
         activate_existing();
@@ -206,6 +225,7 @@ pub fn run_with_settings(mock: bool, settings: bool) -> Result<(), Box<dyn std::
     let device = window.global::<Device>();
     device.set_autostart(config::autostart());
     device.set_auto_check_update(config::auto_check_update());
+    device.set_auto_check_plugin_update(config::auto_check_plugin_update());
     if settings {
         device.set_page(Page::Settings);
     }
@@ -1267,6 +1287,18 @@ fn bind_preferences(window: &AppWindow, state: &Rc<RefCell<ViewState>>) {
                 Ok(()) => device.set_auto_check_update(enabled),
                 Err(error) => {
                     device.set_error(format!("无法保存自动检查更新设置（{error}）。").into())
+                }
+            }
+        }
+    });
+    let view = window.as_weak();
+    device.on_set_auto_check_plugin_update(move |enabled| {
+        if let Some(window) = view.upgrade() {
+            let device = window.global::<Device>();
+            match config::set_auto_check_plugin_update(enabled) {
+                Ok(()) => device.set_auto_check_plugin_update(enabled),
+                Err(error) => {
+                    device.set_error(format!("无法保存自动检查插件更新设置（{error}）。").into())
                 }
             }
         }

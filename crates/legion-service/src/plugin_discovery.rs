@@ -12,7 +12,8 @@ use std::{
 use legion_common::{
     game_scheduler::{DiscoveredGame, GameSource},
     plugin_discovery::{
-        Candidate, InstalledPlugin, PendingPath, ProviderSpec, RegistryHint, RegistryHive,
+        Candidate, InstalledPlugin, LocalPlugins, PendingPath, PluginBatchInstallItem,
+        PluginBatchInstallResult, PluginVersionRef, ProviderSpec, RegistryHint, RegistryHive,
         RegistrySubkey, RegistryWow64, ScanResult, Settings, SourceError,
     },
 };
@@ -24,7 +25,7 @@ use legion_plugin::{
     discovery::{Host, local},
     storage::{MAX_STORAGE_BYTES, PluginStorage},
 };
-use legion_trust::{Version, is_plugin_id, require_newer, verify_package};
+use legion_trust::{Version, is_plugin_id, is_reparse_point, require_newer, verify_package};
 use tokio::sync::Notify;
 
 mod classify;
@@ -35,7 +36,8 @@ pub use classify::{classify_cached_windows_games, classify_windows_games};
 use unsigned::Approvals;
 
 const STATE_LIMIT: u64 = 64 * 1024;
-const MAX_PLUGINS: usize = 16;
+const MAX_PLUGINS: usize = 64;
+const MAX_BATCH_ERROR_BYTES: usize = 192;
 const MAX_ROOTS: usize = 24;
 const MAX_PROVIDER_EXCLUSIONS: usize = 96;
 const MAX_SCAN_EXCLUSIONS: usize = 1024;
@@ -174,57 +176,121 @@ impl Registry {
         let _guard = self.access.lock().map_err(|_| Error::Invalid)?;
         self.update(|root| {
             let loaded = read_verified_package(root, id, version)?;
-            let mut settings = read_settings(root, id)?;
-            if settings.local_unsigned {
-                return Err(Error::Invalid);
-            }
-            if let Some(current) = &settings.version {
-                require_newer(version, current)?;
-            }
-            let declared_permissions = loaded.permissions();
-            let declared_registry_canonical = loaded.declared_registry_canonical();
-            let declared_well_known = loaded.declared_well_known_roots();
-            let declared_slots = loaded.ui_slots();
-            let declared_providers = loaded.providers();
-            let known_providers: BTreeSet<&str> = settings
-                .providers
+            register_verified(root, &loaded, false, false).map(|_| ())
+        })
+    }
+
+    pub fn register_batch(
+        &self,
+        items: &[PluginVersionRef],
+    ) -> Result<PluginBatchInstallResult, Error> {
+        self.register_batch_with(items, read_verified_package)
+    }
+
+    fn register_batch_with(
+        &self,
+        items: &[PluginVersionRef],
+        read_package: impl Fn(&Path, &str, &str) -> Result<LoadedPackage, Error>,
+    ) -> Result<PluginBatchInstallResult, Error> {
+        if items.is_empty()
+            || items.len() > MAX_PLUGINS
+            || items
                 .iter()
-                .map(|provider| provider.id.as_str())
-                .collect();
-            let scope_changed = settings.approved_permissions != declared_permissions
-                || settings.effective_kind() != loaded.kind()
-                || settings.ui_slots != declared_slots
-                || declared_registry_canonical
+                .map(|item| &item.id)
+                .collect::<BTreeSet<_>>()
+                .len()
+                != items.len()
+        {
+            return Err(Error::Invalid);
+        }
+        let _guard = self.access.lock().map_err(|_| Error::Invalid)?;
+        self.changed(|| {
+            let items = self.with_root(|root| {
+                let mut results = Vec::with_capacity(items.len());
+                for item in items {
+                    let result = read_package(root, &item.id, &item.version).and_then(|loaded| {
+                        register_verified(root, &loaded, item.approve_scope, true)
+                    });
+                    let (requires_reapproval, error) = match result {
+                        Ok(requires_reapproval) => (requires_reapproval, None),
+                        Err(error) => {
+                            let mut message = error.to_string();
+                            message.truncate(message.floor_char_boundary(MAX_BATCH_ERROR_BYTES));
+                            (false, Some(message))
+                        }
+                    };
+                    results.push(PluginBatchInstallItem {
+                        id: item.id.clone(),
+                        version: item.version.clone(),
+                        ok: error.is_none(),
+                        requires_reapproval,
+                        error,
+                    });
+                }
+                Ok(results)
+            })?;
+            Ok(PluginBatchInstallResult {
+                items,
+                local: self.local_status()?,
+            })
+        })
+    }
+
+    pub fn rollback(&self, id: &str, version: &str) -> Result<LocalPlugins, Error> {
+        self.rollback_with(id, version, read_verified_package)
+    }
+
+    fn rollback_with(
+        &self,
+        id: &str,
+        version: &str,
+        read_package: impl FnOnce(&Path, &str, &str) -> Result<LoadedPackage, Error>,
+    ) -> Result<LocalPlugins, Error> {
+        let _guard = self.access.lock().map_err(|_| Error::Invalid)?;
+        self.changed(|| {
+            self.with_root(|root| {
+                let mut settings = read_settings(root, id)?;
+                if settings.local_unsigned || settings.previous_version.as_deref() != Some(version)
+                {
+                    return Err(Error::Invalid);
+                }
+                require_newer(settings.version.as_deref().ok_or(Error::Invalid)?, version)?;
+                let loaded = read_package(root, id, version)?;
+                let permissions = loaded.permissions();
+                let within_scope = permissions
                     .iter()
-                    .any(|key| !settings.approved_registry_hints.contains(key))
-                || declared_well_known.iter().any(|root_tpl| {
-                    !settings
-                        .approved_well_known_roots
+                    .all(|permission| settings.approved_permissions.contains(permission))
+                    && settings.effective_kind() == loaded.kind()
+                    && loaded
+                        .ui_slots()
                         .iter()
-                        .any(|approved| approved.eq_ignore_ascii_case(root_tpl))
-                })
-                || declared_providers
-                    .iter()
-                    .any(|provider| !known_providers.contains(provider.id.as_str()));
-            // Approval from an old version applies only to its previously declared scope.
-            if scope_changed {
-                settings.enabled = false;
-                settings.approved_permissions.clear();
-                settings.approved_registry_hints.clear();
-                settings.approved_well_known_roots.clear();
+                        .all(|slot| settings.ui_slots.contains(slot))
+                    && known_providers(&settings, &loaded)
+                    && approval_resources_cover(&settings, &loaded);
+                if within_scope && settings.enabled {
+                    approve_package(&mut settings, &loaded);
+                } else {
+                    disable_package(&mut settings);
+                }
+                settings.previous_version = None;
+                update_package_settings(&mut settings, &loaded);
+                write_settings(root, id, settings)
+            })?;
+            self.local_status()
+        })
+    }
+
+    pub fn prune_old_versions(&self, ids: &[String]) -> Result<usize, Error> {
+        let _guard = self.access.lock().map_err(|_| Error::Invalid)?;
+        self.with_root(|root| {
+            let mut removed = 0;
+            for id in ids.iter().filter(|id| is_plugin_id(id)) {
+                if let Err(error) = prune_plugin_versions(root, id, &mut removed) {
+                    tracing::warn!(plugin = id, %error, "could not inspect old plugin versions");
+                }
             }
-            settings.kind = loaded.kind().into();
-            settings.name = loaded.display_name().map(ToOwned::to_owned);
-            settings.trust_tier = loaded.trust_tier().map(ToOwned::to_owned);
-            settings.declared_permissions = declared_permissions;
-            settings.declared_registry_hints = loaded.declared_registry_summaries();
-            settings.declared_well_known_roots = declared_well_known;
-            settings.ui_slots = declared_slots;
-            settings.providers = declared_providers;
-            settings.version = Some(version.into());
-            write_settings(root, id, settings)
-        })?;
-        Ok(())
+            Ok(removed)
+        })
     }
 
     pub fn set_installed_enabled(&self, id: &str, enabled: bool) -> Result<(), Error> {
@@ -240,37 +306,28 @@ impl Registry {
             let version = settings.version.as_deref().ok_or(Error::Invalid)?;
             if enabled {
                 let loaded = read_verified_package(root, id, version)?;
-                let permissions = loaded.permissions();
-                settings.kind = loaded.kind().into();
-                settings.name = loaded.display_name().map(ToOwned::to_owned);
-                settings.trust_tier = loaded.trust_tier().map(ToOwned::to_owned);
-                settings.declared_permissions = permissions.clone();
-                settings.declared_registry_hints = loaded.declared_registry_summaries();
-                settings.declared_well_known_roots = loaded.declared_well_known_roots();
-                settings.ui_slots = loaded.ui_slots();
-                settings.providers = loaded.providers();
-                settings.approved_permissions = permissions;
-                settings.approved_registry_hints = loaded.declared_registry_canonical();
-                settings.approved_well_known_roots = loaded.declared_well_known_roots();
-                settings.enabled = true;
+                update_package_settings(&mut settings, &loaded);
+                approve_package(&mut settings, &loaded);
             } else {
-                settings.enabled = false;
-                settings.approved_permissions.clear();
-                settings.approved_registry_hints.clear();
-                settings.approved_well_known_roots.clear();
+                disable_package(&mut settings);
             }
             write_settings(root, id, settings)
         })
     }
 
     pub fn active_event_plugins(&self) -> Result<Vec<ExternalPlugin>, Error> {
+        self.verified_active_plugins().map(|(runtime, _)| runtime)
+    }
+
+    pub fn verified_active_plugins(&self) -> Result<(Vec<ExternalPlugin>, Vec<String>), Error> {
         let approvals = self.scan_approvals();
         self.with_root(|root| {
             let directory = root.join("settings");
             let Some(_guard) = optional(local::lock_path(&directory, true))? else {
-                return Ok(Vec::new());
+                return Ok((Vec::new(), Vec::new()));
             };
             let mut active = Vec::new();
+            let mut without_runtime = Vec::new();
             for entry in fs::read_dir(directory)?.take(MAX_PLUGINS) {
                 let entry = entry?;
                 let name = entry.file_name();
@@ -291,21 +348,22 @@ impl Registry {
                     continue;
                 };
                 match read_selected_package(root, id, version, &settings, &approvals) {
-                    Ok((loaded, revision_key)) => {
-                        if loaded.package.has_runtime()
-                            && settings.approved_permissions == loaded.permissions()
-                        {
+                    Ok((loaded, revision_key)) if settings.approved_permissions == loaded.permissions() => {
+                        if loaded.package.has_runtime() {
                             let storage = read_storage(root, id);
                             active.push(loaded.package.into_external(revision_key, storage));
+                        } else if !settings.local_unsigned {
+                            without_runtime.push(id.into());
                         }
                     }
+                    Ok(_) => {}
                     Err(error) => {
                         tracing::warn!(plugin = id, %error, "packaged plugin skipped during UI/event sync");
                     }
                 }
             }
             active.sort_by(|a, b| a.package.manifest.id.cmp(&b.package.manifest.id));
-            Ok(active)
+            Ok((active, without_runtime))
         })
     }
 
@@ -381,6 +439,8 @@ impl Registry {
                 settings.approved_well_known_roots.clear();
             }
             settings.revision = current.revision;
+            // The previous version is registry-owned, including when a v1 client omits it.
+            settings.previous_version = current.previous_version;
             write_settings(root, id, settings)
         })?;
         Ok(())
@@ -642,6 +702,159 @@ fn read_verified_package(root: &Path, id: &str, version: &str) -> Result<LoadedP
     })
 }
 
+fn register_verified(
+    root: &Path,
+    loaded: &LoadedPackage,
+    approve_scope: bool,
+    allow_current: bool,
+) -> Result<bool, Error> {
+    let id = loaded.id();
+    let version = loaded.version();
+    let mut settings = read_settings(root, id)?;
+    if settings.local_unsigned {
+        return Err(Error::Invalid);
+    }
+    let permissions = loaded.permissions();
+    let same_version = settings.version.as_deref() == Some(version);
+    if same_version && allow_current {
+        // A retried install must not change a current version's enablement or backup.
+        return Ok(!settings.enabled
+            && (settings.approved_permissions != permissions
+                || !approval_resources_cover(&settings, loaded)));
+    }
+    if let Some(current) = &settings.version {
+        require_newer(version, current)?;
+    }
+    let scope_changed = settings.effective_kind() != loaded.kind()
+        || settings.ui_slots != loaded.ui_slots()
+        || !known_providers(&settings, loaded)
+        || if settings.enabled {
+            settings.approved_permissions != permissions
+                || !approval_resources_cover(&settings, loaded)
+        } else {
+            settings.declared_permissions != permissions
+                || !loaded
+                    .declared_registry_summaries()
+                    .iter()
+                    .all(|hint| settings.declared_registry_hints.contains(hint))
+                || !roots_cover(&settings.declared_well_known_roots, loaded)
+        };
+    if scope_changed {
+        if approve_scope {
+            approve_package(&mut settings, loaded);
+        } else {
+            disable_package(&mut settings);
+        }
+    }
+    settings.previous_version = settings.version.take();
+    update_package_settings(&mut settings, loaded);
+    write_settings(root, id, settings)?;
+    Ok(scope_changed && !approve_scope)
+}
+
+fn known_providers(settings: &Settings, loaded: &LoadedPackage) -> bool {
+    loaded.package.manifest.providers.iter().all(|provider| {
+        settings.providers.iter().any(|known| {
+            known.id == provider.id
+                && provider
+                    .file_extensions
+                    .iter()
+                    .all(|extension| known.file_extensions.contains(extension))
+        })
+    })
+}
+
+fn roots_cover(approved: &[String], loaded: &LoadedPackage) -> bool {
+    loaded.declared_well_known_roots().iter().all(|root| {
+        approved
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(root))
+    })
+}
+
+fn approval_resources_cover(settings: &Settings, loaded: &LoadedPackage) -> bool {
+    loaded
+        .declared_registry_canonical()
+        .iter()
+        .all(|hint| settings.approved_registry_hints.contains(hint))
+        && roots_cover(&settings.approved_well_known_roots, loaded)
+}
+
+fn approve_package(settings: &mut Settings, loaded: &LoadedPackage) {
+    settings.enabled = true;
+    settings.approved_permissions = loaded.permissions();
+    settings.approved_registry_hints = loaded.declared_registry_canonical();
+    settings.approved_well_known_roots = loaded.declared_well_known_roots();
+}
+
+fn disable_package(settings: &mut Settings) {
+    settings.enabled = false;
+    settings.approved_permissions.clear();
+    settings.approved_registry_hints.clear();
+    settings.approved_well_known_roots.clear();
+}
+
+fn update_package_settings(settings: &mut Settings, loaded: &LoadedPackage) {
+    settings.version = Some(loaded.version().into());
+    settings.kind = loaded.kind().into();
+    settings.name = loaded.display_name().map(ToOwned::to_owned);
+    settings.trust_tier = loaded.trust_tier().map(ToOwned::to_owned);
+    settings.declared_permissions = loaded.permissions();
+    settings.declared_registry_hints = loaded.declared_registry_summaries();
+    settings.declared_well_known_roots = loaded.declared_well_known_roots();
+    settings.ui_slots = loaded.ui_slots();
+    settings.providers = loaded.providers();
+}
+
+fn prune_plugin_versions(root: &Path, id: &str, removed: &mut usize) -> Result<(), Error> {
+    let settings = read_settings(root, id)?;
+    let Some(active_name) = settings
+        .version
+        .as_deref()
+        .filter(|_| !settings.local_unsigned)
+    else {
+        return Ok(());
+    };
+    let active = Version::parse(active_name).map_err(legion_trust::TrustError::from)?;
+    let directory = root.join("installed").join(id);
+    let Some(_parents) = optional(local::lock_path(&directory.join(active_name), true))? else {
+        return Ok(());
+    };
+    for entry in fs::read_dir(directory)? {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                tracing::warn!(plugin = id, %error, "could not inspect plugin version directory");
+                continue;
+            }
+        };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.starts_with("install-")
+            || name.eq_ignore_ascii_case(active_name)
+            || settings
+                .previous_version
+                .as_deref()
+                .is_some_and(|previous| name.eq_ignore_ascii_case(previous))
+            || !Version::parse(name).is_ok_and(|version| version.cmp_precedence(&active).is_lt())
+        {
+            continue;
+        }
+        let path = entry.path();
+        let result = path.symlink_metadata().and_then(|metadata| {
+            if metadata.is_dir() && !is_reparse_point(&metadata) {
+                fs::remove_dir_all(&path)?;
+                *removed += 1;
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
+            tracing::warn!(plugin = id, %error, "could not prune old plugin version");
+        }
+    }
+    Ok(())
+}
+
 fn list_installed_signed(root: &Path) -> Result<Vec<InstalledPlugin>, Error> {
     let directory = root.join("settings");
     let Some(_guard) = optional(local::lock_path(&directory, true))? else {
@@ -672,6 +885,15 @@ fn list_installed_signed(root: &Path) -> Result<Vec<InstalledPlugin>, Error> {
             kind: settings.effective_kind().into(),
             name: settings.name.clone(),
             version: version.clone(),
+            previous_version: settings
+                .previous_version
+                .as_ref()
+                .filter(|previous| {
+                    require_newer(&version, previous).is_ok()
+                        && local::lock_path(&root.join("installed").join(id).join(previous), true)
+                            .is_ok()
+                })
+                .cloned(),
             trust_tier: settings
                 .trust_tier
                 .clone()
@@ -1460,5 +1682,380 @@ enabled = true
         assert_eq!(parsed.revision, 3);
         assert!(parsed.enabled);
         assert_eq!(parsed.version.as_deref(), Some("1.0.0"));
+        assert_eq!(parsed.previous_version, None);
+    }
+
+    fn event_package(root: &Path, id: &str, version: &str, permissions: &[&str]) {
+        let directory = root.join("installed").join(id).join(version);
+        fs::create_dir_all(&directory).unwrap();
+        let manifest = format!(
+            "id = {id:?}\nversion = {version:?}\nhost_version = 3\nkind = \"event\"\n\
+             trust_tier = \"official\"\nui_slots = [\"sidebar\"]\npermissions = {permissions:?}\n",
+        );
+        fs::write(directory.join("manifest.toml"), manifest).unwrap();
+        fs::write(
+            directory.join("plugin.lua"),
+            "return { on_event = function() return {} end }",
+        )
+        .unwrap();
+    }
+
+    // Unit tests exercise the registry transitions at the verified package boundary.
+    fn read_test_package(root: &Path, id: &str, version: &str) -> Result<LoadedPackage, Error> {
+        let directory = root.join("installed").join(id).join(version);
+        let files = local::read_package(&directory)?;
+        Ok(LoadedPackage {
+            package: PluginPackage::from_files(&files.contents, None)?,
+            trust_tier: Some("official".into()),
+        })
+    }
+
+    fn installed_fixture(root: &Path, id: &str, permissions: &[&str], enabled: bool) {
+        event_package(root, id, "1.0.0", permissions);
+        let package = read_test_package(root, id, "1.0.0").unwrap();
+        let mut settings = Settings::default();
+        update_package_settings(&mut settings, &package);
+        if enabled {
+            approve_package(&mut settings, &package);
+        }
+        write_settings(root, id, settings).unwrap();
+    }
+
+    fn version_ref(id: &str, version: &str, approve_scope: bool) -> PluginVersionRef {
+        PluginVersionRef {
+            id: id.into(),
+            version: version.into(),
+            approve_scope,
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a signed fixture directory and its build-time plugin public key"]
+    fn signed_batch_install_and_rollback() {
+        let fixtures = PathBuf::from(std::env::var_os("LEGION_SIGNED_UPDATE_FIXTURE_DIR").unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let id = "signed-plugin";
+        let installed = dir.path().join("plugins/installed").join(id);
+        for version in ["1.0.0", "2.0.0"] {
+            let target = installed.join(version);
+            fs::create_dir_all(&target).unwrap();
+            for file in ["manifest.toml", "plugin.lua", "package.json", "package.sig"] {
+                fs::copy(fixtures.join(version).join(file), target.join(file)).unwrap();
+            }
+        }
+        let registry = Registry::new(true, Some(dir.path().into()));
+        registry.register(id, "1.0.0").unwrap();
+        registry.set_installed_enabled(id, true).unwrap();
+        let batch = registry
+            .register_batch(&[
+                version_ref("missing", "2.0.0", true),
+                version_ref(id, "2.0.0", false),
+            ])
+            .unwrap();
+        assert!(!batch.items[0].ok);
+        assert!(batch.items[1].ok && batch.items[1].requires_reapproval);
+        assert!(!batch.local.installed[0].enabled);
+        assert_eq!(
+            batch.local.installed[0].previous_version.as_deref(),
+            Some("1.0.0")
+        );
+        assert!(batch.local.installed[0].error.is_none());
+
+        let mut old_client = registry.settings(id).unwrap();
+        old_client.previous_version = None;
+        registry
+            .replace(id, old_client.revision, old_client)
+            .unwrap();
+        assert_eq!(
+            registry.settings(id).unwrap().previous_version.as_deref(),
+            Some("1.0.0")
+        );
+        let rollback = registry.rollback(id, "1.0.0").unwrap();
+        assert_eq!(rollback.installed[0].version, "1.0.0");
+        assert!(!rollback.installed[0].enabled);
+        assert!(rollback.installed[0].previous_version.is_none());
+
+        let signature_path = installed.join("2.0.0/package.sig");
+        let signature = fs::read(&signature_path).unwrap();
+        let mut tampered = signature.clone();
+        tampered[0] ^= 1;
+        fs::write(&signature_path, tampered).unwrap();
+        let item = version_ref(id, "2.0.0", true);
+        let rejected = registry
+            .register_batch(std::slice::from_ref(&item))
+            .unwrap();
+        assert!(!rejected.items[0].ok);
+        assert_eq!(
+            rejected.items[0].error.as_deref(),
+            Some("invalid Ed25519 signature")
+        );
+        assert_eq!(
+            registry.settings(id).unwrap().version.as_deref(),
+            Some("1.0.0")
+        );
+
+        fs::write(signature_path, signature).unwrap();
+        let approved = registry.register_batch(&[item]).unwrap();
+        assert!(approved.items[0].ok && !approved.items[0].requires_reapproval);
+        assert!(approved.local.installed[0].enabled);
+        let rollback = registry.rollback(id, "1.0.0").unwrap();
+        assert!(rollback.installed[0].enabled);
+        assert_eq!(
+            registry.settings(id).unwrap().approved_permissions,
+            ["read_state"]
+        );
+    }
+
+    #[test]
+    fn batch_isolates_missing_packages_and_preserves_approval_on_unchanged_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("plugins");
+        installed_fixture(&root, "enabled", &["read_state"], true);
+        installed_fixture(&root, "disabled", &["read_state"], false);
+        event_package(&root, "enabled", "2.0.0", &["read_state"]);
+        event_package(&root, "disabled", "2.0.0", &["read_state"]);
+        let registry = Registry::new(true, Some(dir.path().into()));
+        let items = [
+            version_ref("missing", "2.0.0", true),
+            version_ref("enabled", "2.0.0", false),
+            version_ref("disabled", "2.0.0", true),
+        ];
+        let result = registry
+            .register_batch_with(&items, read_test_package)
+            .unwrap();
+        assert!(!result.items[0].ok);
+        assert!(result.items[0].error.is_some());
+        assert!(
+            result.items[1..]
+                .iter()
+                .all(|item| item.ok && !item.requires_reapproval)
+        );
+        let enabled = registry.settings("enabled").unwrap();
+        assert_eq!(enabled.version.as_deref(), Some("2.0.0"));
+        assert_eq!(enabled.previous_version.as_deref(), Some("1.0.0"));
+        assert!(enabled.enabled);
+        assert_eq!(enabled.approved_permissions, ["read_state"]);
+        assert!(!registry.settings("disabled").unwrap().enabled);
+        assert_eq!(registry.generation(), 2);
+        assert_eq!(result.local.installed.len(), 2);
+        assert!(
+            result
+                .local
+                .installed
+                .iter()
+                .all(|item| item.previous_version.as_deref() == Some("1.0.0"))
+        );
+
+        let retry = registry
+            .register_batch_with(&items[1..], read_test_package)
+            .unwrap();
+        assert!(retry.items.iter().all(|item| item.ok));
+        assert_eq!(registry.settings("enabled").unwrap(), enabled);
+        assert!(!registry.settings("disabled").unwrap().enabled);
+        let downgrade = registry
+            .register_batch_with(&[version_ref("enabled", "1.0.0", true)], read_test_package)
+            .unwrap();
+        assert!(!downgrade.items[0].ok);
+        assert_eq!(registry.settings("enabled").unwrap(), enabled);
+    }
+
+    #[test]
+    fn batch_validates_request_size_and_duplicate_ids_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(true, Some(dir.path().into()));
+        for invalid in [
+            vec![],
+            vec![
+                version_ref("sample-plugin", "1.0.0", false),
+                version_ref("sample-plugin", "2.0.0", true),
+            ],
+            (0..=MAX_PLUGINS)
+                .map(|index| version_ref(&format!("plugin-{index}"), "1.0.0", false))
+                .collect(),
+        ] {
+            assert!(matches!(
+                registry.register_batch(&invalid),
+                Err(Error::Invalid)
+            ));
+        }
+        assert_eq!(registry.generation(), 0);
+    }
+
+    #[test]
+    fn changed_scope_requires_explicit_approval_and_never_accepts_unsigned_packages() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("plugins");
+        for id in ["unapproved", "approved"] {
+            installed_fixture(&root, id, &["read_state"], true);
+            event_package(&root, id, "2.0.0", &["read_state", "set_performance"]);
+        }
+        let registry = Registry::new(true, Some(dir.path().into()));
+        let items = [
+            version_ref("unapproved", "2.0.0", false),
+            version_ref("approved", "2.0.0", true),
+        ];
+        let before = registry.settings("approved").unwrap();
+        let unsigned = registry.register_batch(&items).unwrap();
+        assert!(
+            unsigned
+                .items
+                .iter()
+                .all(|item| !item.ok && item.error.is_some())
+        );
+        assert_eq!(registry.settings("approved").unwrap(), before);
+
+        let result = registry
+            .register_batch_with(&items, read_test_package)
+            .unwrap();
+        assert!(result.items[0].ok && result.items[0].requires_reapproval);
+        assert!(result.items[1].ok && !result.items[1].requires_reapproval);
+        let unapproved = registry.settings("unapproved").unwrap();
+        assert!(!unapproved.enabled);
+        assert!(unapproved.approved_permissions.is_empty());
+        let approved = registry.settings("approved").unwrap();
+        assert!(approved.enabled);
+        assert_eq!(
+            approved.approved_permissions,
+            ["read_state", "set_performance"]
+        );
+    }
+
+    #[test]
+    fn rollback_reverifies_only_the_recorded_previous_version_and_narrows_grants() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("plugins");
+        installed_fixture(&root, "sample-plugin", &["read_state"], true);
+        event_package(
+            &root,
+            "sample-plugin",
+            "2.0.0",
+            &["read_state", "set_performance"],
+        );
+        let registry = Registry::new(true, Some(dir.path().into()));
+        let item = version_ref("sample-plugin", "2.0.0", true);
+        registry
+            .register_batch_with(&[item], read_test_package)
+            .unwrap();
+        let upgraded = registry.settings("sample-plugin").unwrap();
+        assert!(matches!(
+            registry.rollback("sample-plugin", "0.1.0"),
+            Err(Error::Invalid)
+        ));
+        assert!(registry.rollback("sample-plugin", "1.0.0").is_err());
+        assert_eq!(registry.settings("sample-plugin").unwrap(), upgraded);
+
+        let previous = root.join("installed/sample-plugin/1.0.0");
+        fs::remove_dir_all(&previous).unwrap();
+        assert!(
+            registry
+                .rollback_with("sample-plugin", "1.0.0", read_test_package)
+                .is_err()
+        );
+        assert_eq!(registry.settings("sample-plugin").unwrap(), upgraded);
+        event_package(&root, "sample-plugin", "1.0.0", &["read_state"]);
+        fs::write(previous.join("manifest.toml"), "corrupted").unwrap();
+        assert!(
+            registry
+                .rollback_with("sample-plugin", "1.0.0", read_test_package)
+                .is_err()
+        );
+        assert_eq!(registry.settings("sample-plugin").unwrap(), upgraded);
+        event_package(&root, "sample-plugin", "1.0.0", &["read_state"]);
+        let local = registry
+            .rollback_with("sample-plugin", "1.0.0", read_test_package)
+            .unwrap();
+        assert_eq!(local.installed[0].version, "1.0.0");
+        assert_eq!(local.installed[0].previous_version, None);
+        let restored = registry.settings("sample-plugin").unwrap();
+        assert!(restored.enabled);
+        assert_eq!(restored.approved_permissions, ["read_state"]);
+        assert!(matches!(
+            registry.rollback("sample-plugin", "1.0.0"),
+            Err(Error::Invalid)
+        ));
+    }
+
+    #[test]
+    fn rollback_disables_a_version_outside_current_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("plugins");
+        installed_fixture(
+            &root,
+            "sample-plugin",
+            &["read_state", "set_performance"],
+            true,
+        );
+        event_package(&root, "sample-plugin", "2.0.0", &["read_state"]);
+        let registry = Registry::new(true, Some(dir.path().into()));
+        let item = version_ref("sample-plugin", "2.0.0", true);
+        registry
+            .register_batch_with(&[item], read_test_package)
+            .unwrap();
+        assert!(registry.settings("sample-plugin").unwrap().enabled);
+
+        registry
+            .rollback_with("sample-plugin", "1.0.0", read_test_package)
+            .unwrap();
+        let settings = registry.settings("sample-plugin").unwrap();
+        assert!(!settings.enabled);
+        assert!(settings.approved_permissions.is_empty());
+        assert_eq!(settings.previous_version, None);
+    }
+
+    #[test]
+    fn pruning_keeps_active_previous_staged_newer_and_non_version_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("plugins");
+        let directory = root.join("installed/sample-plugin");
+        for name in [
+            "1.0.0",
+            "1.1.0",
+            "1.2.0",
+            "2.0.0",
+            "2.0.0+alternate",
+            "3.0.0",
+            "install-staging",
+            "notes",
+        ] {
+            fs::create_dir_all(directory.join(name)).unwrap();
+        }
+        fs::write(directory.join("1.3.0"), "not a directory").unwrap();
+        write_settings(
+            &root,
+            "sample-plugin",
+            Settings {
+                version: Some("2.0.0".into()),
+                previous_version: Some("1.2.0".into()),
+                ..Settings::default()
+            },
+        )
+        .unwrap();
+        let registry = Registry::new(true, Some(dir.path().into()));
+        assert_eq!(
+            registry
+                .prune_old_versions(&["sample-plugin".into()])
+                .unwrap(),
+            2
+        );
+        for name in [
+            "1.2.0",
+            "1.3.0",
+            "2.0.0",
+            "2.0.0+alternate",
+            "3.0.0",
+            "install-staging",
+            "notes",
+        ] {
+            assert!(directory.join(name).exists(), "{name}");
+        }
+        for name in ["1.0.0", "1.1.0"] {
+            assert!(!directory.join(name).exists(), "{name}");
+        }
+        fs::remove_dir(directory.join("1.2.0")).unwrap();
+        assert!(
+            registry.local_status().unwrap().installed[0]
+                .previous_version
+                .is_none()
+        );
     }
 }

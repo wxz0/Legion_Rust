@@ -5,16 +5,24 @@ mod catalog;
 mod storage;
 
 use std::time::Duration;
+#[cfg(windows)]
+use std::{io, path::Path};
 
-pub use catalog::{Catalog, CatalogPlugin, PluginRelease};
+pub use catalog::{Catalog, CatalogPlugin, MAX_CATALOG_PLUGINS, PluginRelease};
 use legion_trust::{
     MAX_FILE_SIZE, SigningDomain, TrustError, VerifiedPackage, Version, decode_sha256,
-    read_archive, require_newer, validate_github_url, verify_sha256,
+    is_plugin_id, read_archive, require_newer, validate_github_url, verify_sha256,
 };
-use reqwest::{Client, StatusCode, Url, header::LOCATION, redirect::Policy};
+#[cfg(windows)]
+use reqwest::header::ETAG;
+use reqwest::{
+    Client, Response, StatusCode, Url,
+    header::{HeaderValue, IF_NONE_MATCH, LOCATION},
+    redirect::Policy,
+};
 use serde::Deserialize;
 #[cfg(windows)]
-pub use storage::{PreparedInstaller, install_plugin, stage_installer};
+pub use storage::{PreparedInstaller, install_plugin, prune_old_plugin_versions, stage_installer};
 
 pub const RELEASE_REPO: &str = "wxz0/Legion_Rust";
 pub const PLUGIN_REPO: &str = "wxz0/legion-rust-plugins";
@@ -23,6 +31,9 @@ pub const GITEE_PLUGIN_REPO: &str = "cxzwn/legion-rust-plugins";
 pub const R2_DOWNLOAD_BASE: &str = "https://lrdownload.ccxzwnn.cv";
 const INSTALLER_NAME: &str = "Legion-Setup.exe";
 const MAX_INSTALLER: usize = 128 * 1024 * 1024;
+const CATALOG_PREFIX: &str = "releases/download/catalog/";
+const CATALOG_MANIFEST: &str = "catalog.json";
+const CATALOG_SIGNATURE: &str = "catalog.sig";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum UpdateSource {
@@ -122,6 +133,18 @@ pub fn valid_notes_url(url: &str) -> bool {
             url.strip_prefix(&prefix)
                 .is_some_and(|version| stable_version(version).is_ok())
         })
+}
+
+pub fn valid_plugin_changelog_url(url: &str) -> bool {
+    plugin_changelog_tag(url).is_some()
+}
+
+fn plugin_changelog_tag(url: &str) -> Option<(&str, &str)> {
+    let (id, version) = [UpdateSource::GitHub, UpdateSource::Gitee]
+        .into_iter()
+        .find_map(|source| url.strip_prefix(&source.asset_base(PLUGIN_REPO, "releases/tag/")))?
+        .rsplit_once("-v")?;
+    (is_plugin_id(id) && stable_version(version).is_ok()).then_some((id, version))
 }
 
 fn mirror_url(source: UpdateSource, repo: &str, canonical: &str) -> Result<String, Error> {
@@ -287,6 +310,116 @@ fn normalize_text(
 
 pub struct Downloads(Client);
 
+fn verified_catalog(
+    source: UpdateSource,
+    manifest: &[u8],
+    signature: &[u8],
+) -> Result<Catalog, Error> {
+    parse_verified_catalog(source, manifest, signature, |key, payload, sig| {
+        SigningDomain::Plugin.verify(key, payload, sig)
+    })
+}
+
+fn parse_verified_catalog(
+    source: UpdateSource,
+    manifest: &[u8],
+    signature: &[u8],
+    verify: impl FnOnce(&str, &[u8], &[u8]) -> Result<(), TrustError>,
+) -> Result<Catalog, Error> {
+    let mut catalog: Catalog = serde_json::from_slice(manifest)?;
+    verify(&catalog.key_id, manifest, signature)?;
+    catalog.validate()?;
+    catalog.source = source;
+    Ok(catalog)
+}
+
+#[cfg(windows)]
+struct CachedCatalog {
+    catalog: Catalog,
+    etag: Option<HeaderValue>,
+}
+
+#[cfg(windows)]
+impl CachedCatalog {
+    fn etag_for(&self, source: UpdateSource) -> Option<&HeaderValue> {
+        self.etag.as_ref().filter(|_| self.catalog.source == source)
+    }
+}
+
+#[cfg(windows)]
+fn take_not_modified_catalog(
+    status: StatusCode,
+    source: UpdateSource,
+    cached: &mut Option<CachedCatalog>,
+) -> Option<Catalog> {
+    if status == StatusCode::NOT_MODIFIED && cached.as_ref()?.etag_for(source).is_some() {
+        return cached.take().map(|cache| cache.catalog);
+    }
+    None
+}
+
+#[cfg(windows)]
+fn parse_catalog_etag(bytes: &[u8]) -> Option<HeaderValue> {
+    let tag = bytes.strip_prefix(b"W/").unwrap_or(bytes);
+    let opaque = tag.strip_prefix(b"\"")?.strip_suffix(b"\"")?;
+    if bytes.len() > 1000 || !opaque.iter().all(|byte| matches!(byte, 0x21 | 0x23..=0x7e)) {
+        return None;
+    }
+    HeaderValue::from_bytes(bytes).ok()
+}
+
+#[cfg(windows)]
+fn read_cached_catalog(root: &Path) -> Result<Option<CachedCatalog>, Error> {
+    let files = match storage::read_catalog_files(root) {
+        Ok(files) => files,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    decode_cached_catalog(&files, verified_catalog)
+}
+
+#[cfg(windows)]
+fn decode_cached_catalog(
+    files: &storage::CatalogFiles,
+    verify: impl FnOnce(UpdateSource, &[u8], &[u8]) -> Result<Catalog, Error>,
+) -> Result<Option<CachedCatalog>, Error> {
+    let mut metadata = files.etag.splitn(2, |&byte| byte == b'\n');
+    let (source, etag) = match (metadata.next(), metadata.next()) {
+        (Some(name), Some(tag)) => {
+            let source = [
+                UpdateSource::GitHub,
+                UpdateSource::Gitee,
+                UpdateSource::CloudflareR2,
+            ]
+            .into_iter()
+            .find(|source| name == source.host().as_bytes());
+            (
+                source.unwrap_or_default(),
+                source.and_then(|_| parse_catalog_etag(tag)),
+            )
+        }
+        _ => (UpdateSource::default(), None),
+    };
+    match verify(source, &files.manifest, &files.signature) {
+        Ok(catalog) => Ok(Some(CachedCatalog { catalog, etag })),
+        Err(Error::Trust(_) | Error::Metadata(_) | Error::Json(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Loads a locally cached catalog after checking its signature and contents.
+#[cfg(windows)]
+pub fn load_cached_plugin_catalog(cache_root: &Path) -> Result<Option<Catalog>, Error> {
+    Ok(read_cached_catalog(cache_root)?.map(|cache| cache.catalog))
+}
+
 impl Downloads {
     pub fn new() -> Result<Self, Error> {
         Client::builder()
@@ -420,15 +553,72 @@ impl Downloads {
             .pair(
                 source,
                 PLUGIN_REPO,
-                "releases/download/catalog/",
-                "catalog.json",
-                "catalog.sig",
+                CATALOG_PREFIX,
+                CATALOG_MANIFEST,
+                CATALOG_SIGNATURE,
             )
             .await?;
-        let mut catalog: Catalog = serde_json::from_slice(&manifest)?;
-        SigningDomain::Plugin.verify(&catalog.key_id, &manifest, &signature)?;
-        catalog.validate()?;
-        catalog.source = source;
+        verified_catalog(source, &manifest, &signature)
+    }
+
+    /// Refreshes a signed catalog, using a verified local copy for a matching HTTP 304.
+    #[cfg(windows)]
+    pub async fn plugin_catalog_cached(&self, cache_root: &Path) -> Result<Catalog, Error> {
+        let mut cached = read_cached_catalog(cache_root).ok().flatten();
+        let mut last_error = None;
+        for source in source_order() {
+            match self
+                .refresh_cached_catalog(source, cache_root, &mut cached)
+                .await
+            {
+                Ok(catalog) => return Ok(catalog),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error.expect("the update source list is non-empty"))
+    }
+
+    #[cfg(windows)]
+    async fn refresh_cached_catalog(
+        &self,
+        source: UpdateSource,
+        root: &Path,
+        cached: &mut Option<CachedCatalog>,
+    ) -> Result<Catalog, Error> {
+        let base = source.asset_base(PLUGIN_REPO, CATALOG_PREFIX);
+        let response = self
+            .fetch_response(
+                source,
+                PLUGIN_REPO,
+                CATALOG_PREFIX,
+                &format!("{base}{CATALOG_MANIFEST}"),
+                cached.as_ref().and_then(|cache| cache.etag_for(source)),
+            )
+            .await?;
+        if let Some(catalog) = take_not_modified_catalog(response.status(), source, cached) {
+            return Ok(catalog);
+        }
+        let tag = response
+            .headers()
+            .get(ETAG)
+            .and_then(|value| parse_catalog_etag(value.as_bytes()));
+        let manifest = read_response(response, MAX_FILE_SIZE, |_| {}).await?;
+        let signature = self
+            .fetch(
+                source,
+                PLUGIN_REPO,
+                CATALOG_PREFIX,
+                &format!("{base}{CATALOG_SIGNATURE}"),
+                64,
+            )
+            .await?;
+        let catalog = verified_catalog(source, &manifest, &signature)?;
+        let mut metadata = format!("{}\n", source.host()).into_bytes();
+        if let Some(etag) = tag {
+            metadata.extend_from_slice(etag.as_bytes());
+        }
+        // An unavailable cache does not prevent using a freshly verified catalog.
+        let _ = storage::write_catalog_files(root, &manifest, &signature, &metadata);
         Ok(catalog)
     }
 
@@ -439,31 +629,38 @@ impl Downloads {
         host: u32,
         app_version: &str,
     ) -> Result<VerifiedPackage, Error> {
+        self.download_plugin_with_progress(catalog, id, host, app_version, |_, _| {})
+            .await
+    }
+
+    pub async fn download_plugin_with_progress<F>(
+        &self,
+        catalog: &Catalog,
+        id: &str,
+        host: u32,
+        app_version: &str,
+        mut on_progress: F,
+    ) -> Result<VerifiedPackage, Error>
+    where
+        F: FnMut(usize, usize),
+    {
         let (plugin, release) = catalog
             .compatible(id, host, app_version)
             .ok_or(Error::Metadata("no compatible plugin version"))?;
         let source = catalog.source;
         let mut last_error = None;
-        for candidate in source_order() {
-            if candidate == source {
-                match self
-                    .download_plugin_from(candidate, plugin, release, id, host)
-                    .await
-                {
-                    Ok(package) => return Ok(package),
-                    Err(error) => last_error = Some(error),
-                }
-            }
-        }
-        for candidate in source_order() {
+        for candidate in
+            std::iter::once(source).chain(source_order().into_iter().filter(|s| *s != source))
+        {
             if candidate != source {
-                match self
-                    .download_plugin_from(candidate, plugin, release, id, host)
-                    .await
-                {
-                    Ok(package) => return Ok(package),
-                    Err(error) => last_error = Some(error),
-                }
+                on_progress(0, release.archive_size);
+            }
+            match self
+                .download_plugin_from(candidate, plugin, release, host, &mut on_progress)
+                .await
+            {
+                Ok(package) => return Ok(package),
+                Err(error) => last_error = Some(error),
             }
         }
         Err(last_error.expect("the update source list is non-empty"))
@@ -474,20 +671,22 @@ impl Downloads {
         source: UpdateSource,
         plugin: &CatalogPlugin,
         release: &PluginRelease,
-        id: &str,
         host: u32,
+        mut on_progress: impl FnMut(usize, usize),
     ) -> Result<VerifiedPackage, Error> {
+        let id = plugin.id.as_str();
         let prefix = release.prefix(id);
         let archive_url = mirror_url(source, PLUGIN_REPO, &release.archive_url)?;
         let package_manifest_url = mirror_url(source, PLUGIN_REPO, &release.package_manifest_url)?;
         let package_sig_url = mirror_url(source, PLUGIN_REPO, &release.package_sig_url)?;
         let archive = self
-            .fetch(
+            .fetch_with_progress(
                 source,
                 PLUGIN_REPO,
                 &prefix,
                 &archive_url,
                 release.archive_size,
+                |received| on_progress(received, release.archive_size),
             )
             .await?;
         let manifest = self
@@ -569,6 +768,20 @@ impl Downloads {
         max: usize,
         on_progress: impl FnMut(usize),
     ) -> Result<Vec<u8>, Error> {
+        let response = self
+            .fetch_response(source, repo, prefix, asset, None)
+            .await?;
+        read_response(response, max, on_progress).await
+    }
+
+    async fn fetch_response(
+        &self,
+        source: UpdateSource,
+        repo: &str,
+        prefix: &str,
+        asset: &str,
+        if_none_match: Option<&HeaderValue>,
+    ) -> Result<Response, Error> {
         validate_source_url(source, asset, repo, prefix)?;
         let mut url = Url::parse(asset).map_err(|_| TrustError::Url)?;
         let asset_name = url
@@ -578,13 +791,12 @@ impl Downloads {
             .ok_or(TrustError::Url)?
             .to_owned();
         for _ in 0..5 {
-            let response = self
-                .0
-                .get(url.clone())
-                .send()
-                .await
-                .map_err(Error::Network)?;
-            if response.status().is_redirection() {
+            let mut request = self.0.get(url.clone());
+            if let Some(tag) = if_none_match {
+                request = request.header(IF_NONE_MATCH, tag.clone());
+            }
+            let response = request.send().await.map_err(Error::Network)?;
+            if response.status().is_redirection() && response.status() != StatusCode::NOT_MODIFIED {
                 let location = response
                     .headers()
                     .get(LOCATION)
@@ -595,7 +807,7 @@ impl Downloads {
                 check_redirect(source, &url, repo, &asset_name)?;
                 continue;
             }
-            return read_response(response, max, on_progress).await;
+            return Ok(response);
         }
         Err(TrustError::Url.into())
     }
@@ -752,6 +964,132 @@ fn check_redirect(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn plugin_changelogs_require_official_stable_release_tags() {
+        for url in [
+            "https://github.com/wxz0/legion-rust-plugins/releases/tag/plugin-v1.2.3",
+            "https://gitee.com/cxzwn/legion-rust-plugins/releases/tag/plugin-v-tools-v1.2.3",
+        ] {
+            assert!(valid_plugin_changelog_url(url), "{url}");
+        }
+        for url in [
+            "https://github.com.example.org/wxz0/legion-rust-plugins/releases/tag/plugin-v1.2.3",
+            "https://github.com/other/legion-rust-plugins/releases/tag/plugin-v1.2.3",
+            "https://github.com/wxz0/legion-rust-plugins/releases/tag/../plugin-v1.2.3",
+            "https://github.com/wxz0/legion-rust-plugins/releases/tag/%2e%2e-v1.2.3",
+            "https://github.com/wxz0/legion-rust-plugins/releases/tag/plugin-v1.2.3-rc.1",
+            "https://github.com/wxz0/legion-rust-plugins/releases/tag/plugin-v1.2.3+build",
+            "https://github.com/wxz0/legion-rust-plugins/releases/tag/plugin-v1.2.3?query",
+            "https://gitee.com/cxzwn/legion-rust-plugins/releases/tag/-v1.2.3",
+            "https://gitee.com/cxzwn/legion-rust-plugins/releases/tag/con-v1.2.3",
+            "https://lrdownload.ccxzwnn.cv/plugins/releases/tag/plugin-v1.2.3",
+        ] {
+            assert!(!valid_plugin_changelog_url(url), "{url}");
+        }
+    }
+
+    #[cfg(windows)]
+    const CACHE_MANIFEST: &[u8] = br#"{"schema_version":1,"registry":"LegionRustOfficialPlugins","generated_at":"2026-12-25","key_id":"plugin-key-1","plugins":[]}"#;
+
+    #[cfg(windows)]
+    const CACHE_SIGNATURE: &[u8] = &[42; 64];
+
+    #[cfg(windows)]
+    fn verify_test_catalog(
+        source: UpdateSource,
+        manifest: &[u8],
+        signature: &[u8],
+    ) -> Result<Catalog, Error> {
+        parse_verified_catalog(source, manifest, signature, |key, bytes, sig| {
+            // Stand in for the configured signing key while testing the exact bytes passed to it.
+            assert_eq!(key, SigningDomain::Plugin.key_id());
+            if bytes != CACHE_MANIFEST || sig != CACHE_SIGNATURE {
+                return Err(TrustError::Signature);
+            }
+            Ok(())
+        })
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cached_catalog_passes_both_raw_files_to_verification_on_every_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        assert!(load_cached_plugin_catalog(root).unwrap().is_none());
+        for (manifest, signature, should_load) in [
+            (CACHE_MANIFEST, CACHE_SIGNATURE, true),
+            (CACHE_MANIFEST, &[0; 64][..], false),
+            (&[CACHE_MANIFEST, b" "].concat()[..], CACHE_SIGNATURE, false),
+        ] {
+            storage::write_catalog_files(root, manifest, signature, b"gitee.com\n\"one\"").unwrap();
+            let files = storage::read_catalog_files(root).unwrap();
+            let cache = decode_cached_catalog(&files, verify_test_catalog).unwrap();
+            assert_eq!(cache.is_some(), should_load);
+            // The test fixture is unsigned under the production verification key.
+            assert!(load_cached_plugin_catalog(root).unwrap().is_none());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn conditional_catalog_requires_a_valid_etag_and_a_matching_mirror() {
+        for tag in [b"\"one\"".as_slice(), b"W/\"one\"", b"\"\""] {
+            assert_eq!(parse_catalog_etag(tag).unwrap().as_bytes(), tag);
+        }
+        for tag in [
+            b"*".as_slice(),
+            b"one",
+            b"\"bad tag\"",
+            b"\"a\",\"b\"",
+            b"\"one\"\r\n",
+        ] {
+            assert!(parse_catalog_etag(tag).is_none());
+        }
+        assert!(parse_catalog_etag(format!("\"{}\"", "x".repeat(999)).as_bytes()).is_none());
+
+        let mut files = storage::CatalogFiles {
+            manifest: CACHE_MANIFEST.to_vec(),
+            signature: CACHE_SIGNATURE.to_vec(),
+            etag: b"gitee.com\nW/\"one\"".to_vec(),
+        };
+        let mut cache = decode_cached_catalog(&files, verify_test_catalog).unwrap();
+        assert!(
+            take_not_modified_catalog(StatusCode::OK, UpdateSource::Gitee, &mut cache).is_none()
+        );
+        assert!(
+            take_not_modified_catalog(StatusCode::NOT_MODIFIED, UpdateSource::GitHub, &mut cache)
+                .is_none()
+        );
+        assert_eq!(
+            take_not_modified_catalog(StatusCode::NOT_MODIFIED, UpdateSource::Gitee, &mut cache)
+                .unwrap()
+                .source,
+            UpdateSource::Gitee
+        );
+        assert!(
+            take_not_modified_catalog(StatusCode::NOT_MODIFIED, UpdateSource::Gitee, &mut cache)
+                .is_none()
+        );
+
+        for metadata in [
+            b"gitee.com\n*".as_slice(),
+            b"elsewhere.example\n\"one\"",
+            b"gitee.com\n",
+        ] {
+            files.etag = metadata.to_vec();
+            let mut cache = decode_cached_catalog(&files, verify_test_catalog).unwrap();
+            assert!(cache.is_some());
+            assert!(
+                take_not_modified_catalog(
+                    StatusCode::NOT_MODIFIED,
+                    UpdateSource::Gitee,
+                    &mut cache
+                )
+                .is_none()
+            );
+        }
+    }
 
     fn manifest() -> serde_json::Value {
         let base = format!("https://github.com/{RELEASE_REPO}/releases");

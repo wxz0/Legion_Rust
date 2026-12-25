@@ -17,6 +17,7 @@ public pure function page-name(page: Page) -> string {
 
 component Nav inherits Action {
     in property <Page> page;
+    in property <int> update-count;
     label: Navigation.page-name(root.page); flat: true;
     selected: Device.page == root.page;
     activated => {
@@ -29,6 +30,22 @@ component Nav inherits Action {
         x: 0px; y: 10px; width: 2px; height: parent.height - 20px;
         border-radius: 1px; background: Theme.accent;
     }
+    if root.update-count > 0 && !root.icon-only: Rectangle {
+        x: parent.width - self.width - 10px; y: (parent.height - self.height) / 2;
+        width: max(18px, count.preferred-width + 10px); height: 18px;
+        border-radius: 9px; background: Theme.accent;
+        count := Text {
+            text: root.update-count > 99 ? "99+" : "" + root.update-count;
+            color: Theme.switch-thumb-on; font-size: 10px; font-weight: 700;
+            horizontal-alignment: center; vertical-alignment: center;
+        }
+    }
+    if root.update-count > 0 && root.icon-only: Rectangle {
+        x: (parent.width + 20px) / 2 - 6px; y: (parent.height - 20px) / 2;
+        width: 7px; height: 7px; border-radius: 4px;
+        background: Theme.accent; border-width: 1px; border-color: Theme.sidebar;
+        accessible-role: text; accessible-label: root.update-count + " 个可更新";
+    }
 }
 
 export component Sidebar inherits Rectangle {
@@ -40,7 +57,8 @@ export component Sidebar inherits Rectangle {
     out property <string> tooltip: !root.collapsed ? "" : menu.hovered ? "展开侧栏" :
         overview.hovered ? overview.label : performance.hovered ? performance.label :
         gpu.hovered ? gpu.label : battery.hovered ? battery.label : keyboard.hovered ? keyboard.label :
-        automation.hovered ? automation.label : plugins.hovered ? plugins.label :
+        automation.hovered ? automation.label :
+        plugins.hovered ? plugins.label + (plugins.update-count > 0 ? "（" + plugins.update-count + " 个可更新）" : "") :
         root.update-visible && root.update-hovered ? "发现新版本 v" + Device.release-version :
         theme.hovered ? theme.label : settings.hovered ? settings.label : "";
     out property <length> tooltip-y: menu.hovered ? menu.absolute-position.y :
@@ -80,7 +98,10 @@ export component Sidebar inherits Rectangle {
         battery := Nav { page: Page.battery; symbol: "\u{E8BE}"; icon-only: root.collapsed; visible: Device.battery-visible; }
         keyboard := Nav { page: Page.keyboard; symbol: "\u{E765}"; icon-only: root.collapsed; visible: Device.keyboard-visible; }
         automation := Nav { page: Page.automation; symbol: "\u{EC7A}"; icon-only: root.collapsed; }
-        plugins := Nav { page: Page.plugins; symbol: "\u{E8F1}"; icon-only: root.collapsed; }
+        plugins := Nav {
+            page: Page.plugins; symbol: "\u{E8F1}"; icon-only: root.collapsed;
+            update-count: Device.plugin-update-count;
+        }
         if Device.plugin-nav-items.length > 0: Rectangle { height: 1px; background: Theme.border; }
         for item in Device.plugin-nav-items: Action {
             label: item.title;

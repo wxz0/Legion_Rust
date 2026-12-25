@@ -233,6 +233,12 @@ pub enum Call {
     },
     #[serde(rename = "plugins.install_local")]
     PluginInstallLocal { id: String, version: String },
+    #[serde(rename = "plugins.install_batch")]
+    PluginInstallBatch {
+        items: Vec<legion_common::plugin_discovery::PluginVersionRef>,
+    },
+    #[serde(rename = "plugins.rollback")]
+    PluginRollback { id: String, version: String },
     #[serde(rename = "plugins.set_installed_enabled")]
     PluginSetInstalledEnabled { id: String, enabled: bool },
     #[serde(rename = "plugins.uninstall")]
@@ -329,6 +335,8 @@ impl Call {
         matches!(
             self,
             Self::PluginInstallLocal { .. }
+                | Self::PluginInstallBatch { .. }
+                | Self::PluginRollback { .. }
                 | Self::PluginSetInstalledEnabled { .. }
                 | Self::PluginUninstall { .. }
                 | Self::PluginGetDiscoverySettings { .. }
@@ -388,6 +396,7 @@ pub enum Outcome {
     DiscoveredGames(Vec<legion_common::game_scheduler::DiscoveredGame>),
     DiscoveryReport(Box<legion_common::plugin_discovery::ScanResult>),
     PluginDiscoverySettings(Box<legion_common::plugin_discovery::Settings>),
+    PluginBatchInstall(Box<legion_common::plugin_discovery::PluginBatchInstallResult>),
     LocalPlugins(Box<legion_common::plugin_discovery::LocalPlugins>),
     OverlayConfig(Box<legion_common::overlay::OverlayConfig>),
     Error(ApiError),
@@ -986,4 +995,92 @@ fn plugin_ui_action_and_snapshot_extensions_round_trip_in_v1() {
     assert_eq!(legacy.automation_revision, 4);
     let roundtrip: Extensions = serde_json::from_value(json).unwrap();
     assert_eq!(roundtrip.plugin_ui, extensions.plugin_ui);
+}
+
+#[test]
+fn plugin_batch_and_rollback_round_trip_in_v1() {
+    use legion_common::plugin_discovery::{PluginBatchInstallItem, PluginBatchInstallResult};
+    use serde_json::json;
+
+    for (method, params) in [
+        (
+            "plugins.install_batch",
+            json!({"items": [
+                {"id": "scanner", "version": "2.0.0"},
+                {"id": "quick-controls", "version": "3.0.0", "approve_scope": true}
+            ]}),
+        ),
+        (
+            "plugins.rollback",
+            json!({"id": "scanner", "version": "1.0.0"}),
+        ),
+    ] {
+        let json = json!({"version": 1, "id": 14, "method": method, "params": params});
+        let request: Request = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(request.version, VERSION);
+        assert!(request.call.is_plugin_registry());
+        assert!(request.call.is_control_write());
+        assert_eq!(serde_json::to_value(request).unwrap(), json);
+    }
+
+    let result = PluginBatchInstallResult {
+        items: vec![
+            PluginBatchInstallItem {
+                id: "scanner".into(),
+                version: "2.0.0".into(),
+                ok: true,
+                requires_reapproval: true,
+                error: None,
+            },
+            PluginBatchInstallItem {
+                id: "quick-controls".into(),
+                version: "3.0.0".into(),
+                ok: false,
+                requires_reapproval: false,
+                error: Some("package not found".into()),
+            },
+        ],
+        local: Default::default(),
+    };
+    let json = serde_json::to_value(Response {
+        version: VERSION,
+        id: 14,
+        outcome: Outcome::PluginBatchInstall(Box::new(result.clone())),
+    })
+    .unwrap();
+    let items = &json["plugin_batch_install"]["items"];
+    assert_eq!(items[0]["requires_reapproval"], true);
+    assert!(items[0].get("error").is_none());
+    assert!(items[1].get("requires_reapproval").is_none());
+    let decoded: Response = serde_json::from_value(json).unwrap();
+    let Outcome::PluginBatchInstall(decoded_result) = decoded.outcome else {
+        panic!("expected a batch install response");
+    };
+    assert_eq!(*decoded_result, result);
+}
+
+#[test]
+fn legacy_plugin_records_omit_the_optional_previous_version() {
+    use legion_common::plugin_discovery::{InstalledPlugin, Settings};
+    use serde_json::json;
+
+    let installed: InstalledPlugin = serde_json::from_value(json!({
+        "id": "scanner", "version": "1.0.0", "enabled": false,
+    }))
+    .unwrap();
+    let settings: Settings = serde_json::from_value(json!({"version": "1.0.0"})).unwrap();
+    assert_eq!(installed.previous_version, None);
+    assert_eq!(settings.previous_version, None);
+    assert!(
+        serde_json::to_value(installed)
+            .unwrap()
+            .get("previous_version")
+            .is_none()
+    );
+    assert!(
+        serde_json::to_value(settings)
+            .unwrap()
+            .get("previous_version")
+            .is_none()
+    );
 }

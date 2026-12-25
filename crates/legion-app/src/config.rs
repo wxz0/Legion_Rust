@@ -1,4 +1,7 @@
-use std::{ffi::OsStr, io, mem::size_of_val, os::windows::ffi::OsStrExt, ptr::null_mut};
+use std::{
+    collections::BTreeMap, ffi::OsStr, io, mem::size_of_val, os::windows::ffi::OsStrExt,
+    ptr::null_mut,
+};
 
 use legion_common::PowerPreset;
 use windows_sys::Win32::{
@@ -20,14 +23,34 @@ const PREFS: &str = r"Software\LegionRust";
 const PERSONALIZE: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const PRESET_BYTES: usize = 32 * 1024;
+const SKIPPED_PLUGIN_BYTES: usize = 16 * 1024;
+const SKIPPED_PLUGINS: &str = "SkippedPluginVersions";
+const SKIPPED_PLUGINS_MUTEX: &str = r"Local\LegionRust.SkippedPluginVersions";
 pub const AUTO_UPDATE_CHECK_INTERVAL_SECS: u64 = 3 * 3600;
 /// Random spread applied to the interval (±10%) so clients do not hit the mirrors in lockstep.
 pub const AUTO_UPDATE_CHECK_JITTER_SECS: u64 = AUTO_UPDATE_CHECK_INTERVAL_SECS / 10;
+pub const PLUGIN_AUTO_UPDATE_CHECK_INTERVAL_SECS: u64 = 6 * 3600;
+pub const PLUGIN_AUTO_UPDATE_CHECK_JITTER_SECS: u64 = PLUGIN_AUTO_UPDATE_CHECK_INTERVAL_SECS / 10;
 
 /// Maps any random `seed` onto `interval ± AUTO_UPDATE_CHECK_JITTER_SECS`.
 pub fn jittered_update_interval(seed: u64) -> u64 {
-    let span = AUTO_UPDATE_CHECK_JITTER_SECS * 2 + 1;
-    AUTO_UPDATE_CHECK_INTERVAL_SECS - AUTO_UPDATE_CHECK_JITTER_SECS + seed % span
+    jittered_interval(
+        seed,
+        AUTO_UPDATE_CHECK_INTERVAL_SECS,
+        AUTO_UPDATE_CHECK_JITTER_SECS,
+    )
+}
+
+pub fn jittered_plugin_update_interval(seed: u64) -> u64 {
+    jittered_interval(
+        seed,
+        PLUGIN_AUTO_UPDATE_CHECK_INTERVAL_SECS,
+        PLUGIN_AUTO_UPDATE_CHECK_JITTER_SECS,
+    )
+}
+
+fn jittered_interval(seed: u64, interval: u64, jitter: u64) -> u64 {
+    interval - jitter + seed % (jitter * 2 + 1)
 }
 
 pub fn power_presets() -> io::Result<Vec<PowerPreset>> {
@@ -55,7 +78,10 @@ pub fn power_presets() -> io::Result<Vec<PowerPreset>> {
 pub fn edit_power_presets(
     edit: impl FnOnce(&mut Vec<PowerPreset>),
 ) -> io::Result<Vec<PowerPreset>> {
-    let _guard = PresetLock::acquire()?;
+    let _guard = PreferenceLock::acquire(
+        r"Local\LegionRust.PowerPresets",
+        "another window is saving presets",
+    )?;
     let mut presets = power_presets()?;
     edit(&mut presets);
     let bytes = serde_json::to_vec(&presets).map_err(io::Error::other)?;
@@ -66,18 +92,12 @@ pub fn edit_power_presets(
     Ok(presets)
 }
 
-struct PresetLock(HANDLE);
+struct PreferenceLock(HANDLE);
 
-impl PresetLock {
-    fn acquire() -> io::Result<Self> {
+impl PreferenceLock {
+    fn acquire(name: &str, timeout_message: &'static str) -> io::Result<Self> {
         // A session-local mutex serializes changes from multiple desktop windows.
-        let handle = unsafe {
-            CreateMutexW(
-                std::ptr::null(),
-                0,
-                wide(r"Local\LegionRust.PowerPresets").as_ptr(),
-            )
-        };
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, wide(name).as_ptr()) };
         if handle.is_null() {
             return Err(io::Error::last_os_error());
         }
@@ -86,10 +106,7 @@ impl PresetLock {
             return Ok(Self(handle));
         }
         let error = if result == WAIT_TIMEOUT {
-            io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "another window is saving presets",
-            )
+            io::Error::new(io::ErrorKind::WouldBlock, timeout_message)
         } else {
             io::Error::last_os_error()
         };
@@ -98,7 +115,7 @@ impl PresetLock {
     }
 }
 
-impl Drop for PresetLock {
+impl Drop for PreferenceLock {
     fn drop(&mut self) {
         // The UI thread owns the mutex and closes its reference after writing.
         unsafe {
@@ -157,6 +174,126 @@ pub fn last_update_check_at() -> u64 {
 
 pub fn set_last_update_check_at(unix_secs: u64) -> io::Result<()> {
     set_string(PREFS, "LastUpdateCheckAt", &unix_secs.to_string())
+}
+
+pub fn auto_check_plugin_update() -> bool {
+    plugin_auto_check_enabled(dword(PREFS, "AutoCheckPluginUpdate"))
+}
+
+fn plugin_auto_check_enabled(value: Option<u32>) -> bool {
+    value.unwrap_or(1) != 0
+}
+
+pub fn set_auto_check_plugin_update(enabled: bool) -> io::Result<()> {
+    set_value(
+        PREFS,
+        "AutoCheckPluginUpdate",
+        REG_DWORD,
+        &u32::from(enabled).to_le_bytes(),
+    )
+}
+
+pub fn last_plugin_update_check_at() -> u64 {
+    prefs_string("LastPluginUpdateCheckAt")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_default()
+}
+
+pub fn set_last_plugin_update_check_at(unix_secs: u64) -> io::Result<()> {
+    set_string(PREFS, "LastPluginUpdateCheckAt", &unix_secs.to_string())
+}
+
+pub fn skipped_plugin_versions() -> BTreeMap<String, String> {
+    read_skipped_plugin_versions().unwrap_or_default()
+}
+
+pub fn set_skipped_plugin_version(id: &str, version: Option<&str>) -> io::Result<()> {
+    let _guard = PreferenceLock::acquire(
+        SKIPPED_PLUGINS_MUTEX,
+        "another window is saving skipped plugin versions",
+    )?;
+    let mut skipped = read_skipped_plugin_versions()?;
+    edit_skipped_plugin_version(&mut skipped, id, version);
+    let bytes = encode_skipped_plugin_versions(&skipped)?;
+    set_value(PREFS, SKIPPED_PLUGINS, REG_BINARY, &bytes)
+}
+
+pub fn clear_skipped_plugin_version(id: &str) -> io::Result<()> {
+    set_skipped_plugin_version(id, None)
+}
+
+pub fn is_plugin_version_skipped(
+    id: &str,
+    candidate: &str,
+    skipped: &BTreeMap<String, String>,
+) -> bool {
+    skipped.get(id).is_some_and(|version| candidate == version)
+}
+
+fn read_skipped_plugin_versions() -> io::Result<BTreeMap<String, String>> {
+    let mut data = vec![0; SKIPPED_PLUGIN_BYTES];
+    let mut size = data.len() as u32;
+    // A single bounded registry query gets a snapshot of the binary value.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            wide(PREFS).as_ptr(),
+            wide(SKIPPED_PLUGINS).as_ptr(),
+            RRF_RT_REG_BINARY,
+            null_mut(),
+            data.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(BTreeMap::new());
+    }
+    check(status)?;
+    decode_skipped_plugin_versions(&data[..size as usize])
+}
+
+fn edit_skipped_plugin_version(
+    skipped: &mut BTreeMap<String, String>,
+    id: &str,
+    version: Option<&str>,
+) {
+    let id = id.trim();
+    if id.is_empty() {
+        return;
+    }
+    match version.map(str::trim).filter(|version| !version.is_empty()) {
+        Some(version) => {
+            skipped.insert(id.to_owned(), version.to_owned());
+        }
+        None => {
+            skipped.remove(id);
+        }
+    }
+}
+
+fn decode_skipped_plugin_versions(data: &[u8]) -> io::Result<BTreeMap<String, String>> {
+    check_skipped_plugin_size(data)?;
+    let raw: BTreeMap<String, String> = serde_json::from_slice(data).map_err(io::Error::other)?;
+    let mut skipped = BTreeMap::new();
+    for (id, version) in raw {
+        if !id.trim().is_empty() && !version.trim().is_empty() {
+            edit_skipped_plugin_version(&mut skipped, &id, Some(&version));
+        }
+    }
+    Ok(skipped)
+}
+
+fn encode_skipped_plugin_versions(skipped: &BTreeMap<String, String>) -> io::Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(skipped).map_err(io::Error::other)?;
+    check_skipped_plugin_size(&bytes)?;
+    Ok(bytes)
+}
+
+fn check_skipped_plugin_size(data: &[u8]) -> io::Result<()> {
+    if data.len() > SKIPPED_PLUGIN_BYTES {
+        return Err(io::Error::other("skipped plugin version storage is full"));
+    }
+    Ok(())
 }
 
 pub fn should_auto_check_update(
@@ -340,5 +477,57 @@ mod tests {
         assert!(is_update_version_skipped("0.2.0", Some(" 0.2.0 ")));
         assert!(!is_update_version_skipped("0.2.1", Some("0.2.0")));
         assert!(!is_update_version_skipped("0.2.0", None));
+    }
+
+    #[test]
+    fn plugin_auto_check_defaults_to_enabled() {
+        assert!(plugin_auto_check_enabled(None));
+        assert!(plugin_auto_check_enabled(Some(1)));
+        assert!(!plugin_auto_check_enabled(Some(0)));
+    }
+
+    #[test]
+    fn plugin_check_jitter_covers_six_hours_plus_or_minus_ten_percent() {
+        let (low, high) = (19_440, 23_760);
+        assert_eq!(jittered_plugin_update_interval(0), low);
+        assert_eq!(jittered_plugin_update_interval(4_320), high);
+        assert_eq!(jittered_plugin_update_interval(4_321), low);
+        assert!((low..=high).contains(&jittered_plugin_update_interval(u64::MAX)));
+    }
+
+    #[test]
+    fn skipped_plugins_are_normalized_and_match_only_the_saved_version() {
+        let mut versions = decode_skipped_plugin_versions(
+            br#"{" plugin-a ":" 1.0.0 ","plugin-b":" 2.0.0","":"3.0.0","empty":" "}"#,
+        )
+        .unwrap();
+        assert_eq!(versions.len(), 2);
+        assert!(is_plugin_version_skipped("plugin-a", "1.0.0", &versions));
+        assert!(!is_plugin_version_skipped("plugin-a", "1.0.1", &versions));
+        assert!(!is_plugin_version_skipped("plugin-a", " 1.0.0 ", &versions));
+        assert!(!is_plugin_version_skipped("plugin-c", "2.0.0", &versions));
+        edit_skipped_plugin_version(&mut versions, " plugin-a ", Some(" "));
+        edit_skipped_plugin_version(&mut versions, " plugin-c ", Some(" 3.0.0 "));
+        let bytes = encode_skipped_plugin_versions(&versions).unwrap();
+        assert_eq!(bytes, br#"{"plugin-b":"2.0.0","plugin-c":"3.0.0"}"#);
+        assert_eq!(decode_skipped_plugin_versions(&bytes).unwrap(), versions);
+        edit_skipped_plugin_version(&mut versions, "plugin-b", None);
+        edit_skipped_plugin_version(&mut versions, "plugin-c", None);
+        assert_eq!(encode_skipped_plugin_versions(&versions).unwrap(), b"{}");
+    }
+
+    #[test]
+    fn skipped_plugin_json_is_bounded_in_both_directions() {
+        let mut versions = BTreeMap::from([(
+            "id".into(),
+            "x".repeat(SKIPPED_PLUGIN_BYTES - br#"{"id":""}"#.len()),
+        )]);
+        let max = encode_skipped_plugin_versions(&versions).unwrap();
+        assert_eq!(max.len(), SKIPPED_PLUGIN_BYTES);
+        assert_eq!(decode_skipped_plugin_versions(&max).unwrap(), versions);
+        versions.get_mut("id").unwrap().push('x');
+        assert!(encode_skipped_plugin_versions(&versions).is_err());
+        assert!(decode_skipped_plugin_versions(&serde_json::to_vec(&versions).unwrap()).is_err());
+        assert!(decode_skipped_plugin_versions(b"{").is_err());
     }
 }
